@@ -230,7 +230,7 @@ type FontDeclaration = (
 );
 
 const WEB_FONT_CACHE_ENTRIES: usize = 8;
-const WEB_FONT_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const WEB_FONT_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
 struct CachedWebFontSet {
     signature: u64,

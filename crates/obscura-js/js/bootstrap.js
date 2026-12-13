@@ -75,7 +75,7 @@ const __obscuraCore = globalThis.Deno.core;
     'CSSStyleDeclaration', 'CSSRule', 'CSSStyleRule', 'CSSGroupingRule',
     'CSSRuleList', 'StyleSheet', 'StyleSheetList', 'CSSStyleSheet',
     'DOMStringMap', 'DOMTokenList', 'NamedNodeMap', 'Screen', 'NetworkInformation',
-    'MessageChannel', 'MessagePort', 'BroadcastChannel', 'CustomElementRegistry',
+    'MessageChannel', 'MessagePort', 'BroadcastChannel', 'MessageEvent', 'ErrorEvent', 'CustomElementRegistry',
     'Scheduler',
     'XMLHttpRequestEventTarget', 'HTMLMediaElement', 'HTMLVideoElement',
     'HTMLAudioElement', 'WebGL2RenderingContext',
@@ -2285,6 +2285,36 @@ function _domEventDispatch(target, event, authorDispatch = false) {
   }
 }
 
+// Real EventTarget interface: Node and Window inherit from it, so
+// polyfills that patch EventTarget.prototype (ShadyDOM) also affect
+// window, and `window instanceof EventTarget` holds. Previously
+// EventTarget was aliased to Node and window carried own add/remove/
+// dispatch functions, so ShadyDOM saved __shady_native_* on Node.prototype
+// and then called window.__shady_native_addEventListener, which did not
+// exist (YouTube webcomponents-sd died there, rich-grid never rendered).
+class EventTarget {
+  addEventListener(type, callback, options) {
+    _eventTargetAdd(this == null ? globalThis : this, type, callback, options);
+  }
+  removeEventListener(type, callback, options) {
+    _eventTargetRemove(this == null ? globalThis : this, type, callback, options);
+  }
+  dispatchEvent(event) {
+    const target = this == null ? globalThis : this;
+    // DOM nodes dispatch through the propagation path; plain targets and
+    // window dispatch to their own listeners only.
+    if (target !== globalThis && target._nid !== undefined && target.nodeType !== undefined) {
+      return _domEventDispatch(target, event, true);
+    }
+    return _eventTargetDispatch(target, event, true);
+  }
+}
+globalThis.EventTarget = EventTarget;
+_markNative(EventTarget);
+for (const _n of ['addEventListener', 'removeEventListener', 'dispatchEvent']) {
+  _markNative(EventTarget.prototype[_n]);
+}
+
 function _dispatchDomEvent(target, event, authorDispatch = false) {
   if (_cache.get(target._nid) !== target) {
     const dispatch = _documentRealmMember(target, 'dispatchDomEvent');
@@ -2380,6 +2410,11 @@ function __prepareInsertedScript(script) {
     if (task.delaysLoad) __dynLoadDelayingPending++;
     if (parserInserted && !isModule) {
       if (parserBlocking) __parserBlockingScriptPending++;
+      // Preload blocking scripts: start the fetch now, execute in queue
+      // order. Waiting for the execution turn to fetch made parser scripts
+      // a serial waterfall. Async scripts keep queue-ordered starts
+      // (document.write ordering depends on it).
+      if (parserBlocking) __startDynClassicFetch(task);
       __parserBlockingScriptQueue.push({ task, blocking: parserBlocking });
       __processParserBlockingScriptQueue();
       return;
@@ -3026,7 +3061,7 @@ function _attributePositionKey(node) {
   return _attributePositionOrder.get(node);
 }
 
-class Node {
+class Node extends EventTarget {
   static ELEMENT_NODE = 1;
   static ATTRIBUTE_NODE = 2;
   static TEXT_NODE = 3;
@@ -3046,7 +3081,7 @@ class Node {
   static DOCUMENT_POSITION_CONTAINED_BY = 16;
   static DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC = 32;
 
-  constructor(nid) { this._nid = nid; this._treeFrameId = _realmFrameId; }
+  constructor(nid) { super(); this._nid = nid; this._treeFrameId = _realmFrameId; }
   get nodeType() { return +_dom("node_type", this._nid); }
   get nodeName() { return _domParse("node_name", this._nid) || ""; }
   get ownerDocument() { return _nodeDocumentOf(this); }
@@ -3320,15 +3355,6 @@ class Node {
     return true;
   }
   isSameNode(other) { return !!other && this._nid === other._nid; }
-  addEventListener(type, callback, options) {
-    _eventTargetAdd(this, type, callback, options);
-  }
-  removeEventListener(type, callback, options) {
-    _eventTargetRemove(this, type, callback, options);
-  }
-  dispatchEvent(event) {
-    return _eventTargetDispatch(this, event, true);
-  }
 }
 class CharacterData extends Node {
   get data() {
@@ -4825,15 +4851,6 @@ class Element extends Node {
         return element;
     }
     return null;
-  }
-  addEventListener(type, handler, opts) {
-    _eventTargetAdd(this, type, handler, opts);
-  }
-  removeEventListener(type, handler, opts) {
-    _eventTargetRemove(this, type, handler, opts);
-  }
-  dispatchEvent(event) {
-    return _domEventDispatch(this, event, true);
   }
   _resolveInlineHandler(name) {
     if (!_scriptingEnabled) return null;
@@ -8490,6 +8507,14 @@ Object.defineProperty(globalThis, 'constructor', {
   configurable: true,
   enumerable: false,
 });
+// Window inherits EventTarget: delete the own add/remove/dispatch
+// functions installed early in bootstrap and link the prototype chain
+// Window.prototype -> EventTarget.prototype, global -> Window.prototype.
+Object.setPrototypeOf(globalThis.Window.prototype, EventTarget.prototype);
+try { Object.setPrototypeOf(globalThis, globalThis.Window.prototype); } catch (e) {}
+delete globalThis.addEventListener;
+delete globalThis.removeEventListener;
+delete globalThis.dispatchEvent;
 
 
 // Remove the static _iframeRegistry and replace with dynamic getters.
@@ -15659,7 +15684,6 @@ for (const _proto of [Document.prototype, DocumentFragment.prototype]) {
   _proto.prepend = Element.prototype.prepend;
   _proto.replaceChildren = Element.prototype.replaceChildren;
 }
-globalThis.EventTarget = Node;
 globalThis.HTMLCollection = class HTMLCollection extends Array {
   item(i) {
     i = i >>> 0;
@@ -19939,7 +19963,7 @@ const WORKER_GLOBALS = [
   'encodeURI', 'encodeURIComponent', 'escape', 'unescape', 'isFinite', 'isNaN',
   'queueMicrotask', 'structuredClone', 'URL', 'URLSearchParams', 'Blob', 'File', 'FormData', 'Headers',
   'Request', 'Response', 'AbortController', 'AbortSignal', 'Event', 'CustomEvent', 'EventTarget',
-  'MessageChannel', 'MessagePort', 'BroadcastChannel', 'ReadableStream', 'WritableStream',
+  'MessageChannel', 'MessagePort', 'BroadcastChannel', 'MessageEvent', 'ErrorEvent', 'ReadableStream', 'WritableStream',
   'TransformStream', 'XMLHttpRequest', 'WebSocket', 'indexedDB', 'navigator', 'DOMException',
   'OffscreenCanvas', 'ImageData', 'WebGLRenderingContext', 'WebGL2RenderingContext',
   'WebGLActiveInfo', 'WebGLBuffer', 'WebGLContextEvent', 'WebGLFramebuffer', 'WebGLProgram',
@@ -19949,44 +19973,83 @@ const WORKER_GLOBALS = [
   'RTCRtpSender', 'RTCRtpReceiver', 'RTCPeerConnectionIceEvent',
 ];
 
+const _workerState = new WeakMap();
+function _workerImportUrls(code) {
+  // importScripts is synchronous in workers; there is no sync fetch here,
+  // so literal importScripts(...) URLs are prefetched before the worker
+  // script runs and then evaluated synchronously from cache.
+  const urls = [];
+  const re = /importScripts\s*\(([^)]*)\)/g;
+  let m;
+  while ((m = re.exec(code)) !== null) {
+    const lit = /'([^']+)'|"([^"]+)"/g;
+    let q;
+    while ((q = lit.exec(m[1])) !== null) urls.push(q[1] || q[2]);
+  }
+  return urls;
+}
 globalThis.Worker = class Worker extends EventTarget {
   constructor(url) {
     super();
     if (arguments.length === 0) throw new TypeError("Worker requires a script URL");
     url = `${url}`;
-    // Stored blob URLs are already canonical; avoid reparsing each worker's source.
     if (!url.startsWith('blob:') || globalThis.__blobStore?.[url] === undefined) {
       url = _urlResolveOp(url, _documentBase() || 'about:blank');
       if (!url) throw new TypeError("Failed to construct 'Worker': Invalid URL");
     }
-    // Internal state and handler slots are non-enumerable: a Chrome Worker
-    // instance exposes no own enumerable properties.
-    for (const [name, value] of [['onmessage', null], ['onerror', null],
-      ['onmessageerror', null], ['_terminated', false], ['_listeners', {}],
-      ['_scope', null], ['_url', url], ['_pendingMessages', []], ['_code', undefined]]) {
-      Object.defineProperty(this, name, {value, writable:true, configurable:true});
+    for (const name of ['onmessage', 'onerror', 'onmessageerror']) {
+      Object.defineProperty(this, name, {value:null, writable:true, configurable:true});
     }
+    const st = {terminated:false, scope:null, url, pending:[], code:undefined, imports:new Map()};
+    _workerState.set(this, st);
     const worker = this;
-
     const blob = globalThis.__blobStore?.[url];
     if (blob) {
-      worker._code = blob;
-      // Auto-start on next tick so caller can set onmessage first.
-      setTimeout(() => worker._autoRun(), 0);
+      st.code = blob;
+      setTimeout(() => worker._prepareAndRun(), 0);
       return;
     }
     (async () => {
       try {
         const resp = await fetch(url);
-        worker._url = resp.url || url;
-        worker._code = await resp.text();
-        if (!worker._terminated) worker._autoRun();
-      } catch(e) { if (worker.onerror) worker.onerror(e); }
+        st.url = resp.url || url;
+        st.code = await resp.text();
+        if (!st.terminated) await worker._prepareAndRun();
+      } catch(e) { worker._fireError(e); }
     })();
+  }
+  _fireError(e) {
+    const evt = typeof ErrorEvent === 'function'
+      ? new ErrorEvent('error', {message: e && e.message ? e.message : String(e), error: e})
+      : e;
+    if (typeof this.onerror === 'function') { try { this.onerror(evt); } catch (_) {} }
+    try { _eventTargetDispatch(this, evt, true); } catch (_) {}
+  }
+  async _prepareAndRun() {
+    const st = _workerState.get(this);
+    if (!st || st.terminated || st.scope || st.code === undefined) return;
+    // Prefetch literal importScripts targets (recursively, bounded).
+    const queue = _workerImportUrls(st.code);
+    let budget = 32;
+    while (queue.length && budget-- > 0) {
+      const raw = queue.shift();
+      let abs;
+      try { abs = new URL(raw, st.url).href; } catch (_) { continue; }
+      if (st.imports.has(abs)) continue;
+      try {
+        const text = abs.startsWith('data:')
+          ? _decodeDataScriptUrl(abs)
+          : await (await fetch(abs)).text();
+        st.imports.set(abs, text);
+        for (const nested of _workerImportUrls(text)) queue.push(nested);
+      } catch (_) { /* importScripts will throw at call time */ }
+    }
+    this._autoRun();
   }
   _makeScope() {
     const worker = this;
-    const workerUrl = worker._url;
+    const st = _workerState.get(this);
+    const workerUrl = st.url;
     const URLImpl = globalThis.URL;
     const fetchImpl = globalThis.fetch;
     const RequestImpl = globalThis.Request;
@@ -20004,20 +20067,42 @@ globalThis.Worker = class Worker extends EventTarget {
         return workerLocation;
       },
       onmessage: null,
+      onerror: null,
+      onmessageerror: null,
       WorkerGlobalScope: function WorkerGlobalScope() {},
       DedicatedWorkerGlobalScope: function DedicatedWorkerGlobalScope() {},
       postMessage: (msg) => {
-        if (worker._terminated) return;
-        const evt = { data: msg };
-        if (worker.onmessage) worker.onmessage(evt);
-        const ls = worker._listeners['message'] || [];
-        for (const h of ls) h(evt);
+        if (st.terminated) return;
+        let data = msg;
+        try { data = structuredClone(msg); } catch (_) {}
+        let origin = '';
+        try { origin = new URLImpl(workerUrl).origin; } catch (_) {}
+        const evt = new MessageEvent('message', {data, origin, source: null});
+        setTimeout(() => {
+          if (st.terminated) return;
+          if (typeof worker.onmessage === 'function') {
+            try { worker.onmessage(evt); } catch (e) { console.error(e); }
+          }
+          try { _eventTargetDispatch(worker, evt, true); } catch (e) { console.error(e); }
+        }, 0);
       },
-      addEventListener: (type, fn) => {
-        if (!scope._ev) scope._ev = {};
-        if (!scope._ev[type]) scope._ev[type] = [];
-        scope._ev[type].push(fn);
+      importScripts: (...urls) => {
+        for (const raw of urls) {
+          const abs = new URLImpl(String(raw), workerUrl).href;
+          const code = st.imports.get(abs);
+          if (code === undefined) {
+            throw new DOMException(
+              "Failed to execute 'importScripts' on 'WorkerGlobalScope': " +
+              "the script at '" + abs + "' could not be loaded", 'NetworkError');
+          }
+          // Evaluate in worker scope, like the main worker script.
+          const fn = new Function('scope', 'source', 'with (scope) { eval(source); }');
+          fn.call(scope, scope, code);
+        }
       },
+      addEventListener: (type, fn, options) => { _eventTargetAdd(scope, type, fn, options); },
+      removeEventListener: (type, fn, options) => { _eventTargetRemove(scope, type, fn, options); },
+      dispatchEvent: (event) => _eventTargetDispatch(scope, event, true),
       close: () => { worker.terminate(); },
       crypto: globalThis.crypto,
       Crypto: globalThis.Crypto,
@@ -20031,7 +20116,6 @@ globalThis.Worker = class Worker extends EventTarget {
       clearInterval: globalThis.clearInterval,
       scheduler: globalThis.scheduler,
       Scheduler: globalThis.Scheduler,
-      // Only URL resolution is worker-local; transport and its security policy stay shared.
       fetch(input, init = {}) {
         try {
           return fetchImpl.call(this, input instanceof RequestImpl ? input : new URLImpl(input, workerUrl).href, init);
@@ -20041,6 +20125,8 @@ globalThis.Worker = class Worker extends EventTarget {
       performance: globalThis.performance,
     };
     _markNative(Object.getOwnPropertyDescriptor(scope, 'location').get);
+    _markNative(scope.importScripts);
+    _markNative(scope.postMessage);
     Object.defineProperty(scope, 'Request', {value:class Request extends RequestImpl {
       constructor(input, init = {}) {
         super(input instanceof RequestImpl ? input : new URLImpl(input, workerUrl).href, init);
@@ -20058,21 +20144,12 @@ globalThis.Worker = class Worker extends EventTarget {
     _markNative(scope.Request.prototype.clone);
     _markNative(scope.Worker);
     scope.self = scope;
-    // A worker global carries the ECMAScript builtins and the worker-visible
-    // web APIs as properties. Bare identifiers already resolved through the
-    // page global via `with (scope)`, but code that treats `self` as the global
-    // object (Go's wasm_exec runs with `global = self`, reading `self.Object`,
-    // `self.Promise`, `self.JSON`, ...) saw undefined and the wasm panicked with
-    // "syscall/js: call of Value.Invoke on undefined".
     for (const name of WORKER_GLOBALS) {
       if (!(name in scope) && name in globalThis) {
         Object.defineProperty(scope, name, { value: globalThis[name], writable: true, configurable: true });
       }
     }
-    // Bare `globalThis` inside a worker is the worker scope, not the page window.
     Object.defineProperty(scope, 'globalThis', { value: scope, writable: true, configurable: true });
-    // Page-only globals must read as undefined in a worker. The with(scope)
-    // fallthrough would otherwise leak the page window/document into worker code.
     for (const name of ['document', 'window', 'localStorage', 'sessionStorage', 'screen',
       'history', 'alert', 'confirm', 'prompt', 'open', 'frames', 'parent', 'top', 'opener',
       'HTMLElement', 'HTMLCanvasElement', 'HTMLDocument', 'Element', 'Node', 'Document',
@@ -20082,8 +20159,6 @@ globalThis.Worker = class Worker extends EventTarget {
       Object.defineProperty(scope, name, { value: undefined, writable: true, configurable: true });
     }
     if (globalThis.Navigator) scope.WorkerNavigator = globalThis.Navigator;
-    // DedicatedWorkerGlobalScope prototype chain: self instanceof
-    // DedicatedWorkerGlobalScope (and WorkerGlobalScope/EventTarget) must hold.
     const WorkerGlobalScopeImpl = class WorkerGlobalScope extends EventTarget {};
     const DedicatedWorkerGlobalScopeImpl = class DedicatedWorkerGlobalScope extends WorkerGlobalScopeImpl {};
     scope.WorkerGlobalScope = WorkerGlobalScopeImpl;
@@ -20092,64 +20167,57 @@ globalThis.Worker = class Worker extends EventTarget {
     return scope;
   }
   _autoRun() {
-    if (this._terminated || this._scope || this._code === undefined) return;
+    const st = _workerState.get(this);
+    if (!st || st.terminated || st.scope || st.code === undefined) return;
     const scope = this._makeScope();
     try {
-      // Direct eval preserves script directives and resolves bare handler names
-      // against the worker scope. Run once so message closures retain their state.
       const fn = new Function('scope', 'source', 'with (scope) { eval(source); }');
-      fn.call(scope, scope, this._code);
+      fn.call(scope, scope, st.code);
     } catch(e) {
       console.error('Worker error:', e.message);
-      if (this.onerror) this.onerror(e);
+      this._fireError(e);
     } finally {
-      if (!this._terminated) {
-        this._scope = scope;
-        for (const data of this._pendingMessages.splice(0)) this.postMessage(data);
+      if (!st.terminated) {
+        st.scope = scope;
+        for (const data of st.pending.splice(0)) this.postMessage(data);
       }
     }
   }
   postMessage(data) {
-    if (this._terminated) return;
-    if (!this._scope) {
-      this._pendingMessages.push(data);
+    const st = _workerState.get(this);
+    if (!st || st.terminated) return;
+    if (!st.scope) {
+      st.pending.push(data);
       return;
     }
     const worker = this;
     setTimeout(() => {
-      if (worker._terminated || !worker._scope) return;
-      const scope = worker._scope;
+      if (st.terminated || !st.scope) return;
+      const scope = st.scope;
+      let cloned = data;
+      try { cloned = structuredClone(data); } catch (_) {}
+      let origin = '';
+      try { origin = new URL(st.url).origin; } catch (_) {}
+      const event = new MessageEvent('message', {data: cloned, origin, source: null});
       try {
-        const event = { data };
         if (typeof scope.onmessage === 'function') scope.onmessage.call(scope, event);
-        const evs = (scope._ev && scope._ev['message']) || [];
-        for (const handler of evs.slice()) handler.call(scope, event);
+        _eventTargetDispatch(scope, event, true);
       } catch(e) {
         console.error('Worker error:', e.message);
-        if (worker.onerror) worker.onerror(e);
+        worker._fireError(e);
       }
     }, 0);
   }
   terminate() {
-    this._terminated = true;
-    this._pendingMessages.length = 0;
-    this._scope = null;
-  }
-  addEventListener(type, fn) {
-    if (!this._listeners[type]) this._listeners[type] = [];
-    this._listeners[type].push(fn);
-  }
-  removeEventListener(type, fn) {
-    if (this._listeners[type]) this._listeners[type] = this._listeners[type].filter(h => h !== fn);
-  }
-  dispatchEvent(event) {
-    const ls = (this._listeners[event && event.type] || []).slice();
-    for (const h of ls) h.call(this, event);
-    return true;
+    const st = _workerState.get(this);
+    if (!st) return;
+    st.terminated = true;
+    st.pending.length = 0;
+    st.scope = null;
   }
 };
 _markNative(globalThis.Worker);
-for (const name of ['postMessage', 'terminate', 'addEventListener', 'removeEventListener', 'dispatchEvent']) {
+for (const name of ['postMessage', 'terminate']) {
   _markNative(globalThis.Worker.prototype[name]);
 }
 

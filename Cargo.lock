@@ -2084,6 +2084,7 @@ dependencies = [
  "obscura-browser",
  "obscura-cdp",
  "obscura-dom",
+ "obscura-identity",
  "obscura-js",
  "obscura-mcp",
  "obscura-net",

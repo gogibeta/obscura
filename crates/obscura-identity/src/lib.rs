@@ -86,6 +86,54 @@ pub enum Leak {
     LanguagesLocaleMismatch,
 }
 
+/// Accept-Language value for a language list (first = locale).
+pub fn accept_language_for(languages: &[&str]) -> String {
+    let mut out = String::new();
+    for (i, lang) in languages.iter().enumerate() {
+        if i == 0 {
+            out.push_str(lang);
+        } else {
+            let q = 1.0 - (i as f64) * 0.1;
+            out.push_str(&format!(",{};q={:.1}", lang, q));
+        }
+    }
+    out
+}
+
+/// Conservative country -> (locale, languages) for geoip coherence.
+/// Ambiguous/multilingual countries return None (keep identity locale)
+/// rather than guessing a language the exit IP does not imply.
+pub fn locale_for_country(code: &str) -> Option<(&'static str, &'static [&'static str])> {
+    Some(match code {
+        "US" => ("en-US", &["en-US", "en"]),
+        "CA" => ("en-CA", &["en-CA", "en"]),
+        "GB" => ("en-GB", &["en-GB", "en"]),
+        "DE" | "AT" => ("de-DE", &["de-DE", "de", "en"]),
+        "FR" => ("fr-FR", &["fr-FR", "fr", "en"]),
+        "IN" => ("en-IN", &["en-IN", "en"]),
+        "JP" => ("ja-JP", &["ja-JP", "ja", "en"]),
+        "AU" => ("en-AU", &["en-AU", "en"]),
+        "ES" => ("es-ES", &["es-ES", "es", "en"]),
+        "IT" => ("it-IT", &["it-IT", "it", "en"]),
+        "NL" => ("nl-NL", &["nl-NL", "nl", "en"]),
+        "PL" => ("pl-PL", &["pl-PL", "pl", "en"]),
+        "BR" => ("pt-BR", &["pt-BR", "pt", "en"]),
+        "MX" => ("es-MX", &["es-MX", "es", "en"]),
+        "KR" => ("ko-KR", &["ko-KR", "ko", "en"]),
+        _ => return None,
+    })
+}
+
+/// Languages for an explicit locale (OBSCURA_LOCALE), if recognized.
+pub fn languages_for_locale(locale: &str) -> Option<&'static [&'static str]> {
+    for code in ["US","CA","GB","DE","FR","IN","JP","AU","ES","IT","NL","PL","BR","MX","KR"] {
+        if let Some((loc, langs)) = locale_for_country(code) {
+            if loc == locale { return Some(langs); }
+        }
+    }
+    None
+}
+
 impl Identity {
     /// Validate internal coherence. An empty result means the identity is
     /// internally consistent and may be used for a browser context.
@@ -160,16 +208,7 @@ impl Identity {
     /// Accept-Language header value derived from the identity, so the header
     /// can never disagree with `navigator.language(s)`.
     pub fn accept_language(&self) -> String {
-        let mut out = String::new();
-        for (i, lang) in self.languages.iter().enumerate() {
-            if i == 0 {
-                out.push_str(lang);
-            } else {
-                let q = 1.0 - (i as f64) * 0.1;
-                out.push_str(&format!(",{};q={:.1}", lang, q));
-            }
-        }
-        out
+        accept_language_for(self.languages)
     }
 
     /// UA-CH brand list. Chromium derives the GREASE brand, its version, and
@@ -625,5 +664,17 @@ mod tests {
     #[test]
     fn accept_language_matches_languages() {
         assert_eq!(default_identity().accept_language(), "en-US,en;q=0.9");
+        assert_eq!(accept_language_for(&["de-DE", "de", "en"]), "de-DE,de;q=0.9,en;q=0.8");
+    }
+
+    #[test]
+    fn locale_for_country_conservative() {
+        assert_eq!(locale_for_country("DE").unwrap().0, "de-DE");
+        assert_eq!(locale_for_country("FR").unwrap().0, "fr-FR");
+        assert_eq!(locale_for_country("US").unwrap().0, "en-US");
+        assert!(locale_for_country("CH").is_none());
+        assert!(locale_for_country("XX").is_none());
+        assert_eq!(languages_for_locale("fr-FR").unwrap()[0], "fr-FR");
+        assert!(languages_for_locale("xx-XX").is_none());
     }
 }

@@ -451,7 +451,10 @@ async fn apply_geoip(proxy: Option<&str>, allow_private_network: bool, stealth: 
     let geo_set = std::env::var("OBSCURA_GEOLOCATION")
         .map(|v| !v.trim().is_empty())
         .unwrap_or(false);
-    if tz_set && geo_set {
+    let locale_set = std::env::var("OBSCURA_LOCALE")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    if tz_set && geo_set && locale_set {
         return;
     }
     let custom_url = std::env::var("OBSCURA_GEOIP_URL")
@@ -527,7 +530,8 @@ async fn apply_geoip(proxy: Option<&str>, allow_private_network: bool, stealth: 
         if let Ok(Ok(response)) = response {
             if response.status == 200 {
                 if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&response.body) {
-                    let has_tz = parsed.get("timezone").is_some();
+                    let has_tz = parsed.get("timezone").is_some()
+                        || parsed.get("country_code").is_some();
                     if has_tz {
                         value = Some(parsed);
                         break;
@@ -578,13 +582,48 @@ async fn apply_geoip(proxy: Option<&str>, allow_private_network: bool, stealth: 
             }
         }
     }
+    if !locale_set {
+        // Both providers carry country_code; map conservatively so
+        // navigator/Intl/Accept-Language agree with the exit region
+        // (a fr-FR exit claiming en-US + Europe/Paris is incoherent).
+        if let Some(code) = value.get("country_code").and_then(|v| v.as_str()) {
+            let code = code.trim().to_ascii_uppercase();
+            if code.len() == 2 {
+                if let Some((locale, _)) = obscura_identity::locale_for_country(&code) {
+                    unsafe {
+                        std::env::set_var("OBSCURA_LOCALE", locale);
+                    }
+                    eprintln!("geoip: locale aligned to {locale} ({code})");
+                }
+            }
+        }
+    }
+}
+
+/// Proxy the selected command will actually use: subcommand --proxy wins
+/// over global; serve also falls back to OBSCURA_PROXY. Geoip must look up
+/// this exit, not the global one.
+fn effective_proxy(args: &Args) -> Option<String> {
+    let command_proxy = match &args.command {
+        Some(Command::Serve { proxy, .. }) => proxy.clone(),
+        Some(Command::Mcp { proxy, .. }) => proxy.clone(),
+        _ => None,
+    };
+    let merged = merge_proxy(args.proxy.clone(), command_proxy);
+    match &args.command {
+        Some(Command::Serve { .. }) => merged.or_else(|| {
+            std::env::var("OBSCURA_PROXY").ok().filter(|s| !s.is_empty())
+        }),
+        _ => merged,
+    }
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn run_cli() -> anyhow::Result<()> {
     let args = Args::parse();
 
-    apply_geoip(args.proxy.as_deref(), args.allow_private_network, args.stealth).await;
+    let geoip_proxy = effective_proxy(&args);
+    apply_geoip(geoip_proxy.as_deref(), args.allow_private_network, args.stealth).await;
 
     // Pin the process timezone before V8/ICU reads it. V8 sources the zone for
     // both Date (getTimezoneOffset, toString) and Intl.DateTimeFormat from TZ; left

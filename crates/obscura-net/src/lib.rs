@@ -22,7 +22,7 @@ pub use encoding::{
     url_encode_query,
 };
 pub use robots::RobotsCache;
-pub use blocklist::is_blocked as is_tracker_blocked;
+pub use blocklist::{is_blocked as is_tracker_blocked, tracker_blocking_enabled, tracker_blocking_from_env};
 #[cfg(feature = "stealth")]
 pub use wreq_client::{
     StealthHttpClient, STEALTH_NAVIGATOR_PLATFORM, STEALTH_UA_PLATFORM,

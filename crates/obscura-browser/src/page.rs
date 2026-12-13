@@ -1123,6 +1123,12 @@ impl Page {
                 context.allow_private_network,
             ).with_user_agent(context.user_agent_override.clone());
             client.allow_file_access = context.allow_file_access;
+            if let Ok(mut guard) = client.accept_language.try_write() {
+                *guard = obscura_identity::languages_for_locale(&context.locale)
+                    .map(obscura_identity::accept_language_for)
+                    .unwrap_or_else(|| context.identity.accept_language());
+            }
+            client.block_trackers = context.http_client.block_trackers;
             Some(Arc::new(client))
         } else {
             None
@@ -1732,7 +1738,7 @@ impl Page {
     pub fn set_locale_override(&mut self, locale: Option<String>) {
         self.locale_override = locale.filter(|locale| !locale.is_empty());
         if let Some(js) = &mut self.js {
-            js.set_locale(self.locale_override.as_deref().unwrap_or("en-US"));
+            js.set_locale(self.locale_override.as_deref().unwrap_or(&self.context.locale));
         }
     }
 
@@ -2056,9 +2062,9 @@ impl Page {
             );
         }
         rt.set_identity(self.context.identity);
-        if let Some(locale) = &self.locale_override {
-            rt.set_locale(locale);
-        }
+        // Effective locale (geoip country / OBSCURA_LOCALE) wins over the
+        // identity locale; a CDP locale override wins over both.
+        rt.set_locale(self.locale_override.as_deref().unwrap_or(&self.context.locale));
         if let Some((lat, lon)) = env_geolocation() {
             rt.set_geolocation(lat, lon);
         }

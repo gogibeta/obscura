@@ -72,14 +72,6 @@ pub const STEALTH_UA_PLATFORM: &str = "Windows";
 pub const STEALTH_UA_PLATFORM_VERSION: &str = "15.0.0";
 
 #[cfg(feature = "stealth")]
-fn tracker_blocking_enabled(value: Option<&str>) -> bool {
-    !matches!(
-        value.map(str::trim),
-        Some(value) if matches!(value.to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off")
-    )
-}
-
-#[cfg(feature = "stealth")]
 fn is_tracker_blocked(url: &Url, block_trackers: bool) -> bool {
     block_trackers && url.host_str().is_some_and(crate::blocklist::is_blocked)
 }
@@ -209,6 +201,9 @@ pub struct StealthHttpClient {
     pub in_flight: Arc<std::sync::atomic::AtomicU32>,
     user_agent: Option<String>,
     user_agent_hints: Option<(String, String)>,
+    /// Accept-Language matching the effective locale; the wreq emulation
+    /// default is en-US regardless of identity/geoip locale.
+    pub accept_language: RwLock<String>,
 }
 
 /// Scripted fetch exposes these headers before consuming the bounded body.
@@ -302,14 +297,13 @@ impl StealthHttpClient {
             client,
             allow_private_network,
             allow_file_access: false,
-            block_trackers: tracker_blocking_enabled(
-                std::env::var("OBSCURA_BLOCK_TRACKERS").ok().as_deref(),
-            ),
+            block_trackers: crate::blocklist::tracker_blocking_from_env(),
             cookie_jar,
             extra_headers: RwLock::new(HashMap::new()),
             in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             user_agent: None,
             user_agent_hints: None,
+            accept_language: RwLock::new("en-US,en;q=0.9".to_string()),
         }
     }
 
@@ -404,17 +398,6 @@ impl StealthHttpClient {
 
         let mut current_url = url.clone();
 
-        if is_tracker_blocked(&current_url, self.block_trackers) {
-            tracing::debug!("Blocked tracker: {}", current_url);
-            return Ok(Response {
-                status: 0,
-                url: current_url,
-                headers: HashMap::new(),
-                body: Vec::new(),
-                redirected_from: Vec::new(),
-            });
-        }
-
         let mut redirects = Vec::new();
         let mut redirect_tainted = false;
         let mut referrer = request.referrer.clone().or_else(|| request.initiator.clone());
@@ -424,6 +407,16 @@ impl StealthHttpClient {
         // 21 requests, so the 20th hop is followed and only the 21st fails.
         for _ in 0..=20 {
             validate_request_mode(&request, &current_url)?;
+            if is_tracker_blocked(&current_url, self.block_trackers) {
+                tracing::debug!("Blocked tracker: {}", current_url);
+                return Ok(Response {
+                    status: 0,
+                    url: current_url.clone(),
+                    headers: HashMap::new(),
+                    body: Vec::new(),
+                    redirected_from: redirects,
+                });
+            }
             let mut req = self.client.request(method.clone(), current_url.as_str());
 
             req = req
@@ -472,6 +465,12 @@ impl StealthHttpClient {
                     if !effective_headers.keys().any(|name| name.eq_ignore_ascii_case("sec-ch-ua-platform")) {
                         req = req.header("sec-ch-ua-platform", sec_ch_ua_platform.as_str());
                     }
+                }
+            }
+            if !effective_headers.keys().any(|k| k.eq_ignore_ascii_case("accept-language")) {
+                let al = self.accept_language.read().await;
+                if !al.is_empty() {
+                    req = req.header("accept-language", al.as_str());
                 }
             }
             for (k, v) in effective_headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("user-agent")) {
@@ -688,6 +687,12 @@ impl StealthHttpClient {
                 }
             }
         }
+        if !headers.keys().chain(extra_headers.keys()).any(|k| k.eq_ignore_ascii_case("accept-language")) {
+            let al = self.accept_language.read().await;
+            if !al.is_empty() {
+                req = req.header("accept-language", al.as_str());
+            }
+        }
         for (k, v) in extra_headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("user-agent")) {
             if (k.eq_ignore_ascii_case("sec-ch-ua") || k.eq_ignore_ascii_case("sec-ch-ua-platform"))
                 && headers.keys().any(|name| name.eq_ignore_ascii_case(k)) {
@@ -756,7 +761,7 @@ mod tests {
 
     use super::{
         StealthHttpClient, is_tracker_blocked, send_get_with_connection_reset_retry,
-        tracker_blocking_enabled,
+        
     };
     use crate::client::{ObscuraNetError, SsrfGuardResolver};
     use crate::cookies::CookieJar;
@@ -918,7 +923,7 @@ mod tests {
             Some("invalid"),
         ] {
             assert!(
-                tracker_blocking_enabled(value),
+                crate::blocklist::tracker_blocking_enabled(value),
                 "{value:?} must leave tracker blocking enabled"
             );
         }
@@ -926,7 +931,7 @@ mod tests {
             Some("0"), Some("false"), Some(" NO "), Some("off"), Some(" FALSE "),
         ] {
             assert!(
-                !tracker_blocking_enabled(value),
+                !crate::blocklist::tracker_blocking_enabled(value),
                 "{value:?} must disable tracker blocking"
             );
         }
@@ -964,9 +969,7 @@ mod tests {
     #[test]
     fn tracker_blocking_constructor_reads_environment() {
         let client = StealthHttpClient::new(Arc::new(CookieJar::new()));
-        let expected = tracker_blocking_enabled(
-            std::env::var("OBSCURA_BLOCK_TRACKERS").ok().as_deref(),
-        );
+        let expected = crate::blocklist::tracker_blocking_from_env();
         assert_eq!(client.block_trackers, expected);
     }
 
@@ -1109,6 +1112,7 @@ mod tests {
             in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             user_agent: None,
             user_agent_hints: None,
+            accept_language: tokio::sync::RwLock::new("en-US,en;q=0.9".to_string()),
         };
         let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
         let error = client

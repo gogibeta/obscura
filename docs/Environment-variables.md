@@ -185,18 +185,28 @@ These tune the browser identity the engine presents so it stays internally consi
 
 ### `OBSCURA_BLOCK_TRACKERS`
 
-Controls the tracker blocklist used by the stealth HTTP transport. It is on by
+Controls the tracker blocklist used by every transport in stealth mode (wreq and reqwest, including redirect hops). It is on by
 default so `--stealth` retains its current privacy-first behavior. Set it to
 `0`, `false`, `no`, or `off` to keep the stealth TLS/browser fingerprint while
 allowing tracker requests.
 
-The setting is read when a stealth client is created. Values are case-insensitive
+The setting is read when a context/client is created. Values are case-insensitive
 and surrounding whitespace is ignored; unset, empty, and unrecognized values keep
-blocking enabled. Non-stealth transport settings and SSRF protection are unchanged.
+blocking enabled. Challenge infrastructure (Cloudflare, hCaptcha, reCAPTCHA,
+DataDome, PerimeterX, Kasada, Arkose) is always allowlisted. Non-stealth mode
+never blocks trackers.
 
 ```bash
 OBSCURA_BLOCK_TRACKERS=0 obscura --stealth fetch https://example.com
 ```
+
+### `OBSCURA_LOCALE`
+
+Effective locale for `navigator.language(s)`, `Intl`, and `Accept-Language`
+on both transports. Recognized values: en-US, en-CA, en-GB, de-DE, fr-FR,
+en-IN, ja-JP, en-AU, es-ES, it-IT, nl-NL, pl-PL, pt-BR, es-MX, ko-KR.
+In stealth mode geoip sets it from the exit IP country when unset
+(`OBSCURA_GEOIP=0` opts out); an explicit value always wins.
 
 ### `OBSCURA_TIMEZONE`
 

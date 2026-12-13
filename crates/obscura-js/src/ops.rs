@@ -2962,11 +2962,15 @@ pub(crate) fn identity_value(state: &ObscuraState, name: &str) -> serde_json::Va
             // A locale override (CDP setLocaleOverride) wins over the
             // identity's recorded languages, matching `language` above.
             Some(language) => {
-                let base = language.split('-').next().unwrap_or(language).to_string();
-                if base != *language {
-                    serde_json::json!([language, base])
+                if let Some(langs) = obscura_identity::languages_for_locale(language) {
+                    serde_json::json!(langs)
                 } else {
-                    serde_json::json!([language])
+                    let base = language.split('-').next().unwrap_or(language).to_string();
+                    if base != *language {
+                        serde_json::json!([language, base])
+                    } else {
+                        serde_json::json!([language])
+                    }
                 }
             }
             None => match identity {
@@ -5418,6 +5422,21 @@ async fn fetch_url_inner(
     let custom_headers: std::collections::HashMap<String, String> =
         override_headers.unwrap_or_else(|| serde_json::from_str(&headers_json).unwrap_or_default());
 
+    // Tracker blocking applies to scripted fetch/XHR too, before any CORS
+    // preflight leaves (preflight to a tracker host was a bypass).
+    if let Some(client) = &http_client {
+        if client.block_trackers {
+            if let Ok(parsed) = url::Url::parse(&url) {
+                if parsed.host_str().is_some_and(obscura_net::is_tracker_blocked) {
+                    return Ok(serde_json::json!({
+                        "status": 0, "body": "", "url": url, "blocked": true,
+                        "headers": {},
+                    }).to_string());
+                }
+            }
+        }
+    }
+
     // Passive request observation (non-blocking). Fires for every request that
     // reaches the network (Fulfill/Fail from the interception channel short-
     // circuit earlier). on_request/on_response previously fired only for
@@ -5620,6 +5639,17 @@ async fn fetch_url_inner(
             .any(|k| k.eq_ignore_ascii_case("user-agent"))
         {
             req = req.header("User-Agent", &user_agent);
+        }
+        if !current_headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("accept-language"))
+        {
+            if let Some(client) = &http_client {
+                let al = client.accept_language.read().await;
+                if !al.is_empty() {
+                    req = req.header("Accept-Language", al.as_str());
+                }
+            }
         }
 
         for (k, v) in &current_headers {

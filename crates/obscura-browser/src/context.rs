@@ -24,6 +24,10 @@ pub struct BrowserContext {
     /// The coherence-validated identity every fingerprint surface in this
     /// context derives from (screen, GPU, timezone, locale, hardware).
     pub identity: &'static obscura_identity::Identity,
+    /// Effective locale: OBSCURA_LOCALE (explicit or geoip country) when
+    /// recognized, else the identity locale. Navigator, Intl and
+    /// Accept-Language all derive from this one value.
+    pub locale: String,
     pub proxy_url: Option<String>,
     pub robots_cache: Arc<RobotsCache>,
     pub obey_robots: bool,
@@ -185,10 +189,18 @@ impl BrowserContext {
             proxy_url.as_deref(),
             allow_private_network,
         );
-        if stealth {
-            client.block_trackers = true;
-        }
+        // Unified env control: OBSCURA_BLOCK_TRACKERS=0 disables blocking
+        // on this reqwest transport exactly as on the wreq transport.
+        client.block_trackers = stealth && obscura_net::tracker_blocking_from_env();
         let identity = crate::profiles::select_identity(stealth);
+        let locale = std::env::var("OBSCURA_LOCALE")
+            .ok()
+            .filter(|l| obscura_identity::languages_for_locale(l.trim()).is_some())
+            .map(|l| l.trim().to_string())
+            .unwrap_or_else(|| identity.locale.to_string());
+        let accept_language = obscura_identity::languages_for_locale(&locale)
+            .map(obscura_identity::accept_language_for)
+            .unwrap_or_else(|| identity.accept_language());
         let user_agent_override = user_agent.clone();
         if let Some(ua) = user_agent_override.as_deref() {
             if obscura_identity::user_agent_override_warning(identity, ua).is_some() {
@@ -221,7 +233,7 @@ impl BrowserContext {
             *guard = resolved_ua.clone();
         }
         if let Ok(mut guard) = client.accept_language.try_write() {
-            *guard = identity.accept_language();
+            *guard = accept_language;
         }
         let http_client = Arc::new(client);
         let local_storage = Arc::new(OriginStorage::default());
@@ -241,6 +253,7 @@ impl BrowserContext {
             ua_platform,
             ua_platform_version,
             identity,
+            locale,
             proxy_url,
             robots_cache: Arc::new(RobotsCache::new()),
             obey_robots: false,
@@ -300,15 +313,17 @@ impl BrowserContext {
             self.proxy_url.as_deref(),
             self.allow_private_network,
         );
-        if self.stealth {
-            client.block_trackers = true;
-        }
+        // Inherit the template value so copies cannot drift if the env
+        // changes mid-process.
+        client.block_trackers = self.http_client.block_trackers;
         client.set_allow_file_access(self.allow_file_access);
         if let Ok(mut guard) = client.user_agent.try_write() {
             *guard = self.user_agent.clone();
         }
         if let Ok(mut guard) = client.accept_language.try_write() {
-            *guard = self.identity.accept_language();
+            *guard = obscura_identity::languages_for_locale(&self.locale)
+                .map(obscura_identity::accept_language_for)
+                .unwrap_or_else(|| self.identity.accept_language());
         }
 
         BrowserContext {
@@ -331,6 +346,7 @@ impl BrowserContext {
             ua_platform: self.ua_platform.clone(),
             ua_platform_version: self.ua_platform_version.clone(),
             identity: self.identity,
+            locale: self.locale.clone(),
             proxy_url: self.proxy_url.clone(),
             robots_cache: Arc::new(RobotsCache::new()),
             obey_robots: self.obey_robots,

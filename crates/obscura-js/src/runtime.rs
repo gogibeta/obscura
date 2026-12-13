@@ -83,7 +83,7 @@ impl ClassicCodeCacheEntry {
     }
 }
 
-const CLASSIC_CODE_CACHE_BYTES: usize = 32 * 1024 * 1024;
+const CLASSIC_CODE_CACHE_BYTES: usize = 16 * 1024 * 1024;
 // ponytail: bounded FIFO; only add LRU bookkeeping if eviction profiles justify it.
 static CLASSIC_CODE_CACHE: std::sync::Mutex<std::collections::VecDeque<ClassicCodeCacheEntry>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
@@ -833,7 +833,15 @@ impl ObscuraJsRuntime {
             // locale the other surfaces claim (#734). This is process-global.
             // Set it under the first-creation lock, before parallel restorations.
             if !ISOLATE_INITIALIZED.load(std::sync::atomic::Ordering::Relaxed) {
-                deno_core::v8::icu::set_default_locale("en-US");
+                // OBSCURA_LOCALE is set by geoip/explicit config before the
+                // first isolate; validate it so a bogus value cannot pin
+                // ICU to a locale navigator does not claim.
+                let locale = std::env::var("OBSCURA_LOCALE")
+                    .ok()
+                    .filter(|l| obscura_identity::languages_for_locale(l.trim()).is_some())
+                    .map(|l| l.trim().to_string())
+                    .unwrap_or_else(|| "en-US".to_string());
+                deno_core::v8::icu::set_default_locale(&locale);
             }
 
             let mut runtime = JsRuntime::new(RuntimeOptions {

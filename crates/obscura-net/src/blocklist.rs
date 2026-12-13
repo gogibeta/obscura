@@ -37,7 +37,25 @@ static ALLOWLIST: &[&str] = &[
     "arkoselabs.com",
 ];
 
+/// Tracker blocking is default-on in stealth; only an explicit opt-out
+/// disables it. Shared by every transport so OBSCURA_BLOCK_TRACKERS=0 is
+/// honored identically on wreq and reqwest paths.
+pub fn tracker_blocking_enabled(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(str::trim),
+        Some(value) if matches!(value.to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off")
+    )
+}
+
+pub fn tracker_blocking_from_env() -> bool {
+    tracker_blocking_enabled(std::env::var("OBSCURA_BLOCK_TRACKERS").ok().as_deref())
+}
+
 pub fn is_blocked(host: &str) -> bool {
+    // Url::host_str lowercases, but direct callers may not; a trailing-dot
+    // host must not slip the suffix walk.
+    let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+    let host = normalized.as_str();
     if ALLOWLIST
         .iter()
         .any(|d| host == *d || host.ends_with(&format!(".{d}")))
@@ -93,11 +111,25 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn test_challenge_infra_allowlisted() {
-        assert!(!is_blocked("static.cloudflareinsights.com"));
-        assert!(!is_blocked("cloudflareinsights.com"));
-        assert!(!is_blocked("challenges.cloudflare.com"));
+        for host in ALLOWLIST {
+            assert!(!is_blocked(host), "{host} must be allowlisted");
+            assert!(!is_blocked(&format!("sub.{host}")), "sub.{host} must be allowlisted");
+            assert!(!is_blocked(&format!("{host}.")), "{host}. must be allowlisted");
+        }
+        // Lookalikes are not the allowlisted host.
+        assert!(is_blocked("www.google-analytics.com."));
+        assert!(is_blocked("WWW.GOOGLE-ANALYTICS.COM"));
+    }
+
+    #[test]
+    fn tracker_blocking_env_opt_out_only() {
+        for value in [None, Some(""), Some("1"), Some("true"), Some("invalid")] {
+            assert!(tracker_blocking_enabled(value), "{value:?}");
+        }
+        for value in [Some("0"), Some("false"), Some(" NO "), Some("off")] {
+            assert!(!tracker_blocking_enabled(value), "{value:?}");
+        }
     }
 
     #[test]

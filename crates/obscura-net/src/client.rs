@@ -903,7 +903,7 @@ pub struct ObscuraHttpClient {
 }
 
 const RESOURCE_CACHE_MAX_ENTRIES: usize = 256;
-const RESOURCE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const RESOURCE_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 struct ResourceCacheKey {
@@ -1556,20 +1556,6 @@ impl ObscuraHttpClient {
 
         let mut method = initial_method;
         let mut body = initial_body;
-        if self.block_trackers {
-            if let Some(host) = url.host_str() {
-                if crate::blocklist::is_blocked(host) {
-                    tracing::debug!("Blocked tracker: {}", url);
-                    return Ok(Response {
-                        status: 0,
-                        url: url.clone(),
-                        headers: HashMap::new(),
-                        body: Vec::new(),
-                        redirected_from: Vec::new(),
-                    });
-                }
-            }
-        }
 
         let mut current_url = url.clone();
         let mut redirects = Vec::new();
@@ -1585,6 +1571,20 @@ impl ObscuraHttpClient {
 
         for _redirect_count in 0..=max_redirects {
             validate_request_mode(&request, &current_url)?;
+            // Rechecked per hop: a redirect into a tracker host is blocked
+            // exactly like a direct request to it.
+            if self.block_trackers
+                && current_url.host_str().is_some_and(crate::blocklist::is_blocked)
+            {
+                tracing::debug!("Blocked tracker: {}", current_url);
+                return Ok(Response {
+                    status: 0,
+                    url: current_url.clone(),
+                    headers: HashMap::new(),
+                    body: Vec::new(),
+                    redirected_from: redirects,
+                });
+            }
             let request_info = RequestInfo {
                 url: current_url.clone(),
                 method: method.to_string(),
