@@ -3718,6 +3718,10 @@ impl Page {
         }
         let deadline = tokio::time::Instant::now() + self.navigation_timeout();
         self.network_events.clear();
+        // Prior-document response bodies are not served after navigation;
+        // retaining them across sites was up to 256 MiB of session RSS.
+        self.response_bodies.clear();
+        self.response_body_order.clear();
         let mut current_url = url_str.to_string();
         let mut current_method = method.to_string();
         let mut current_body = body.to_string();
@@ -5138,9 +5142,19 @@ impl Page {
         }
         self.response_bodies.insert(request_id.clone(), make_stored());
         self.response_body_order.push_back(request_id);
-        while self.response_body_order.len() > max_entries {
+        // Total byte budget on top of the per-entry cap: 128 entries x 2 MiB
+        // was 256 MiB of designed retention.
+        let total_limit = std::env::var("OBSCURA_NETWORK_BODY_BUFFER_TOTAL_BYTES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(16 * 1024 * 1024);
+        while self.response_body_order.len() > max_entries
+            || self.response_bodies.values().map(|b| b.stored_len()).sum::<usize>() > total_limit
+        {
             if let Some(oldest) = self.response_body_order.pop_front() {
                 self.response_bodies.remove(&oldest);
+            } else {
+                break;
             }
         }
     }

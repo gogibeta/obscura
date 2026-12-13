@@ -130,6 +130,14 @@ impl CachedNetworkResponseBody {
         }
     }
 
+    pub fn stored_len(&self) -> usize {
+        match self {
+            Self::Raw { bytes, .. } => bytes.len(),
+            Self::Bytes { bytes, .. } => bytes.len(),
+            Self::Encoded(body) => body.body.len(),
+        }
+    }
+
     pub fn into_bytes(self) -> Option<Vec<u8>> {
         match self {
             Self::Raw { bytes, .. } => Some(bytes),
