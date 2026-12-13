@@ -1100,13 +1100,29 @@ fn tool_snapshot(args: &Value, state: &mut BrowserState) -> Result<String, Strin
     let title = truncate(&page.title, 256);
     if max_chars == 0 { return Ok(format!("URL: {url}\nTitle: {title}")); }
     let context = accessibility_context(page);
-    let body_text = page.with_dom(|dom| {
+    let mut body_text = page.with_dom(|dom| {
         if let Ok(Some(body)) = dom.query_selector("body") {
             extract_text(dom, body, context.as_ref())
         } else {
             String::new()
         }
     }).unwrap_or_default();
+    // Some sites keep the real content in the DOM under visibility:hidden
+    // until a verification step completes (Bing SERP does this). The agent
+    // still needs that content, so when the visible text is tiny but the
+    // unfiltered DOM text is much larger, fall back to the unfiltered text.
+    if body_text.trim().len() < 500 {
+        let unfiltered = page.with_dom(|dom| {
+            if let Ok(Some(body)) = dom.query_selector("body") {
+                extract_text(dom, body, None)
+            } else {
+                String::new()
+            }
+        }).unwrap_or_default();
+        if unfiltered.trim().len() > body_text.trim().len() * 4 + 500 {
+            body_text = unfiltered;
+        }
+    }
 
     let lines = context.as_ref().map(|context| interactive_lines(state, context, usize::MAX)).unwrap_or_default();
     let mut content = String::new();

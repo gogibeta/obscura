@@ -17231,6 +17231,7 @@ class _RemoteWindow {
   }
   get top() { return this.closed ? null : _windowForContext(0); }
   get opener() { return null; }
+  get location() { return _remoteLocationFor(this); }
   get closed() { return __obscuraCore.ops.op_frame_relation(_remoteContextId(this), 4, 0, '') !== 1; }
   get length() { return __obscuraCore.ops.op_frame_relation(_remoteContextId(this), 0, 0, ''); }
   focus() {}
@@ -17239,6 +17240,20 @@ class _RemoteWindow {
 }
 _markNative(_RemoteWindow.prototype.postMessage);
 
+// Cross-origin Location: only href assignment and replace() are allowed;
+// reading href or any other property throws, matching Chrome.
+class _RemoteLocation {
+  set href(_value) {}
+  get href() { throw _remoteAccessError(); }
+  replace(_url) {}
+  toString() { throw _remoteAccessError(); }
+}
+const _remoteLocations = new WeakMap();
+function _remoteLocationFor(win) {
+  let loc = _remoteLocations.get(win);
+  if (!loc) { loc = new _RemoteLocation(); _remoteLocations.set(win, loc); }
+  return loc;
+}
 const _remoteContextIds = new WeakMap();
 function _remoteContextId(window) {
   const id = _remoteContextIds.get(window);
@@ -19934,8 +19949,9 @@ const WORKER_GLOBALS = [
   'RTCRtpSender', 'RTCRtpReceiver', 'RTCPeerConnectionIceEvent',
 ];
 
-globalThis.Worker = class Worker {
+globalThis.Worker = class Worker extends EventTarget {
   constructor(url) {
+    super();
     if (arguments.length === 0) throw new TypeError("Worker requires a script URL");
     url = `${url}`;
     // Stored blob URLs are already canonical; avoid reparsing each worker's source.
@@ -19943,13 +19959,13 @@ globalThis.Worker = class Worker {
       url = _urlResolveOp(url, _documentBase() || 'about:blank');
       if (!url) throw new TypeError("Failed to construct 'Worker': Invalid URL");
     }
-    this.onmessage = null;
-    this.onerror = null;
-    this._terminated = false;
-    this._listeners = {};
-    this._scope = null;
-    this._url = url;
-    this._pendingMessages = [];
+    // Internal state and handler slots are non-enumerable: a Chrome Worker
+    // instance exposes no own enumerable properties.
+    for (const [name, value] of [['onmessage', null], ['onerror', null],
+      ['onmessageerror', null], ['_terminated', false], ['_listeners', {}],
+      ['_scope', null], ['_url', url], ['_pendingMessages', []], ['_code', undefined]]) {
+      Object.defineProperty(this, name, {value, writable:true, configurable:true});
+    }
     const worker = this;
 
     const blob = globalThis.__blobStore?.[url];
@@ -20126,7 +20142,16 @@ globalThis.Worker = class Worker {
   removeEventListener(type, fn) {
     if (this._listeners[type]) this._listeners[type] = this._listeners[type].filter(h => h !== fn);
   }
+  dispatchEvent(event) {
+    const ls = (this._listeners[event && event.type] || []).slice();
+    for (const h of ls) h.call(this, event);
+    return true;
+  }
 };
+_markNative(globalThis.Worker);
+for (const name of ['postMessage', 'terminate', 'addEventListener', 'removeEventListener', 'dispatchEvent']) {
+  _markNative(globalThis.Worker.prototype[name]);
+}
 
 globalThis.__blobStore = globalThis.__blobStore || {};
 URL.createObjectURL = function(blob) {

@@ -2661,6 +2661,8 @@ impl Page {
         }
 
         let client = self.http_client.clone();
+        #[cfg(feature = "stealth")]
+        let stealth_client = self.stealth_client.clone();
         let page_callbacks = self.callbacks.clone();
         let script_initiator = self
             .url
@@ -2671,6 +2673,8 @@ impl Page {
             .iter()
             .map(|(idx, url)| {
                 let client = client.clone();
+                #[cfg(feature = "stealth")]
+                let stealth_client = stealth_client.clone();
                 let cbs = page_callbacks.clone();
                 let initiator = script_initiator.clone();
                 let url = url.clone();
@@ -2717,10 +2721,21 @@ impl Page {
                         return Some((idx, url, Ok((None, resp)), None));
                     }
                     let request = ResourceRequest::subresource(ResourceType::Script, &initiator);
-                    match client
+                    #[cfg(feature = "stealth")]
+                    let fetch_result = if let Some(stealth_client) = stealth_client {
+                        stealth_client
+                            .fetch_resource_with_callbacks(&parsed, request, Some(&cbs))
+                            .await
+                    } else {
+                        client
+                            .fetch_resource_with_callbacks(&parsed, request, Some(&cbs))
+                            .await
+                    };
+                    #[cfg(not(feature = "stealth"))]
+                    let fetch_result = client
                         .fetch_resource_with_callbacks(&parsed, request, Some(&cbs))
-                        .await
-                    {
+                        .await;
+                    match fetch_result {
                         Ok(resp) => Some((idx, url, Ok((None, resp)), None)),
                         Err(e) => {
                             tracing::warn!("Failed to fetch script {}: {}", url, e);
@@ -3442,7 +3457,7 @@ impl Page {
             let warmup_ms = std::env::var("OBSCURA_RENDER_RESOURCE_SETTLE_WARMUP_MS")
                 .ok()
                 .and_then(|value| value.parse::<u64>().ok())
-                .unwrap_or(1_000);
+                .unwrap_or(100);
             let remaining_ms = remaining_settle_resource_warmup_ms(
                 max_ms,
                 settle_started.elapsed(),
@@ -4022,7 +4037,7 @@ impl Page {
             let warmup_ms = std::env::var("OBSCURA_RENDER_RESOURCE_WARMUP_MS")
                 .ok()
                 .and_then(|value| value.parse::<u64>().ok())
-                .unwrap_or(1_000);
+                .unwrap_or(250);
             let _ = self.prepare_screenshot_resources(warmup_ms).await;
         }
 
@@ -4055,7 +4070,7 @@ impl Page {
             let warmup_ms = std::env::var("OBSCURA_RENDER_RESOURCE_POST_SCRIPT_WARMUP_MS")
                 .ok()
                 .and_then(|value| value.parse::<u64>().ok())
-                .unwrap_or(1_000);
+                .unwrap_or(100);
             let _ = self.prepare_screenshot_resources(warmup_ms).await;
         }
 
@@ -4454,11 +4469,16 @@ impl Page {
     #[cfg(feature = "render")]
     pub async fn prepare_screenshot_resources(&mut self, max_ms: u64) -> usize {
         let started = std::time::Instant::now();
-        if max_ms == 0 || self.js.is_none() {
+        if self.js.is_none() {
             return 0;
         }
         let mut loaded = 0;
         self.spawn_pending_render_resources();
+        if max_ms == 0 {
+            // Spawn-only: loads progress in the background without gating
+            // navigation; capture paths wait with their own deadline.
+            return self.drain_render_resource_results();
+        }
         let had_pending = self.has_pending_render_resources();
         let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(max_ms);
         let Some(notify) = self.js.as_ref().map(|js| js.render_resource_notify()) else {

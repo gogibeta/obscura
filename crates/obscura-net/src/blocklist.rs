@@ -24,7 +24,18 @@ fn blocklist() -> &'static HashSet<&'static str> {
 /// Challenge infrastructure that must never be tracker-blocked: blocking
 /// Cloudflare's own beacon/Turnstile hosts is a signal real Chrome never
 /// emits and stalls Turnstile verification (live-verified 2026-12-13).
-static ALLOWLIST: &[&str] = &["cloudflareinsights.com", "challenges.cloudflare.com"];
+static ALLOWLIST: &[&str] = &[
+    "cloudflareinsights.com",
+    "challenges.cloudflare.com",
+    "hcaptcha.com",
+    "recaptcha.net",
+    "datadome.co",
+    "captcha-delivery.com",
+    "perimeterx.net",
+    "px-cdn.net",
+    "kasada.io",
+    "arkoselabs.com",
+];
 
 pub fn is_blocked(host: &str) -> bool {
     if ALLOWLIST

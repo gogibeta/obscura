@@ -435,10 +435,13 @@ fn operator_network_error(error: impl std::fmt::Display) -> String {
 /// defaults to ipapi.co and can be overridden with OBSCURA_GEOIP_URL (any
 /// endpoint returning ipapi-shaped JSON). Failures are non-fatal: the
 /// defaults stay in place.
-async fn apply_geoip(proxy: Option<&str>, allow_private_network: bool) {
+async fn apply_geoip(proxy: Option<&str>, allow_private_network: bool, stealth: bool) {
+    // Stealth sessions align timezone/geolocation to the exit IP by default
+    // (a NY identity on a DE exit IP is a coherence tell); OBSCURA_GEOIP=0
+    // opts out. Non-stealth stays opt-in via OBSCURA_GEOIP=1.
     let enabled = std::env::var("OBSCURA_GEOIP")
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-        .unwrap_or(false);
+        .unwrap_or(stealth);
     if !enabled {
         return;
     }
@@ -451,47 +454,109 @@ async fn apply_geoip(proxy: Option<&str>, allow_private_network: bool) {
     if tz_set && geo_set {
         return;
     }
-    let raw_url = std::env::var("OBSCURA_GEOIP_URL")
+    let custom_url = std::env::var("OBSCURA_GEOIP_URL")
         .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "https://ipapi.co/json/".to_string());
-    let url = match url::Url::parse(&raw_url) {
-        Ok(url) => url,
-        Err(_) => {
-            eprintln!("geoip: invalid OBSCURA_GEOIP_URL, skipping");
+        .filter(|s| !s.trim().is_empty());
+    // ipapi.co rate-limits shared egress IPs, so fall back to ipwho.is
+    // (timezone.id + latitude/longitude shape, handled below).
+    let urls: Vec<String> = match custom_url {
+        Some(url) => vec![url],
+        None => vec![
+            "https://ipapi.co/json/".to_string(),
+            "https://ipwho.is/".to_string(),
+        ],
+    };
+    // Cache the lookup (6h positive, 10min negative) so short-lived stealth
+    // processes do not pay a geoip round-trip on every start. Keyed by a
+    // hash of the proxy string; the proxy itself is never written.
+    let cache_path = {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        proxy.unwrap_or("").hash(&mut hasher);
+        let dir = std::env::var("OBSCURA_STORAGE_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| {
+                std::env::var("HOME")
+                    .map(|home| std::path::PathBuf::from(home).join(".cache/obscura"))
+                    .unwrap_or_else(|_| std::env::temp_dir())
+            });
+        dir.join(format!("geoip-{:x}.json", hasher.finish()))
+    };
+    let cached: Option<serde_json::Value> = std::fs::read(&cache_path).ok().and_then(|bytes| {
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        let age = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs()
+            .saturating_sub(parsed.get("ts")?.as_u64()?);
+        let ttl = if parsed.get("value").is_some_and(|v| !v.is_null()) {
+            6 * 3600
+        } else {
+            600
+        };
+        if age > ttl {
+            return None;
+        }
+        Some(parsed)
+    });
+    if let Some(cached) = &cached {
+        if cached.get("value").is_some_and(|v| v.is_null()) {
             return;
         }
-    };
+    }
     let client = obscura_net::ObscuraHttpClient::with_full_options(
         std::sync::Arc::new(obscura_net::CookieJar::new()),
         proxy,
         allow_private_network,
     );
-    let response = match tokio::time::timeout(std::time::Duration::from_secs(5), client.fetch(&url)).await {
-        Ok(Ok(response)) if response.status == 200 => response,
-        Ok(Ok(response)) => {
-            eprintln!("geoip: lookup returned HTTP {}, skipping", response.status);
+    let mut value: Option<serde_json::Value> = cached
+        .as_ref()
+        .and_then(|c| c.get("value").cloned())
+        .filter(|v| !v.is_null());
+    for raw_url in if value.is_some() { &[] } else { &urls[..] } {
+        let Ok(url) = url::Url::parse(raw_url) else {
+            eprintln!("geoip: invalid OBSCURA_GEOIP_URL, skipping");
             return;
+        };
+        let response = tokio::time::timeout(
+            std::time::Duration::from_millis(1200),
+            client.fetch(&url),
+        )
+        .await;
+        if let Ok(Ok(response)) = response {
+            if response.status == 200 {
+                if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&response.body) {
+                    let has_tz = parsed.get("timezone").is_some();
+                    if has_tz {
+                        value = Some(parsed);
+                        break;
+                    }
+                }
+            }
         }
-        Ok(Err(error)) => {
-            eprintln!("geoip: lookup failed ({error}), skipping");
-            return;
+    }
+    if cached.is_none() {
+        if let Some(parent) = cache_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
         }
-        Err(_) => {
-            eprintln!("geoip: lookup timed out, skipping");
-            return;
-        }
-    };
-    let value: serde_json::Value = match serde_json::from_slice(&response.body) {
-        Ok(value) => value,
-        Err(_) => {
-            eprintln!("geoip: lookup response was not JSON, skipping");
-            return;
-        }
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let record = serde_json::json!({"ts": ts, "value": value});
+        let _ = std::fs::write(&cache_path, record.to_string());
+    }
+    let Some(value) = value else {
+        eprintln!("geoip: lookup failed, skipping");
+        return;
     };
     // SAFETY: same pre-V8, effectively single-threaded window as the TZ pin.
     if !tz_set {
-        if let Some(tz) = value.get("timezone").and_then(|v| v.as_str()) {
+        let tz_value = value.get("timezone").and_then(|v| {
+            v.as_str().or_else(|| v.get("id").and_then(|id| id.as_str()))
+        });
+        if let Some(tz) = tz_value {
             let tz = tz.trim();
             if tz.contains('/') && tz.len() <= 64 {
                 unsafe {
@@ -519,7 +584,7 @@ async fn apply_geoip(proxy: Option<&str>, allow_private_network: bool) {
 async fn run_cli() -> anyhow::Result<()> {
     let args = Args::parse();
 
-    apply_geoip(args.proxy.as_deref(), args.allow_private_network).await;
+    apply_geoip(args.proxy.as_deref(), args.allow_private_network, args.stealth).await;
 
     // Pin the process timezone before V8/ICU reads it. V8 sources the zone for
     // both Date (getTimezoneOffset, toString) and Intl.DateTimeFormat from TZ; left
