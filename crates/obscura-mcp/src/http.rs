@@ -274,6 +274,7 @@ fn cors_header(origin: Option<&str>, allowlist: Option<&str>) -> String {
 /// MCP Streamable HTTP transport (POST /mcp → JSON response).
 ///
 pub async fn run(host: String, port: u16, proxy: Option<String>, user_agent: Option<String>, stealth: bool) -> Result<()> {
+    crate::cap_malloc_arenas();
     let addr: std::net::SocketAddr = format!("{}:{}", host, port).parse()?;
     let auth_token = token_from_env()?;
     if !addr.ip().is_loopback() && auth_token.is_none() {

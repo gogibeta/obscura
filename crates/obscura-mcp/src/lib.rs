@@ -269,7 +269,38 @@ pub(crate) async fn dispatch(method: &str, id: Value, params: &Value, state: &mu
     }
 }
 
+
+/// Cap glibc arenas and pin the mmap threshold, mirroring the CDP server:
+/// a long MCP session navigating many heavy pages otherwise retains freed
+/// heap pages per arena and session RSS climbs without releasing.
+pub(crate) fn cap_malloc_arenas() {
+    #[cfg(target_env = "gnu")]
+    {
+        if std::env::var_os("MALLOC_MMAP_THRESHOLD_").is_none() {
+            const M_MMAP_THRESHOLD: libc::c_int = -3;
+            // SAFETY: mallopt is thread-safe; called once at startup.
+            unsafe { libc::mallopt(M_MMAP_THRESHOLD, 1 << 20) };
+        }
+        if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
+            const M_ARENA_MAX: libc::c_int = -8;
+            // SAFETY: as above.
+            unsafe { libc::mallopt(M_ARENA_MAX, 2) };
+        }
+    }
+}
+
+/// Return freed heap pages to the OS after a navigation replaced the
+/// previous document (DOM, layout, render buffers, V8 backing stores).
+fn trim_malloc() {
+    #[cfg(target_env = "gnu")]
+    {
+        // SAFETY: malloc_trim is process-wide and thread-safe.
+        unsafe { libc::malloc_trim(0) };
+    }
+}
+
 pub async fn run(proxy: Option<String>, user_agent: Option<String>, stealth: bool) -> Result<()> {
+    cap_malloc_arenas();
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
     let mut reader = BufReader::new(stdin);
@@ -1088,6 +1119,7 @@ async fn tool_navigate(args: &Value, state: &mut BrowserState) -> Result<String,
         })?;
 
     let summary = format!("Navigated to {} — \"{}\"", page.url_string(), page.title);
+    trim_malloc();
     Ok(summary)
 }
 
