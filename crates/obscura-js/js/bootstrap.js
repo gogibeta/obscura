@@ -3015,14 +3015,21 @@ function _preInsertNode(parent, node, child, method) {
   // but moving its children into the host is exactly the polyfill's intent
   // (YouTube webcomponents-sd died on the HierarchyRequestError here).
   if (typeof ShadowRoot !== 'undefined' && node instanceof ShadowRoot && node.host === parent) {
-    // Once per root: Polymer re-stamps shadow content and re-appends;
-    // moving children every time feeds a mutation/render loop.
-    if (node.__obscuraShadyMoved) return node;
-    node.__obscuraShadyMoved = true;
-    const fragment = _nodeDocumentForInsertion(parent).createDocumentFragment();
-    let guard = 0;
-    while (node.firstChild && guard++ < 10000) fragment.appendChild(node.firstChild);
-    node = fragment;
+    // Polymer re-stamps shadow content and re-appends the root, so move
+    // whatever children the root holds on every append. Only a re-entrant
+    // append while a move is already in progress is a no-op: the outer
+    // move is draining the same child list.
+    if (node.__obscuraShadyMoving) return node;
+    const root = node;
+    root.__obscuraShadyMoving = true;
+    try {
+      const fragment = _nodeDocumentForInsertion(parent).createDocumentFragment();
+      let guard = 0;
+      while (root.firstChild && guard++ < 10000) fragment.appendChild(root.firstChild);
+      node = fragment;
+    } finally {
+      root.__obscuraShadyMoving = false;
+    }
   }
   _ensureInsertionValidity(parent, node, child, method, false);
   let reference = child;
@@ -11783,6 +11790,38 @@ function _observedAttributesOf(cls) {
   for (const name of list) names.add(String(name));
   return names.size ? names : null;
 }
+// Elements under root (root itself included) in shadow-including tree
+// order: an element, then its shadow tree, then its light children.
+// querySelectorAll cannot see into shadow trees, so define() used to miss
+// components a parent had already stamped into its shadow root. Iterative
+// so a deep tree cannot overflow the stack; matches are collected before
+// any upgrade runs, so upgrade-time mutation cannot disturb the walk.
+function _collectComposedElements(root, match) {
+  const found = [];
+  if (!root) return found;
+  const seenRoots = new Set();
+  const stack = [root];
+  while (stack.length) {
+    const node = stack.pop();
+    if (!node) continue;
+    if (node.nodeType === 1) {
+      if (match(node)) found.push(node);
+      const light = node.children;
+      for (let i = light.length - 1; i >= 0; i--) stack.push(light[i]);
+      const shadow = typeof _shadowRootForHost === 'function'
+        ? _shadowRootForHost(node, true) : null;
+      if (shadow && !seenRoots.has(shadow)) {
+        seenRoots.add(shadow);
+        const stamped = shadow.children;
+        for (let i = stamped.length - 1; i >= 0; i--) stack.push(stamped[i]);
+      }
+    } else if (node.children) {
+      const children = node.children;
+      for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
+    }
+  }
+  return found;
+}
 class CustomElementRegistry {
   constructor() { this._registry = new Map(); this._byCtor = new Map(); this._observedAttributes = new Map(); this._whenDefinedResolvers = new Map(); this._defining = false; }
   define(name, cls, opts) {
@@ -11807,7 +11846,8 @@ class CustomElementRegistry {
     // shadow DOM or render, leaving heavy chunks of YouTube,
     // music.apple.com, and any web-component site as empty shells.
     try {
-      const matches = globalThis.document?.querySelectorAll(name) || [];
+      const matches = _collectComposedElements(
+        globalThis.document, (el) => el.localName === name);
       for (const el of matches) this._upgradeElement(el, cls);
     } catch (e) {}
     const resolvers = this._whenDefinedResolvers.get(name);
@@ -11820,6 +11860,28 @@ class CustomElementRegistry {
     if (el.__customUpgraded) return;
     el.__customUpgraded = true;
     try {
+      // Properties assigned before upgrade are own data properties that
+      // would shadow the class prototype's accessors forever (the classic
+      // Polymer/lit pre-upgrade property trap). Capture and delete them,
+      // then reassign after construction so the values go through the
+      // accessors and win over constructor defaults. Underscore/dollar
+      // names are engine and framework internals (_nid, __data, _$lit,
+      // $$scope) and stay put; on* handlers are kept and replayed.
+      const captured = [];
+      for (const key of Object.keys(el)) {
+        if (key[0] === '_' || key[0] === '$') continue;
+        // Indexed properties are native exotic state (a select's options),
+        // not page-assigned values.
+        if (/^(0|[1-9][0-9]*)$/.test(key)) continue;
+        const desc = Object.getOwnPropertyDescriptor(el, key);
+        if (!desc || !('value' in desc) || !desc.configurable) continue;
+        // A native wrapper may still refuse the delete; leave such a
+        // property in place rather than failing the whole upgrade.
+        try {
+          if (!delete el[key]) continue;
+        } catch (e) { continue; }
+        captured.push([key, desc.value]);
+      }
       // Upgrade preserves object identity but installs the definition's
       // prototype before running its class constructor. HTMLElement's
       // constructor consumes this entry and returns `el`, so derived class
@@ -11827,12 +11889,29 @@ class CustomElementRegistry {
       const constructionEntry = { element: el, constructor: cls, constructed: false };
       _customElementConstructionStack.push(constructionEntry);
       let constructed;
+      let constructError = null;
       try {
         constructed = Reflect.construct(cls, []);
+      } catch (e) {
+        constructError = e;
       } finally {
         const pending = _customElementConstructionStack.lastIndexOf(constructionEntry);
         if (pending !== -1) _customElementConstructionStack.splice(pending, 1);
       }
+      for (const [key, value] of captured) {
+        try {
+          el[key] = value;
+        } catch (e) {
+          // Getter-only accessor or a throwing setter: restore the own
+          // property so the pre-upgrade value is not silently lost.
+          try {
+            Object.defineProperty(el, key, {
+              value, writable: true, enumerable: true, configurable: true,
+            });
+          } catch (_) {}
+        }
+      }
+      if (constructError) throw constructError;
       if (constructed !== el) {
         throw new TypeError("Custom element constructor did not produce the element being upgraded");
       }
@@ -11869,10 +11948,12 @@ class CustomElementRegistry {
     });
   }
   upgrade(root) {
-    if (!root || !root.querySelectorAll) return;
-    for (const [name, cls] of this._registry.entries()) {
-      const matches = root.querySelectorAll(name);
-      for (const el of matches) this._upgradeElement(el, cls);
+    if (!root || (root.nodeType !== 1 && root.nodeType !== 9 && root.nodeType !== 11)) return;
+    // Root itself plus its shadow trees, in shadow-including tree order.
+    const matches = _collectComposedElements(
+      root, (el) => this._registry.has(el.localName));
+    for (const el of matches) {
+      this._upgradeElement(el, this._registry.get(el.localName));
     }
   }
 }
@@ -20035,6 +20116,15 @@ const WORKER_GLOBALS = [
   'WebGLSync', 'WebGLTexture', 'WebGLTransformFeedback', 'WebGLUniformLocation',
   'WebGLVertexArrayObject', 'RTCPeerConnection', 'RTCSessionDescription', 'RTCIceCandidate',
   'RTCRtpSender', 'RTCRtpReceiver', 'RTCPeerConnectionIceEvent',
+  // Legitimate WorkerGlobalScope members that used to leak in from the
+  // page; copied onto the scope so isolation does not turn them undefined.
+  // Bare eval must stay the intrinsic so direct eval keeps the worker
+  // scope chain instead of running against the page global.
+  'eval', 'EventSource', 'createImageBitmap', 'ImageBitmap', 'FontFace',
+  'PerformanceObserver', 'CryptoKey', 'SubtleCrypto', 'caches',
+  'isSecureContext', 'origin', 'crossOriginIsolated', 'CompressionStream',
+  'DecompressionStream', 'TextEncoderStream', 'TextDecoderStream',
+  'ByteLengthQueuingStrategy', 'CountQueuingStrategy', 'FileReaderSync',
 ];
 
 const _workerState = new WeakMap();
@@ -20051,6 +20141,99 @@ function _workerImportUrls(code) {
     while ((q = lit.exec(m[1])) !== null) urls.push(q[1] || q[2]);
   }
   return urls;
+}
+// Whether a worker script opens with a "use strict" directive. The eval
+// scope proxy below needs it: a blanket has trap would also claim
+// undeclared names in strict code, turning the ReferenceError a strict
+// worker must get for an implicit-global assignment into a silent write.
+function _workerSourceIsStrict(source) {
+  let i = 0;
+  const n = source.length;
+  if (source.startsWith('#!')) {
+    while (i < n && source[i] !== '\n') i++;
+  }
+  for (;;) {
+    // Skip whitespace and comments between directives.
+    for (;;) {
+      while (i < n && ' \t\r\n\v\f\ufeff'.includes(source[i])) i++;
+      if (source.startsWith('//', i)) {
+        while (i < n && source[i] !== '\n') i++;
+      } else if (source.startsWith('/*', i)) {
+        const end = source.indexOf('*/', i + 2);
+        if (end === -1) return false;
+        i = end + 2;
+      } else break;
+    }
+    const quote = source[i];
+    if (quote !== "'" && quote !== '"') return false;
+    const close = source.indexOf(quote, i + 1);
+    if (close === -1) return false;
+    const literal = source.slice(i + 1, close);
+    if (literal.includes('\\') || literal.includes('\n')) return false;
+    // A directive is a bare string literal statement: it must end at a
+    // semicolon, a line break (ASI), or the end of the script. Anything
+    // else ('use strict' + x) is an expression, not a directive.
+    let j = close + 1;
+    let sawNewline = false;
+    for (;;) {
+      while (j < n && ' \t\r\v\f\ufeff'.includes(source[j])) j++;
+      if (source.startsWith('//', j)) {
+        sawNewline = true;
+        while (j < n && source[j] !== '\n') j++;
+      } else if (source.startsWith('/*', j)) {
+        const end = source.indexOf('*/', j + 2);
+        if (end === -1) return false;
+        if (source.slice(j, end).includes('\n')) sawNewline = true;
+        j = end + 2;
+      } else break;
+    }
+    if (source[j] === '\n') sawNewline = true;
+    if (j < n && source[j] !== ';' && !sawNewline) return false;
+    if (literal === 'use strict') return true;
+    i = source[j] === ';' ? j + 1 : close + 1;
+  }
+}
+// The object worker code is evaluated against via with(). Claiming every
+// name keeps bare page globals (document, Image, page variables) and the
+// evaluator's own scope/source parameters from leaking in: they resolve
+// to undefined unless the worker scope really has them, and implicit
+// assignments land on the worker scope instead of the page. Strict
+// scripts only claim names the scope or the page actually has, so reads
+// and writes of truly undeclared names keep their ReferenceError while
+// page globals stay shadowed. Internal code keeps using the raw scope.
+function _workerEvalScope(scope, source) {
+  const strict = _workerSourceIsStrict(source);
+  return new Proxy(scope, {
+    has(target, prop) {
+      if (!strict) return true;
+      return prop === 'scope' || prop === 'source'
+        || prop in target || prop in globalThis;
+    },
+    get(target, prop) {
+      if (prop === Symbol.unscopables) return undefined;
+      return Reflect.get(target, prop);
+    },
+    set(target, prop, value) {
+      return Reflect.set(target, prop, value);
+    },
+  });
+}
+// The source cannot be a parameter read inside the with block: the proxy
+// claims that name too, so eval(source) would evaluate undefined. Hand it
+// over on the scope itself and delete it before evaluating, so worker
+// code never sees it. `this` stays the raw scope, as worker code expects.
+function _runWorkerCode(scope, code) {
+  // Built per run, not at bootstrap: a snapshot-compiled function holding
+  // a direct eval inside a with block aborts V8 on snapshot restore.
+  const fn = new Function('scope',
+    'with (scope) { const code = this.__obscuraWorkerSource;' +
+    ' delete this.__obscuraWorkerSource; eval(code); }');
+  scope.__obscuraWorkerSource = code;
+  try {
+    fn.call(scope, _workerEvalScope(scope, code));
+  } finally {
+    delete scope.__obscuraWorkerSource;
+  }
 }
 globalThis.Worker = class Worker extends EventTarget {
   constructor(url) {
@@ -20130,6 +20313,7 @@ globalThis.Worker = class Worker extends EventTarget {
         }
         return workerLocation;
       },
+      name: '',
       onmessage: null,
       onerror: null,
       onmessageerror: null,
@@ -20160,8 +20344,7 @@ globalThis.Worker = class Worker extends EventTarget {
               "the script at '" + abs + "' could not be loaded", 'NetworkError');
           }
           // Evaluate in worker scope, like the main worker script.
-          const fn = new Function('scope', 'source', 'with (scope) { eval(source); }');
-          fn.call(scope, scope, code);
+          _runWorkerCode(scope, code);
         }
       },
       addEventListener: (type, fn, options) => { _eventTargetAdd(scope, type, fn, options); },
@@ -20225,6 +20408,12 @@ globalThis.Worker = class Worker extends EventTarget {
     if (globalThis.Navigator) scope.WorkerNavigator = globalThis.Navigator;
     const WorkerGlobalScopeImpl = class WorkerGlobalScope extends EventTarget {};
     const DedicatedWorkerGlobalScopeImpl = class DedicatedWorkerGlobalScope extends WorkerGlobalScopeImpl {};
+    Object.defineProperty(WorkerGlobalScopeImpl.prototype, Symbol.toStringTag, {
+      value: 'WorkerGlobalScope', configurable: true,
+    });
+    Object.defineProperty(DedicatedWorkerGlobalScopeImpl.prototype, Symbol.toStringTag, {
+      value: 'DedicatedWorkerGlobalScope', configurable: true,
+    });
     scope.WorkerGlobalScope = WorkerGlobalScopeImpl;
     scope.DedicatedWorkerGlobalScope = DedicatedWorkerGlobalScopeImpl;
     Object.setPrototypeOf(scope, DedicatedWorkerGlobalScopeImpl.prototype);
@@ -20235,8 +20424,7 @@ globalThis.Worker = class Worker extends EventTarget {
     if (!st || st.terminated || st.scope || st.code === undefined) return;
     const scope = this._makeScope();
     try {
-      const fn = new Function('scope', 'source', 'with (scope) { eval(source); }');
-      fn.call(scope, scope, st.code);
+      _runWorkerCode(scope, st.code);
     } catch(e) {
       console.error('Worker error:', e.message);
       this._fireError(e);

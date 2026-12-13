@@ -1865,7 +1865,7 @@ impl DomTree {
             } else {
                 return None;
             };
-            self.descendants(root).into_iter().find(|candidate| {
+            self.descendants_iter(root).find(|candidate| {
                 self.is_html_slot_element(*candidate)
                     && self.with_node(*candidate, |slot| {
                         slot.get_attribute("name").unwrap_or("") == name
@@ -1893,8 +1893,7 @@ impl DomTree {
                     .unwrap_or(false)
         };
         if self
-            .descendants(root)
-            .into_iter()
+            .descendants_iter(root)
             .take_while(|candidate| *candidate != slot)
             .any(is_same_name_slot)
         {

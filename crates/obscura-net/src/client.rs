@@ -321,6 +321,21 @@ impl ResourceRequest {
     }
 }
 
+/// RFC 9218 `priority` header value per resource type, matching Chrome's
+/// urgency assignment: render-blocking document/style/font at u=0, scripts
+/// and fetch/XHR at u=1, images at u=2, all incremental. The wreq emulation
+/// profile hardcodes `u=0, i` for every request, which makes subresources
+/// indistinguishable from navigations; both transports override it with this.
+pub fn priority_for_resource_type(resource_type: ResourceType) -> &'static str {
+    match resource_type {
+        ResourceType::Document | ResourceType::Stylesheet | ResourceType::Font => "u=0, i",
+        ResourceType::Script | ResourceType::Xhr | ResourceType::Fetch | ResourceType::Other => {
+            "u=1, i"
+        }
+        ResourceType::Image => "u=2, i",
+    }
+}
+
 pub(crate) struct InFlightGuard {
     counter: Arc<AtomicU32>,
 }
@@ -485,7 +500,7 @@ pub(crate) fn same_site_context(
     }
 }
 
-pub(crate) fn request_referrer(source: Option<&Url>, target: &Url) -> Option<String> {
+pub fn request_referrer(source: Option<&Url>, target: &Url) -> Option<String> {
     let source = source?;
     if !matches!(source.scheme(), "http" | "https")
         || !matches!(target.scheme(), "http" | "https")
@@ -893,6 +908,8 @@ pub struct ObscuraHttpClient {
     pub in_flight: Arc<std::sync::atomic::AtomicU32>,
     pub block_trackers: bool,
     resource_loader: std::sync::Mutex<ResourceLoaderState>,
+    /// Per-origin Accept-CH/Critical-CH opt-ins learned from responses.
+    accept_ch: crate::client_hints::AcceptChStore,
     /// When true, `validate_url` lets localhost / RFC1918 / link-local addresses
     /// through in addition to the `OBSCURA_ALLOW_PRIVATE_NETWORK` env var.
     /// Set via `--allow-private-network` on the CLI (issue #33).
@@ -906,54 +923,54 @@ const RESOURCE_CACHE_MAX_ENTRIES: usize = 256;
 const RESOURCE_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
-struct ResourceCacheKey {
-    url: String,
-    resource_type: ResourceType,
-    mode: RequestMode,
-    credentials: RequestCredentials,
-    initiator: Option<String>,
-    referrer: Option<String>,
-    user_agent: String,
-    extra_headers: Vec<(String, String)>,
-    max_response_bytes: usize,
+pub(crate) struct ResourceCacheKey {
+    pub(crate) url: String,
+    pub(crate) resource_type: ResourceType,
+    pub(crate) mode: RequestMode,
+    pub(crate) credentials: RequestCredentials,
+    pub(crate) initiator: Option<String>,
+    pub(crate) referrer: Option<String>,
+    pub(crate) user_agent: String,
+    pub(crate) extra_headers: Vec<(String, String)>,
+    pub(crate) max_response_bytes: usize,
 }
 
 #[derive(Clone)]
-struct ResourceCacheEntry {
+pub(crate) struct ResourceCacheEntry {
     response: Response,
     expires_at: Instant,
 }
 
 #[derive(Default)]
-struct ResourceCache {
+pub(crate) struct ResourceCache {
     entries: HashMap<ResourceCacheKey, ResourceCacheEntry>,
     insertion_order: VecDeque<ResourceCacheKey>,
     body_bytes: usize,
 }
 
 #[derive(Default)]
-struct ResourceLoaderState {
-    cache: ResourceCache,
-    shared_fetches: HashMap<ResourceCacheKey, SharedFetchSender>,
+pub(crate) struct ResourceLoaderState {
+    pub(crate) cache: ResourceCache,
+    pub(crate) shared_fetches: HashMap<ResourceCacheKey, SharedFetchSender>,
 }
 
 #[derive(Clone)]
-enum SharedFetchOutcome {
+pub(crate) enum SharedFetchOutcome {
     Cacheable(Response),
     RetryUncoalesced,
 }
 
-type SharedFetchSender = watch::Sender<Option<SharedFetchOutcome>>;
+pub(crate) type SharedFetchSender = watch::Sender<Option<SharedFetchOutcome>>;
 
-struct SharedFetchLeader<'a> {
-    loader: &'a std::sync::Mutex<ResourceLoaderState>,
-    key: ResourceCacheKey,
-    sender: SharedFetchSender,
-    finished: bool,
+pub(crate) struct SharedFetchLeader<'a> {
+    pub(crate) loader: &'a std::sync::Mutex<ResourceLoaderState>,
+    pub(crate) key: ResourceCacheKey,
+    pub(crate) sender: SharedFetchSender,
+    pub(crate) finished: bool,
 }
 
 impl SharedFetchLeader<'_> {
-    fn finish(mut self, outcome: SharedFetchOutcome) {
+    pub(crate) fn finish(mut self, outcome: SharedFetchOutcome) {
         self.loader.lock().unwrap().shared_fetches.remove(&self.key);
         let _ = self.sender.send(Some(outcome));
         self.finished = true;
@@ -971,7 +988,7 @@ impl Drop for SharedFetchLeader<'_> {
 }
 
 impl ResourceCache {
-    fn get(&mut self, key: &ResourceCacheKey) -> Option<Response> {
+    pub(crate) fn get(&mut self, key: &ResourceCacheKey) -> Option<Response> {
         let entry = self.entries.get(key)?;
         if entry.expires_at <= Instant::now() {
             let expired = self.entries.remove(key)?;
@@ -982,7 +999,7 @@ impl ResourceCache {
         Some(entry.response.clone())
     }
 
-    fn insert(&mut self, key: ResourceCacheKey, response: Response, lifetime: Duration) {
+    pub(crate) fn insert(&mut self, key: ResourceCacheKey, response: Response, lifetime: Duration) {
         let response_bytes = response.body.len();
         if response_bytes > RESOURCE_CACHE_MAX_BYTES {
             return;
@@ -1013,7 +1030,48 @@ impl ResourceCache {
     }
 }
 
-fn response_cache_lifetime(response: &Response, response_delay: Duration) -> Option<Duration> {
+/// Request fields the resource cache key actually captures (directly, or via
+/// resource type / initiator / referrer / user agent / accept-language /
+/// extra headers), plus `accept-encoding`, whose offer is fixed per client
+/// and whose body is stored decoded. A response that varies on anything else
+/// (Cookie, Authorization, a custom header, `*`) must not be stored: the key
+/// cannot tell the variants apart, so a later request would be served a body
+/// produced for different request headers.
+fn vary_is_keyed(vary: Option<&str>) -> bool {
+    const KEYED: &[&str] = &[
+        "accept",
+        "accept-encoding",
+        "accept-language",
+        "origin",
+        "priority",
+        "referer",
+        "sec-ch-ua",
+        "sec-ch-ua-arch",
+        "sec-ch-ua-bitness",
+        "sec-ch-ua-form-factors",
+        "sec-ch-ua-full-version-list",
+        "sec-ch-ua-mobile",
+        "sec-ch-ua-model",
+        "sec-ch-ua-platform",
+        "sec-ch-ua-platform-version",
+        "sec-ch-ua-wow64",
+        "sec-fetch-dest",
+        "sec-fetch-mode",
+        "sec-fetch-site",
+        "sec-fetch-user",
+        "upgrade-insecure-requests",
+        "user-agent",
+    ];
+    match vary {
+        None => true,
+        Some(vary) => vary
+            .split(',')
+            .map(|name| name.trim().to_ascii_lowercase())
+            .all(|name| KEYED.contains(&name.as_str())),
+    }
+}
+
+pub(crate) fn response_cache_lifetime(response: &Response, response_delay: Duration) -> Option<Duration> {
     response_cache_lifetime_with_clock(response, response_delay, || {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1027,12 +1085,13 @@ fn response_cache_lifetime_with_clock(
     response_delay: Duration,
     now: impl FnOnce() -> Option<u64>,
 ) -> Option<Duration> {
+    // 206 is a partial body for one Range; replaying it as the whole
+    // resource would corrupt every later load.
     if !(200..300).contains(&response.status)
+        || response.status == 206
         || !response.redirected_from.is_empty()
         || response.header("set-cookie").is_some()
-        || response
-            .header("vary")
-            .is_some_and(|vary| vary.split(',').any(|name| name.trim() == "*"))
+        || !vary_is_keyed(response.header("vary"))
     {
         return None;
     }
@@ -1061,7 +1120,15 @@ fn response_cache_lifetime_with_clock(
             }
         }
         if let Some(seconds) = max_age {
-            return (seconds > 0).then(|| Duration::from_secs(seconds));
+            // Freshness already spent in an upstream cache (Age) and in
+            // transit is not ours to spend again (RFC 9111 5.2).
+            let age = match response.header("age") {
+                Some(value) => Duration::from_secs(value.trim().parse::<u64>().ok()?),
+                None => Duration::ZERO,
+            };
+            let lifetime = Duration::from_secs(seconds)
+                .checked_sub(age.checked_add(response_delay)?)?;
+            return (!lifetime.is_zero()).then_some(lifetime);
         }
     }
     heuristic_cache_lifetime(response, now()?, response_delay)
@@ -1077,7 +1144,7 @@ const HEURISTIC_FRESHNESS_CAP: Duration = Duration::from_secs(24 * 60 * 60);
 /// stacks) do not get every script re-downloaded on each navigation.
 fn heuristic_cache_lifetime(response: &Response, now: u64, response_delay: Duration) -> Option<Duration> {
     // Heuristically cacheable 2xx codes (RFC 9110 15.1).
-    if !matches!(response.status, 200 | 203 | 204 | 206) {
+    if !matches!(response.status, 200 | 203 | 204) {
         return None;
     }
     // An explicit Expires is not evaluated here; stay uncached rather than
@@ -1175,6 +1242,7 @@ impl ObscuraHttpClient {
             timeout: Duration::from_secs(30),
             block_trackers: false,
             resource_loader: std::sync::Mutex::new(ResourceLoaderState::default()),
+            accept_ch: crate::client_hints::AcceptChStore::default(),
             allow_private_network,
             allow_file_access: AtomicBool::new(false),
         }
@@ -1351,6 +1419,22 @@ impl ObscuraHttpClient {
         {
             return None;
         }
+        // Accept-Language and any opted-in client hints ride the request but
+        // are not extra headers; key them so Vary on either stays correct and
+        // a response fetched before an Accept-CH opt-in is not replayed after.
+        if !extra_headers.iter().any(|(name, _)| name == "accept-language") {
+            extra_headers.push((
+                "accept-language".to_string(),
+                self.accept_language.read().await.clone(),
+            ));
+        }
+        let ua = self.user_agent.read().await.clone();
+        for (name, value) in self.accept_ch.hints_for(url, &ua) {
+            if !extra_headers.iter().any(|(existing, _)| existing == name) {
+                extra_headers.push((name.to_string(), value));
+            }
+        }
+        extra_headers.sort();
         Some(ResourceCacheKey {
             url: url.to_string(),
             resource_type: request.resource_type,
@@ -1358,7 +1442,7 @@ impl ObscuraHttpClient {
             credentials: request.credentials,
             initiator: request.initiator.as_ref().map(ToString::to_string),
             referrer: request.referrer.as_ref().map(ToString::to_string),
-            user_agent: self.user_agent.read().await.clone(),
+            user_agent: ua,
             extra_headers,
             max_response_bytes: request.max_response_bytes,
         })
@@ -1632,6 +1716,25 @@ impl ObscuraHttpClient {
                 HeaderValue::from_str(&sec_ch_ua_platform)
                     .unwrap_or_else(|_| HeaderValue::from_static("\"Windows\"")),
             );
+            // High-entropy hints this origin opted in to via Accept-CH /
+            // Critical-CH, in Chrome's slot right after sec-ch-ua-platform.
+            // Explicit extra/request headers inserted below still override.
+            {
+                let effective_ua = match request_headers.as_ref() {
+                    Some(supplied) => supplied.iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+                        .map(|(_, value)| value.clone()),
+                    None => self.extra_headers.read().await.iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+                        .map(|(_, value)| value.clone()),
+                }
+                .unwrap_or_else(|| ua.clone());
+                for (name, value) in self.accept_ch.hints_for(&current_url, &effective_ua) {
+                    if let Ok(value) = HeaderValue::from_str(&value) {
+                        headers.insert(HeaderName::from_static(name), value);
+                    }
+                }
+            }
             if request.mode == RequestMode::Navigate {
                 headers.insert(HeaderName::from_static("upgrade-insecure-requests"), HeaderValue::from_static("1"));
             }
@@ -1670,6 +1773,11 @@ impl ObscuraHttpClient {
                     headers.insert(reqwest::header::ACCEPT_LANGUAGE, value);
                 }
             }
+
+            headers.insert(
+                HeaderName::from_static("priority"),
+                HeaderValue::from_static(priority_for_resource_type(request.resource_type)),
+            );
 
             let cookie_header = if request.sends_credentials_to(&current_url) {
                 self.cookie_jar.get_cookie_header_in_context(
@@ -1777,6 +1885,7 @@ impl ObscuraHttpClient {
                     v.to_str().unwrap_or("").to_string(),
                 );
             }
+            self.accept_ch.record(&current_url, &response_headers);
 
             if status.is_redirection() {
                 if let Some(location) = resp.headers().get(reqwest::header::LOCATION) {
@@ -1840,6 +1949,18 @@ impl ObscuraHttpClient {
         }
 
         Err(ObscuraNetError::TooManyRedirects(current_url.to_string()))
+    }
+
+    /// Opted-in high-entropy client hints for `url` (empty unless the origin
+    /// sent Accept-CH/Critical-CH over HTTPS). Scripted fetch, which builds
+    /// its own reqwest requests, uses this so it matches navigation.
+    pub fn client_hint_headers(&self, url: &Url, user_agent: &str) -> Vec<(&'static str, String)> {
+        self.accept_ch.hints_for(url, user_agent)
+    }
+
+    /// Learn an Accept-CH/Critical-CH opt-in from a scripted-fetch response.
+    pub fn record_accept_ch(&self, url: &Url, headers: &HashMap<String, String>) {
+        self.accept_ch.record(url, headers);
     }
 
     pub async fn set_user_agent(&self, ua: &str) {
@@ -2050,6 +2171,56 @@ mod resource_cache_tests {
         // Explicit max-age still wins over the heuristic.
         let explicit = [old[0], old[1], ("cache-control", "max-age=60")];
         assert_eq!(cache_lifetime_at_fixture_time(&heuristic_test_response(200, &explicit)), Some(Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn vary_must_name_only_keyed_fields() {
+        for (vary, cacheable) in [
+            (None, true),
+            (Some("Accept-Language"), true),
+            (Some("Accept-Encoding, User-Agent"), true),
+            (Some("Sec-CH-UA-Arch"), true),
+            (Some("*"), false),
+            (Some("Cookie"), false),
+            (Some("Authorization"), false),
+            (Some("X-Custom-Header"), false),
+            (Some("Accept-Language, Cookie"), false),
+        ] {
+            let mut headers = vec![("cache-control", "public, max-age=3600")];
+            if let Some(vary) = vary {
+                headers.push(("vary", vary));
+            }
+            let lifetime = response_cache_lifetime(
+                &heuristic_test_response(200, &headers),
+                Duration::ZERO,
+            );
+            assert_eq!(lifetime.is_some(), cacheable, "vary={vary:?}");
+        }
+    }
+
+    #[test]
+    fn age_and_delay_are_subtracted_from_max_age_and_206_is_not_stored() {
+        let aged = heuristic_test_response(200, &[
+            ("cache-control", "public, max-age=3600"),
+            ("age", "600"),
+        ]);
+        assert_eq!(
+            response_cache_lifetime(&aged, Duration::from_secs(5)),
+            Some(Duration::from_secs(2995)),
+        );
+        for headers in [
+            vec![("cache-control", "max-age=60"), ("age", "60")],
+            vec![("cache-control", "max-age=60"), ("age", "61")],
+            vec![("cache-control", "max-age=60"), ("age", "not-a-number")],
+        ] {
+            assert_eq!(
+                response_cache_lifetime(&heuristic_test_response(200, &headers), Duration::ZERO),
+                None,
+                "{headers:?}",
+            );
+        }
+        let partial = heuristic_test_response(206, &[("cache-control", "public, max-age=3600")]);
+        assert_eq!(response_cache_lifetime(&partial, Duration::ZERO), None);
     }
 
     #[test]

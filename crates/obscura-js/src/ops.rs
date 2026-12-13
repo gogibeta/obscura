@@ -16,8 +16,8 @@ use obscura_dom::{DomTree, NodeData, NodeId};
 #[cfg(feature = "stealth")]
 use obscura_net::StealthHttpClient;
 use obscura_net::{
-    CallbackRegistry, CookieJar, ObscuraHttpClient, RequestInfo, ResourceType, Response,
-    SameSiteContext, same_site,
+    priority_for_resource_type, request_referrer, CallbackRegistry, CookieJar, ObscuraHttpClient,
+    RequestInfo, ResourceType, Response, SameSiteContext, same_site,
 };
 #[cfg(feature = "render")]
 use obscura_net::{RequestCredentials, RequestMode, ResourceRequest};
@@ -4739,6 +4739,15 @@ impl FetchCredentials {
     }
 }
 
+/// Referer for a scripted fetch/XHR hop under Chrome's default
+/// strict-origin-when-cross-origin policy: full page URL same-origin,
+/// origin only cross-origin, nothing on an https -> http downgrade.
+fn scripted_referer(page_url: &str, target_url: &str) -> Option<String> {
+    let page = url::Url::parse(page_url).ok()?;
+    let target = url::Url::parse(target_url).ok()?;
+    request_referrer(Some(&page), &target)
+}
+
 fn request_origin(request_url: &str) -> Option<String> {
     url::Url::parse(request_url)
         .ok()
@@ -5167,7 +5176,7 @@ async fn fetch_url_inner(
         url
     );
 
-    let (cookie_jar, in_flight, page_in_flight, intercept_tx, page_id, request_id, proxy_url, callbacks, http_client) = {
+    let (cookie_jar, in_flight, page_in_flight, intercept_tx, page_id, request_id, proxy_url, callbacks, http_client, page_url) = {
         let state_borrow = state.borrow();
         let gs = state_borrow.borrow::<SharedState>().clone();
         let mut gs = gs.borrow_mut();
@@ -5221,6 +5230,7 @@ async fn fetch_url_inner(
             proxy_url,
             gs.callbacks.clone(),
             gs.http_client.clone(),
+            gs.url.clone(),
         )
     };
     // The private-network opt-in is a BrowserContext policy, not only a
@@ -5483,6 +5493,9 @@ async fn fetch_url_inner(
             .header("Origin", &page_origin)
             .header("User-Agent", &user_agent)
             .header("Access-Control-Request-Method", method.as_str());
+        if let Some(referer) = scripted_referer(&page_url, &url) {
+            preflight_request = preflight_request.header("Referer", referer);
+        }
         if !unsafe_header_names.is_empty() {
             preflight_request = preflight_request.header(
                 "Access-Control-Request-Headers",
@@ -5573,6 +5586,7 @@ async fn fetch_url_inner(
                 custom_headers.clone(),
                 body.clone(),
                 page_origin.clone(),
+                page_url.clone(),
                 mode.clone(),
                 credentials,
                 callbacks.clone(),
@@ -5652,6 +5666,27 @@ async fn fetch_url_inner(
             }
         }
 
+        // Browser-generated headers scripted fetch carries in Chrome:
+        // referer (strict-origin-when-cross-origin from the page URL),
+        // priority for the resource type, and any high-entropy client hints
+        // the target origin opted in to via Accept-CH. Explicit request
+        // headers below still override.
+        if !current_headers.keys().any(|k| k.eq_ignore_ascii_case("referer")) {
+            if let Some(referer) = scripted_referer(&page_url, &current_url) {
+                req = req.header("Referer", referer);
+            }
+        }
+        if !current_headers.keys().any(|k| k.eq_ignore_ascii_case("priority")) {
+            req = req.header("priority", priority_for_resource_type(resource_type));
+        }
+        if let (Some(client), Ok(parsed_url)) = (&http_client, url::Url::parse(&current_url)) {
+            for (name, value) in client.client_hint_headers(&parsed_url, &user_agent) {
+                if !current_headers.keys().any(|k| k.eq_ignore_ascii_case(name)) {
+                    req = req.header(name, value);
+                }
+            }
+        }
+
         for (k, v) in &current_headers {
             req = req.header(k.as_str(), v.as_str());
         }
@@ -5667,6 +5702,20 @@ async fn fetch_url_inner(
             });
             req.send().await.map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))?
         };
+
+        if let (Some(client), Ok(parsed_url)) = (&http_client, url::Url::parse(&current_url)) {
+            let mut opt_in: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+            for name in ["accept-ch", "critical-ch"] {
+                let values: Vec<&str> = resp.headers().get_all(name).iter()
+                    .filter_map(|value| value.to_str().ok()).collect();
+                if !values.is_empty() {
+                    opt_in.insert(name.to_string(), values.join(", "));
+                }
+            }
+            if !opt_in.is_empty() {
+                client.record_accept_ch(&parsed_url, &opt_in);
+            }
+        }
 
         if credentials_allowed {
             if let Some(ref jar) = cookie_jar {
@@ -5905,6 +5954,7 @@ async fn stealth_fetch_all(
     custom_headers: HashMap<String, String>,
     body: Vec<u8>,
     page_origin: String,
+    page_url: String,
     mode: String,
     credentials: FetchCredentials,
     callbacks: Option<Arc<CallbackRegistry>>,
@@ -5971,6 +6021,11 @@ async fn stealth_fetch_all(
             }
         });
         req_headers.entry("accept".to_string()).or_insert_with(|| "*/*".to_string());
+        if !req_headers.keys().any(|k| k.eq_ignore_ascii_case("referer")) {
+            if let Some(referer) = scripted_referer(&page_url, &current_url) {
+                req_headers.insert("referer".to_string(), referer);
+            }
+        }
 
         let credentials_allowed = credentials.allows(&page_origin, &current_url);
         let cookie_context = credentials_allowed.then(|| {
@@ -11049,28 +11104,48 @@ fn op_computed_style(
     if pseudo.is_empty() && needs_style_resolution && gs.animation_timeline.waapi_nodes().is_empty()
         && obscura_render::dom::NonGeometricStyleCache::supports(&property)
     {
-        let mut cached = gs.style_query_cache.take();
-        let stylesheet_generation = gs.dom.as_ref().map_or(0, |dom| dom.external_stylesheet_generation());
-        if !cached.as_ref().is_some_and(|cache| {
-            cache.task_generation == gs.animation_task_generation
-                && cache.activity_generation == gs.activity_generation
-                && cache.stylesheet_generation == stylesheet_generation
-                && cache.viewport == gs.viewport && cache.media == gs.render_media
-        }) {
-            cached = gs.dom.as_ref().and_then(|dom| {
-                obscura_render::dom::NonGeometricStyleCache::new(
-                    dom, gs.viewport, gs.render_media, &gs.stylesheet_cache,
-                )
-            }).map(|cascade| StyleQueryCache {
-                task_generation: gs.animation_task_generation,
-                activity_generation: gs.activity_generation,
-                stylesheet_generation, viewport: gs.viewport, media: gs.render_media, cascade,
+        let cold = gs.prepared_render.is_none();
+        let mut resolve = || {
+            let mut cached = gs.style_query_cache.take();
+            let stylesheet_generation = gs.dom.as_ref().map_or(0, |dom| dom.external_stylesheet_generation());
+            if !cached.as_ref().is_some_and(|cache| {
+                cache.task_generation == gs.animation_task_generation
+                    && cache.activity_generation == gs.activity_generation
+                    && cache.stylesheet_generation == stylesheet_generation
+                    && cache.viewport == gs.viewport && cache.media == gs.render_media
+            }) {
+                let cascade = {
+                    let state = &mut *gs;
+                    state.dom.as_ref().and_then(|dom| {
+                        if state.prepared_render.is_none() {
+                            Some(obscura_render::dom::NonGeometricStyleCache::new_cold(
+                                dom, state.viewport, state.render_media, &mut state.stylesheet_cache,
+                            ))
+                        } else {
+                            obscura_render::dom::NonGeometricStyleCache::new(
+                                dom, state.viewport, state.render_media, &state.stylesheet_cache,
+                            )
+                        }
+                    })
+                };
+                cached = cascade.map(|cascade| StyleQueryCache {
+                    task_generation: gs.animation_task_generation,
+                    activity_generation: gs.activity_generation,
+                    stylesheet_generation, viewport: gs.viewport, media: gs.render_media, cascade,
+                });
+            }
+            let snapshot = cached.as_mut().and_then(|cache| {
+                cache.cascade.resolve(gs.dom.as_ref()?, nid, &property)
             });
-        }
-        let snapshot = cached.as_mut().and_then(|cache| {
-            cache.cascade.resolve(gs.dom.as_ref()?, nid, &property)
-        });
-        gs.style_query_cache = cached;
+            gs.style_query_cache = cached;
+            snapshot
+        };
+        // Cold stylesheet parsing and cascade resolution run inside a V8 op.
+        let snapshot = if cold {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(resolve)).ok().flatten()
+        } else {
+            resolve()
+        };
         if let Some(snapshot) = snapshot {
             return serde_json::json!([false, snapshot]).to_string();
         }

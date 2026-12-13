@@ -95,6 +95,9 @@ pub struct BrowserState {
 
 impl BrowserState {
     pub fn new(proxy: Option<String>, user_agent: Option<String>, stealth: bool) -> Self {
+        // MCP pages navigate in-process without a CDP connection, so retain
+        // V8's shared read-only heap here (idempotent, spawns parked thread).
+        obscura_browser::retain_read_only_heap();
         // `--storage-dir` is a global flag, so the profile arrives through the
         // environment rather than through every constructor call. Without this
         // the MCP path silently ignored the flag and persisted nothing, cookies

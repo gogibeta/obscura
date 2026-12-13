@@ -62,6 +62,35 @@ static ISOLATE_CREATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static ISOLATE_CREATE_SECOND_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static NEXT_ISOLATE_CREATE_SLOT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
+static READ_ONLY_HEAP_RETAINED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Keep V8's read-only heap alive for the rest of the process.
+///
+/// Isolates restored from the same snapshot share one read-only heap, but V8
+/// frees it when the last of them is disposed. A page that navigates disposes
+/// its isolate before creating the next, so a process with one page rebuilt
+/// that heap from the snapshot on every navigation. One idle runtime on a
+/// parked thread holds a reference, so every later isolate reuses it.
+///
+/// Idempotent, and returns at once: the runtime is created on its own thread.
+pub fn retain_read_only_heap() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let spawned = std::thread::Builder::new().name("obscura-v8-keepalive".into()).spawn(|| {
+            let _runtime = ObscuraJsRuntime::new();
+            READ_ONLY_HEAP_RETAINED.store(true, std::sync::atomic::Ordering::Release);
+            // Never dropped: the thread parks until the process exits.
+            loop {
+                std::thread::park();
+            }
+        });
+        if let Err(error) = spawned {
+            tracing::debug!("read-only heap keepalive thread did not start: {error}");
+        }
+    });
+}
+
 static ISOLATE_INITIALIZED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static NEXT_CDP_OBJECT_ID: std::sync::atomic::AtomicU64 =
@@ -6308,6 +6337,31 @@ mod tests {
     }
 
     #[test]
+    fn retained_read_only_heap_coexists_with_page_runtimes() {
+        retain_read_only_heap();
+        retain_read_only_heap();
+        for _ in 0..500 {
+            if READ_ONLY_HEAP_RETAINED.load(std::sync::atomic::Ordering::Acquire) { break; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(READ_ONLY_HEAP_RETAINED.load(std::sync::atomic::Ordering::Acquire));
+        // Create and dispose runtimes one after another, as a navigating page
+        // does, on this thread and on others at once.
+        let workers = (0..4).map(|id| std::thread::spawn(move || {
+            for round in 0..5 {
+                let mut rt = ObscuraJsRuntime::new();
+                rt.set_dom(parse_html("<p id='value'>fresh</p>"));
+                rt.run_page_init();
+                assert_eq!(rt.evaluate("typeof globalThis.mark").unwrap(), serde_json::json!("undefined"));
+                rt.execute_script("mark", &format!("globalThis.mark={};", id * 10 + round)).unwrap();
+                assert_eq!(rt.evaluate("[mark,document.getElementById('value').textContent]").unwrap(),
+                    serde_json::json!([id * 10 + round, "fresh"]));
+            }
+        })).collect::<Vec<_>>();
+        for worker in workers { worker.join().unwrap(); }
+    }
+
+    #[test]
     fn completed_scripts_do_not_wait_for_watchdog_deadline() {
         let mut rt = ObscuraJsRuntime::new();
         for _ in 0..200 {
@@ -8254,6 +8308,77 @@ mod tests {
                 "missing": [], "viaGlobalThis": [], "sameObject": true,
                 "globalThisIsSelf": true, "noDocument": true, "callable": "true",
             }])
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn worker_scope_isolates_page_globals_and_implicit_assignments() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        rt.execute_script(
+            "worker-scope-isolation",
+            r#"
+            globalThis.__workerReplies = {};
+            globalThis.__workerPageOnlyValue = 'page';
+            const sources = {
+                sloppy: `
+                    implicitWorkerValue = 41;
+                    onmessage = () => postMessage({
+                        documentUndefined: document === undefined,
+                        imageUndefined: Image === undefined,
+                        pageValueUndefined: __workerPageOnlyValue === undefined,
+                        scopeUndefined: scope === undefined,
+                        sourceUndefined: source === undefined,
+                        implicit: implicitWorkerValue,
+                        selfImplicit: self.implicitWorkerValue,
+                        evalResult: eval('implicitWorkerValue + 1'),
+                        tag: Object.prototype.toString.call(self),
+                        dedicated: self instanceof DedicatedWorkerGlobalScope,
+                        name: self.name,
+                    });
+                `,
+                strict: `
+                    'use strict';
+                    onmessage = () => postMessage({
+                        documentUndefined: document === undefined,
+                        imageUndefined: Image === undefined,
+                        pageValueUndefined: __workerPageOnlyValue === undefined,
+                    });
+                `,
+            };
+            for (const [name, source] of Object.entries(sources)) {
+                const url = URL.createObjectURL(new Blob([source], { type: 'application/javascript' }));
+                const worker = new Worker(url);
+                worker.onmessage = event => {
+                    __workerReplies[name] = event.data;
+                    worker.terminate();
+                    URL.revokeObjectURL(url);
+                };
+                worker.postMessage(null);
+            }
+            "#,
+        )
+        .unwrap();
+        rt.run_event_loop_bounded(100).await.unwrap();
+        assert_eq!(
+            rt.evaluate("__workerReplies").unwrap(),
+            serde_json::json!({
+                "sloppy": {
+                    "documentUndefined": true, "imageUndefined": true,
+                    "pageValueUndefined": true, "scopeUndefined": true,
+                    "sourceUndefined": true, "implicit": 41, "selfImplicit": 41,
+                    "evalResult": 42, "tag": "[object DedicatedWorkerGlobalScope]",
+                    "dedicated": true, "name": "",
+                },
+                "strict": {
+                    "documentUndefined": true, "imageUndefined": true,
+                    "pageValueUndefined": true,
+                },
+            })
+        );
+        assert_eq!(
+            rt.evaluate("[typeof globalThis.implicitWorkerValue, globalThis.__workerPageOnlyValue]")
+                .unwrap(),
+            serde_json::json!(["undefined", "page"])
         );
     }
 
@@ -11147,6 +11272,146 @@ mod tests {
     }
 
     #[test]
+    fn custom_element_define_upgrades_elements_stamped_in_shadow_trees() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt
+            .evaluate(
+                r#"
+                const log = [];
+                const host = document.createElement('div');
+                document.body.appendChild(host);
+                const root = host.attachShadow({ mode: 'open' });
+                root.innerHTML = '<stamp-el id="open"></stamp-el>';
+                const closedHost = document.createElement('div');
+                document.body.appendChild(closedHost);
+                const closedRoot = closedHost.attachShadow({ mode: 'closed' });
+                closedRoot.innerHTML = '<stamp-el id="closed"></stamp-el>';
+                const light = document.createElement('stamp-el');
+                light.id = 'light';
+                document.body.appendChild(light);
+                class StampEl extends HTMLElement {
+                    connectedCallback() { log.push(this.id); }
+                }
+                customElements.define('stamp-el', StampEl);
+                return [
+                    log,
+                    root.firstChild instanceof StampEl,
+                    closedRoot.firstChild instanceof StampEl,
+                    light instanceof StampEl,
+                ];
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!([["open", "closed", "light"], true, true, true])
+        );
+    }
+
+    #[test]
+    fn custom_element_upgrade_includes_root_and_its_shadow_tree() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt
+            .evaluate(
+                r#"
+                const log = [];
+                const rootEl = document.createElement('up-root');
+                const shadow = rootEl.attachShadow({ mode: 'open' });
+                shadow.innerHTML = '<up-child></up-child>';
+                rootEl.appendChild(document.createElement('up-child'));
+                class UpRoot extends HTMLElement {
+                    constructor() { super(); log.push('root'); }
+                }
+                class UpChild extends HTMLElement {
+                    constructor() { super(); log.push('child'); }
+                }
+                customElements.define('up-root', UpRoot);
+                customElements.define('up-child', UpChild);
+                const before = rootEl instanceof UpRoot;
+                customElements.upgrade(rootEl);
+                return [
+                    before,
+                    rootEl instanceof UpRoot,
+                    shadow.firstChild instanceof UpChild,
+                    rootEl.firstChild instanceof UpChild,
+                    log,
+                ];
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!([false, true, true, true, ["root", "child", "child"]])
+        );
+    }
+
+    #[test]
+    fn shadow_root_reappend_moves_restamped_children() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt
+            .evaluate(
+                r#"
+                const host = document.createElement('div');
+                document.body.appendChild(host);
+                const root = host.attachShadow({ mode: 'open' });
+                root.innerHTML = '<span>one</span>';
+                host.appendChild(root);
+                const first = [host.textContent, root.childNodes.length];
+                root.innerHTML = '<span>two</span>';
+                host.appendChild(root);
+                return [first, host.textContent, root.childNodes.length, host.children.length];
+                "#,
+            )
+            .unwrap();
+        assert_eq!(result, serde_json::json!([["one", 0], "onetwo", 0, 2]));
+    }
+
+    #[test]
+    fn custom_element_pre_upgrade_own_property_goes_through_setter() {
+        let mut rt = setup_runtime(r#"<html><body><prop-el id="p"></prop-el></body></html>"#);
+        let result = rt
+            .evaluate(
+                r#"
+                const log = [];
+                const el = document.getElementById('p');
+                el.answer = 42;
+                el.label = 'pre';
+                el.plainValue = 'plain';
+                el.__internal = 'keep';
+                class PropEl extends HTMLElement {
+                    constructor() { super(); this._answer = 0; this._label = 'ctor'; }
+                    set answer(v) { log.push('answer:' + v); this._answer = v; }
+                    get answer() { return this._answer; }
+                    set label(v) { log.push('label:' + v); this._label = v; }
+                    get label() { return this._label; }
+                    connectedCallback() { log.push('connected:' + this.answer + ':' + this.label); }
+                }
+                customElements.define('prop-el', PropEl);
+                return [
+                    log,
+                    el.answer,
+                    el.label,
+                    el.plainValue,
+                    Object.prototype.hasOwnProperty.call(el, 'answer'),
+                    el.__internal,
+                ];
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!([
+                ["answer:42", "label:pre", "connected:42:pre"],
+                42,
+                "pre",
+                "plain",
+                false,
+                "keep"
+            ])
+        );
+    }
+
+    #[test]
     fn throwing_connected_callback_is_reported_not_thrown() {
         let mut rt = setup_runtime("<html><body></body></html>");
         let result = rt
@@ -12449,6 +12714,28 @@ mod tests {
         })()"#).unwrap(), serde_json::json!([
             "rgb(255, 0, 0)", "rgb(0, 0, 255)", "inline", "rgb(0, 128, 0)"
         ]));
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn cold_non_geometric_style_read_does_not_prepare_layout() {
+        let mut rt = ObscuraJsRuntime::new();
+        rt.set_dom(parse_html("<!doctype html><style>a { display:block; color:red }</style><body><a id=target>text</a></body>"));
+        rt.set_viewport(400.0, 200.0);
+        rt.run_page_init();
+        assert!(rt.state.borrow().prepared_render.is_none());
+        assert_eq!(rt.evaluate("getComputedStyle(document.getElementById('target')).display").unwrap(),
+            serde_json::json!("block"));
+        assert!(rt.state.borrow().prepared_render.is_none(),
+            "a cold non-geometric style read must not run full layout");
+        assert_eq!(rt.evaluate("getComputedStyle(document.getElementById('target')).color").unwrap(),
+            serde_json::json!("rgb(255, 0, 0)"));
+        assert_eq!(rt.evaluate("document.getElementById('target').innerText").unwrap(),
+            serde_json::json!("text"));
+        assert!(rt.state.borrow().prepared_render.is_none());
+        assert!(rt.evaluate("document.getElementById('target').getBoundingClientRect().width").unwrap()
+            .as_f64().is_some_and(|width| width > 0.0));
+        assert!(rt.state.borrow().prepared_render.is_some());
     }
 
     #[cfg(feature = "render")]

@@ -17,11 +17,15 @@ use url::Url;
 #[cfg(feature = "stealth")]
 use crate::client::{
     chrome_client_hints, cors_required, env_allows_private_network, error_chain, request_error, fetch_file_url, is_forbidden_ip,
-    redirect_taints_origin, request_fetch_site, request_origin_header, request_referrer, response_too_large,
+    priority_for_resource_type, redirect_taints_origin, request_fetch_site, request_origin_header,
+    request_referrer, response_cache_lifetime, response_too_large,
     same_site_context, serialized_request_origin, validate_cors_response, validate_request_mode,
     validate_url, CallbackRegistry, InFlightGuard, ObscuraNetError, RequestInfo, RequestMode,
-    BodyReadFailure, ResourceRequest, Response, SsrfGuardResolver,
+    BodyReadFailure, ResourceCacheKey, ResourceLoaderState, ResourceRequest, ResourceType,
+    Response, SharedFetchLeader, SharedFetchOutcome, SsrfGuardResolver,
 };
+#[cfg(feature = "stealth")]
+use crate::client_hints::AcceptChStore;
 #[cfg(feature = "stealth")]
 use crate::cookies::{CookieJar, SameSiteContext};
 
@@ -204,6 +208,12 @@ pub struct StealthHttpClient {
     /// Accept-Language matching the effective locale; the wreq emulation
     /// default is en-US regardless of identity/geoip locale.
     pub accept_language: RwLock<String>,
+    /// Per-origin Accept-CH/Critical-CH opt-ins learned from responses.
+    accept_ch: AcceptChStore,
+    /// Same bounded cache + in-flight coalescing the reqwest path uses
+    /// (256 entries / 32 MiB, see client.rs). Per stealth client, which is
+    /// per page/context, so entries never cross contexts.
+    resource_loader: std::sync::Mutex<ResourceLoaderState>,
 }
 
 /// Scripted fetch exposes these headers before consuming the bounded body.
@@ -304,6 +314,8 @@ impl StealthHttpClient {
             user_agent: None,
             user_agent_hints: None,
             accept_language: RwLock::new("en-US,en;q=0.9".to_string()),
+            accept_ch: AcceptChStore::default(),
+            resource_loader: std::sync::Mutex::new(ResourceLoaderState::default()),
         }
     }
 
@@ -361,7 +373,178 @@ impl StealthHttpClient {
         request: ResourceRequest,
         callbacks: Option<&CallbackRegistry>,
     ) -> Result<Response, ObscuraNetError> {
-        self.fetch_request(url, request, callbacks, "GET", None, None).await
+        // Cache + coalescing, mirroring the reqwest path: identical
+        // cacheable subresources share one in-flight request and later loads
+        // reuse the stored response. Navigation, intercepted continuations
+        // and scripted fetch bypass this (they call fetch_request /
+        // send_single directly), exactly as on the reqwest path.
+        let Some(cache_key) = self.resource_cache_key(url, &request).await else {
+            return self.fetch_request(url, request, callbacks, "GET", None, None).await;
+        };
+
+        enum Acquisition {
+            Cached(Response),
+            Follower(tokio::sync::watch::Receiver<Option<SharedFetchOutcome>>),
+            Leader(tokio::sync::watch::Sender<Option<SharedFetchOutcome>>),
+        }
+        // Cache lookup and leader election are one critical section, as in
+        // client.rs, so a request cannot miss, pause, and install a second
+        // leader after the first has populated the cache.
+        let acquisition = {
+            let mut loader = self.resource_loader.lock().unwrap();
+            if let Some(response) = loader.cache.get(&cache_key) {
+                Acquisition::Cached(response)
+            } else if let Some(sender) = loader.shared_fetches.get(&cache_key) {
+                Acquisition::Follower(sender.subscribe())
+            } else {
+                let (sender, _receiver) = tokio::sync::watch::channel(None);
+                loader.shared_fetches.insert(cache_key.clone(), sender.clone());
+                Acquisition::Leader(sender)
+            }
+        };
+
+        match acquisition {
+            Acquisition::Cached(response) => {
+                self.fire_logical_resource_callbacks(callbacks, url, &request, &response).await;
+                Ok(response)
+            }
+            Acquisition::Follower(mut receiver) => loop {
+                let outcome = { receiver.borrow().clone() };
+                if let Some(outcome) = outcome {
+                    break match outcome {
+                        SharedFetchOutcome::Cacheable(response) => {
+                            self.fire_logical_resource_callbacks(callbacks, url, &request, &response).await;
+                            Ok(response)
+                        }
+                        SharedFetchOutcome::RetryUncoalesced => {
+                            self.fetch_request(url, request, callbacks, "GET", None, None).await
+                        }
+                    };
+                }
+                if receiver.changed().await.is_err() {
+                    break self.fetch_request(url, request, callbacks, "GET", None, None).await;
+                }
+            },
+            Acquisition::Leader(sender) => {
+                // Guard wakes followers with RetryUncoalesced if this future
+                // is cancelled or panics mid-flight.
+                let leader = SharedFetchLeader {
+                    loader: &self.resource_loader,
+                    key: cache_key.clone(),
+                    sender,
+                    finished: false,
+                };
+                let request_started = std::time::Instant::now();
+                let result = self.fetch_request(url, request, callbacks, "GET", None, None).await;
+                let shared_outcome = match &result {
+                    Ok(response) => match response_cache_lifetime(response, request_started.elapsed()) {
+                        Some(lifetime) => {
+                            self.resource_loader.lock().unwrap().cache.insert(
+                                cache_key,
+                                response.clone(),
+                                lifetime,
+                            );
+                            SharedFetchOutcome::Cacheable(response.clone())
+                        }
+                        None => SharedFetchOutcome::RetryUncoalesced,
+                    },
+                    Err(_) => SharedFetchOutcome::RetryUncoalesced,
+                };
+                leader.finish(shared_outcome);
+                result
+            }
+        }
+    }
+
+    /// Cache eligibility and key, mirroring `ObscuraHttpClient`'s: GET
+    /// subresources only (this entry point is always GET), no tracker-blocked
+    /// hosts, no Authorization/Cookie/no-cache extra headers, and no request
+    /// that would actually send cookies.
+    async fn resource_cache_key(
+        &self,
+        url: &Url,
+        request: &ResourceRequest,
+    ) -> Option<ResourceCacheKey> {
+        if request.resource_type == ResourceType::Document
+            || !matches!(url.scheme(), "http" | "https")
+            || is_tracker_blocked(url, self.block_trackers)
+        {
+            return None;
+        }
+        let mut extra_headers = self
+            .extra_headers
+            .read()
+            .await
+            .iter()
+            .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
+            .collect::<Vec<_>>();
+        extra_headers.sort();
+        if extra_headers.iter().any(|(name, value)| {
+            name == "authorization"
+                || name == "cookie"
+                || (name == "cache-control"
+                    && (value.to_ascii_lowercase().contains("no-cache")
+                        || value.to_ascii_lowercase().contains("no-store")))
+        }) {
+            return None;
+        }
+        if request.sends_credentials_to(url)
+            && !self
+                .cookie_jar
+                .get_cookie_header_in_context(url, SameSiteContext::SameSite)
+                .is_empty()
+        {
+            return None;
+        }
+        let user_agent = self.user_agent().await;
+        // Accept-Language and opted-in client hints ride the request but are
+        // not extra headers; key them so Vary on either stays correct and a
+        // pre-opt-in response is not replayed after Accept-CH is learned.
+        if !extra_headers.iter().any(|(name, _)| name == "accept-language") {
+            extra_headers.push((
+                "accept-language".to_string(),
+                self.accept_language.read().await.clone(),
+            ));
+        }
+        for (name, value) in self.accept_ch.hints_for(url, &user_agent) {
+            if !extra_headers.iter().any(|(existing, _)| existing == name) {
+                extra_headers.push((name.to_string(), value));
+            }
+        }
+        extra_headers.sort();
+        Some(ResourceCacheKey {
+            url: url.to_string(),
+            resource_type: request.resource_type,
+            mode: request.mode,
+            credentials: request.credentials,
+            initiator: request.initiator.as_ref().map(ToString::to_string),
+            referrer: request.referrer.as_ref().map(ToString::to_string),
+            user_agent,
+            extra_headers,
+            max_response_bytes: request.max_response_bytes,
+        })
+    }
+
+    /// A cache hit or shared transport still represents an independent page
+    /// request for passive observers, as on the reqwest path.
+    async fn fire_logical_resource_callbacks(
+        &self,
+        callbacks: Option<&CallbackRegistry>,
+        url: &Url,
+        request: &ResourceRequest,
+        response: &Response,
+    ) {
+        let Some(callbacks) = callbacks else {
+            return;
+        };
+        let request_info = RequestInfo {
+            url: url.clone(),
+            method: "GET".to_string(),
+            headers: self.extra_headers.read().await.clone(),
+            resource_type: request.resource_type,
+        };
+        callbacks.fire_request(&request_info).await;
+        callbacks.fire_response(&request_info, response).await;
     }
 
     /// Continue a navigation without changing another page's headers or pool.
@@ -473,6 +656,36 @@ impl StealthHttpClient {
                     req = req.header("accept-language", al.as_str());
                 }
             }
+            // Opted-in high-entropy hints. wreq appends request headers
+            // after the emulation defaults, so these land after `priority`
+            // rather than in Chrome's sec-ch-ua group; reordering would need
+            // orig_headers for the whole header set. Explicit headers win.
+            {
+                let effective_ua = header_ua
+                    .or(self.user_agent.as_deref())
+                    .unwrap_or(STEALTH_USER_AGENT);
+                for (name, value) in self.accept_ch.hints_for(&current_url, effective_ua) {
+                    // Low-entropy hints already ride the emulation defaults
+                    // (or the UA-override block above); appending again would
+                    // duplicate them on the wire.
+                    if matches!(name, "sec-ch-ua" | "sec-ch-ua-mobile" | "sec-ch-ua-platform") {
+                        continue;
+                    }
+                    if !effective_headers.keys().any(|k| k.eq_ignore_ascii_case(name)) {
+                        req = req.header(name, value.as_str());
+                    }
+                }
+            }
+            // Replace the emulation profile's constant `priority: u=0, i`
+            // with this resource type's urgency. A request header replaces
+            // the default in place, so the wire keeps one priority header
+            // in the profile's slot.
+            if !effective_headers.keys().any(|k| k.eq_ignore_ascii_case("priority")) {
+                req = req.header(
+                    "priority",
+                    priority_for_resource_type(request.resource_type),
+                );
+            }
             for (k, v) in effective_headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("user-agent")) {
                 if k.eq_ignore_ascii_case("origin") {
                     continue;
@@ -537,6 +750,7 @@ impl StealthHttpClient {
                     v.to_str().unwrap_or("").to_string(),
                 );
             }
+            self.accept_ch.record(&current_url, &response_headers);
 
             if status.is_redirection() {
                 if let Some(location) = resp.headers().get("location") {
@@ -693,6 +907,35 @@ impl StealthHttpClient {
                 req = req.header("accept-language", al.as_str());
             }
         }
+        // Opted-in high-entropy hints and a per-destination priority,
+        // replacing the emulation profile's constant `u=0, i` (scripted
+        // fetch/XHR is u=1 in Chrome; internal script/style loads keep
+        // their own urgency via sec-fetch-dest). Explicit headers win.
+        {
+            let effective_ua = header_ua
+                .or(self.user_agent.as_deref())
+                .unwrap_or(STEALTH_USER_AGENT);
+            for (name, value) in self.accept_ch.hints_for(url, effective_ua) {
+                if matches!(name, "sec-ch-ua" | "sec-ch-ua-mobile" | "sec-ch-ua-platform") {
+                    continue;
+                }
+                if !headers.keys().chain(extra_headers.keys()).any(|k| k.eq_ignore_ascii_case(name)) {
+                    req = req.header(name, value.as_str());
+                }
+            }
+        }
+        if !headers.keys().chain(extra_headers.keys()).any(|k| k.eq_ignore_ascii_case("priority")) {
+            let dest = headers.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("sec-fetch-dest"))
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("empty");
+            let priority = match dest {
+                "document" | "style" | "font" => "u=0, i",
+                "image" => "u=2, i",
+                _ => "u=1, i",
+            };
+            req = req.header("priority", priority);
+        }
         for (k, v) in extra_headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("user-agent")) {
             if (k.eq_ignore_ascii_case("sec-ch-ua") || k.eq_ignore_ascii_case("sec-ch-ua-platform"))
                 && headers.keys().any(|name| name.eq_ignore_ascii_case(k)) {
@@ -721,11 +964,15 @@ impl StealthHttpClient {
                 }
             }
         }
-        let response_headers: HashMap<String, String> = resp
-            .headers()
-            .iter()
-            .map(|(k, v)| (k.as_str().to_lowercase(), v.to_str().unwrap_or("").to_string()))
-            .collect();
+        let mut response_headers: HashMap<String, String> = HashMap::new();
+        for (k, v) in resp.headers().iter() {
+            crate::client::merge_response_header(
+                &mut response_headers,
+                k.as_str().to_lowercase(),
+                v.to_str().unwrap_or("").to_string(),
+            );
+        }
+        self.accept_ch.record(url, &response_headers);
         let body_url = url.clone();
         Ok(StealthResponseHeaders {
             status: status.as_u16(),
@@ -1113,6 +1360,10 @@ mod tests {
             user_agent: None,
             user_agent_hints: None,
             accept_language: tokio::sync::RwLock::new("en-US,en;q=0.9".to_string()),
+            accept_ch: crate::client_hints::AcceptChStore::default(),
+            resource_loader: std::sync::Mutex::new(
+                crate::client::ResourceLoaderState::default(),
+            ),
         };
         let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
         let error = client
@@ -1154,6 +1405,127 @@ mod tests {
             .expect("a folded header must not fail the response");
         assert_eq!(resp.status, 200);
         assert_eq!(resp.text(), "folded");
+    }
+
+    async fn stealth_cacheable_fixture(
+        headers: &'static str,
+    ) -> (Url, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = std::sync::Arc::new(AtomicUsize::new(0));
+        let observed = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let observed = observed.clone();
+                tokio::spawn(async move {
+                    let mut request = [0u8; 4096];
+                    let _ = stream.read(&mut request).await;
+                    observed.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    let body = "globalThis.__stealthShared=1;";
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n{body}",
+                        body.len(),
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (Url::parse(&format!("http://{address}/shared.js")).unwrap(), requests)
+    }
+
+    #[tokio::test]
+    async fn stealth_cacheable_subresources_coalesce_and_reuse_cache() {
+        use std::sync::atomic::Ordering;
+        let (url, network_requests) =
+            stealth_cacheable_fixture("Cache-Control: public, max-age=3600\r\n").await;
+        let initiator = url.join("/page.html").unwrap();
+        let client = std::sync::Arc::new(StealthHttpClient::with_proxy(
+            Arc::new(CookieJar::new()),
+            None,
+            true,
+        ));
+        let mut fetches = tokio::task::JoinSet::new();
+        for _ in 0..16 {
+            let client = client.clone();
+            let url = url.clone();
+            let request = crate::client::ResourceRequest::subresource(
+                crate::client::ResourceType::Script,
+                &initiator,
+            );
+            fetches.spawn(async move {
+                client.fetch_resource_with_callbacks(&url, request, None).await.unwrap()
+            });
+        }
+        while let Some(response) = fetches.join_next().await {
+            assert_eq!(response.unwrap().status, 200);
+        }
+        assert_eq!(network_requests.load(Ordering::SeqCst), 1, "duplicates coalesce");
+
+        // A later load is served from the cache, not the network.
+        let request = crate::client::ResourceRequest::subresource(
+            crate::client::ResourceType::Script,
+            &initiator,
+        );
+        let response = client.fetch_resource_with_callbacks(&url, request, None).await.unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(network_requests.load(Ordering::SeqCst), 1, "cache hit");
+    }
+
+    #[tokio::test]
+    async fn stealth_responses_varying_on_unkeyed_fields_are_not_reused() {
+        use std::sync::atomic::Ordering;
+        let (url, network_requests) = stealth_cacheable_fixture(
+            "Cache-Control: public, max-age=3600\r\nVary: Cookie\r\n",
+        )
+        .await;
+        let initiator = url.join("/page.html").unwrap();
+        let client = StealthHttpClient::with_proxy(Arc::new(CookieJar::new()), None, true);
+        for _ in 0..2 {
+            let request = crate::client::ResourceRequest::subresource(
+                crate::client::ResourceType::Script,
+                &initiator,
+            );
+            let response = client.fetch_resource_with_callbacks(&url, request, None).await.unwrap();
+            assert_eq!(response.status, 200);
+        }
+        assert_eq!(network_requests.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn stealth_priority_matches_resource_type() {
+        for (resource_type, expected) in [
+            (crate::client::ResourceType::Script, "u=1, i"),
+            (crate::client::ResourceType::Image, "u=2, i"),
+            (crate::client::ResourceType::Stylesheet, "u=0, i"),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = Url::parse(&format!("http://{}/asset", listener.local_addr().unwrap())).unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut bytes = [0; 4096];
+                while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                    let n = Read::read(&mut socket, &mut bytes).unwrap();
+                    assert!(n > 0);
+                    request.extend_from_slice(&bytes[..n]);
+                }
+                Write::write_all(&mut socket, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").unwrap();
+                String::from_utf8(request).unwrap()
+            });
+            let initiator = url.join("/page.html").unwrap();
+            let client = StealthHttpClient::with_proxy(Arc::new(CookieJar::new()), None, true);
+            let request = crate::client::ResourceRequest::subresource(resource_type, &initiator);
+            let response = client.fetch_resource_with_callbacks(&url, request, None).await.unwrap();
+            assert_eq!(response.status, 200);
+            let wire = server.join().unwrap();
+            let values = wire.lines().filter_map(|line| line.split_once(':'))
+                .filter(|(key, _)| key.eq_ignore_ascii_case("priority"))
+                .map(|(_, value)| value.trim()).collect::<Vec<_>>();
+            assert_eq!(values, vec![expected], "{resource_type:?}: {wire}");
+        }
     }
 
     #[tokio::test]

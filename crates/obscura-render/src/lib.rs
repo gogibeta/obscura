@@ -2994,6 +2994,13 @@ mod tests {
     }
 
     #[test]
+    fn layout_style_size_is_bounded() {
+        let size = std::mem::size_of::<LayoutStyle>();
+        eprintln!("size_of::<LayoutStyle>() = {size}");
+        assert!(size <= 3200, "LayoutStyle grew to {size} bytes");
+    }
+
+    #[test]
     fn padding_expands_content_box_but_not_border_box() {
         let content_box = LayoutNode {
             style: LayoutStyle {
