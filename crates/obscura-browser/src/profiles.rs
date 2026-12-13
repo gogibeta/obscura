@@ -55,7 +55,9 @@ pub fn random_profile() -> &'static BrowserProfile {
 }
 
 /// The timezone V8 will actually use: `OBSCURA_TIMEZONE`, else the host
-/// `TZ`, else the CLI default. Mirrors `obscura-cli` startup.
+/// `TZ`, else the default identity timezone. Defaulting to an unrelated
+/// zone (previously Europe/Berlin against an America/New_York en-US
+/// identity) is exactly the incoherence identity validation rejects.
 pub fn effective_timezone() -> String {
     if let Some(tz) = std::env::var("OBSCURA_TIMEZONE")
         .ok()
@@ -66,7 +68,7 @@ pub fn effective_timezone() -> String {
     if let Some(tz) = std::env::var("TZ").ok().filter(|s| !s.trim().is_empty()) {
         return tz;
     }
-    "Europe/Berlin".to_string()
+    IDENTITIES[STEALTH_IDENTITY_INDEX].timezone.to_string()
 }
 
 fn default_identity(stealth: bool) -> &'static Identity {

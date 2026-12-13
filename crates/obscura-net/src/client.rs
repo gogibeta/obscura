@@ -1210,9 +1210,12 @@ impl ObscuraHttpClient {
             }
 
             if let Some(ref proxy) = self.proxy_url {
-                if let Ok(p) = reqwest::Proxy::all(proxy.as_str()) {
-                    builder = builder.proxy(p);
-                }
+                // Fail closed: never silently connect directly when a
+                // configured proxy fails to parse (real-IP leak).
+                let p = reqwest::Proxy::all(proxy.as_str()).unwrap_or_else(|_| {
+                    panic!("invalid proxy URL configured; refusing to connect directly")
+                });
+                builder = builder.proxy(p);
             }
 
             builder.build().expect("failed to build HTTP client")

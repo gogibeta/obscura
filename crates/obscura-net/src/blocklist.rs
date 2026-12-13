@@ -21,7 +21,18 @@ fn blocklist() -> &'static HashSet<&'static str> {
     })
 }
 
+/// Challenge infrastructure that must never be tracker-blocked: blocking
+/// Cloudflare's own beacon/Turnstile hosts is a signal real Chrome never
+/// emits and stalls Turnstile verification (live-verified 2026-12-13).
+static ALLOWLIST: &[&str] = &["cloudflareinsights.com", "challenges.cloudflare.com"];
+
 pub fn is_blocked(host: &str) -> bool {
+    if ALLOWLIST
+        .iter()
+        .any(|d| host == *d || host.ends_with(&format!(".{d}")))
+    {
+        return false;
+    }
     let bl = blocklist();
 
     if bl.contains(host) {
@@ -68,6 +79,14 @@ mod tests {
     fn test_pgl_domains() {
         assert!(is_blocked("adnxs.com"));
         assert!(is_blocked("criteo.com"));
+    }
+
+    #[test]
+    #[test]
+    fn test_challenge_infra_allowlisted() {
+        assert!(!is_blocked("static.cloudflareinsights.com"));
+        assert!(!is_blocked("cloudflareinsights.com"));
+        assert!(!is_blocked("challenges.cloudflare.com"));
     }
 
     #[test]
