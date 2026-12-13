@@ -3015,8 +3015,13 @@ function _preInsertNode(parent, node, child, method) {
   // but moving its children into the host is exactly the polyfill's intent
   // (YouTube webcomponents-sd died on the HierarchyRequestError here).
   if (typeof ShadowRoot !== 'undefined' && node instanceof ShadowRoot && node.host === parent) {
+    // Once per root: Polymer re-stamps shadow content and re-appends;
+    // moving children every time feeds a mutation/render loop.
+    if (node.__obscuraShadyMoved) return node;
+    node.__obscuraShadyMoved = true;
     const fragment = _nodeDocumentForInsertion(parent).createDocumentFragment();
-    while (node.firstChild) fragment.appendChild(node.firstChild);
+    let guard = 0;
+    while (node.firstChild && guard++ < 10000) fragment.appendChild(node.firstChild);
     node = fragment;
   }
   _ensureInsertionValidity(parent, node, child, method, false);
