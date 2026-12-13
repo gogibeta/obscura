@@ -3010,6 +3010,15 @@ function _insertNode(parent, node, child, suppress, method) {
 }
 
 function _preInsertNode(parent, node, child, method) {
+  // ShadyDOM's attachShadow appends the shadow root to its host so shadow
+  // content renders in light DOM. A ShadowRoot is not insertable per spec,
+  // but moving its children into the host is exactly the polyfill's intent
+  // (YouTube webcomponents-sd died on the HierarchyRequestError here).
+  if (typeof ShadowRoot !== 'undefined' && node instanceof ShadowRoot && node.host === parent) {
+    const fragment = _nodeDocumentForInsertion(parent).createDocumentFragment();
+    while (node.firstChild) fragment.appendChild(node.firstChild);
+    node = fragment;
+  }
   _ensureInsertionValidity(parent, node, child, method, false);
   let reference = child;
   if (reference === node) reference = node.nextSibling;
@@ -8700,8 +8709,38 @@ function _identityValue(name) {
 
 // Fingerprint surfaces (UA, plugins, webdriver, etc.) live on the prototype
 // hop below, not as own props here: own accessors are a bot tell.
+function _swRegistration() {
+  return { scope: (globalThis.location && location.origin ? location.origin + '/' : '/'),
+    installing: null, waiting: null, active: null, updateViaCache: 'imports',
+    update(){ return Promise.resolve(); }, unregister(){ return Promise.resolve(false); },
+    addEventListener(){}, removeEventListener(){}, dispatchEvent(){ return true; },
+    onupdatefound: null, navigationPreload: { enable(){return Promise.resolve();},
+      disable(){return Promise.resolve();}, setHeaderValue(){return Promise.resolve();},
+      getState(){return Promise.resolve({enabled:false,headerValue:''});} } };
+}
+if (typeof globalThis.caches === 'undefined') {
+  globalThis.caches = {
+    open(){ return Promise.reject(new DOMException('Cache storage is not available', 'NotSupportedError')); },
+    has(){ return Promise.resolve(false); }, keys(){ return Promise.resolve([]); },
+    delete(){ return Promise.resolve(false); }, match(){ return Promise.resolve(undefined); },
+  };
+}
+if (typeof globalThis.trustedTypes === 'undefined') {
+  globalThis.trustedTypes = {
+    createPolicy(name, rules) {
+      rules = rules || {};
+      return { name: String(name),
+        createHTML: (v) => rules.createHTML ? rules.createHTML(String(v)) : String(v),
+        createScript: (v) => rules.createScript ? rules.createScript(String(v)) : String(v),
+        createScriptURL: (v) => rules.createScriptURL ? rules.createScriptURL(String(v)) : String(v) };
+    },
+    getPolicyNames(){ return []; }, isHTML(){ return false; },
+    isScript(){ return false; }, isScriptURL(){ return false; },
+    emptyHTML: '', emptyScript: '', defaultPolicy: null,
+  };
+}
 globalThis.navigator = {
-  serviceWorker: { ready: Promise.resolve(), register(){return Promise.resolve();}, getRegistrations(){return Promise.resolve([]);}, controller: null, oncontrollerchange: null, onmessage: null, addEventListener(){}, removeEventListener(){}, dispatchEvent(event){_demoteAuthorEvent(event);return true;} },
+  serviceWorker: { ready: Promise.resolve(_swRegistration()), register(){return Promise.resolve(_swRegistration());}, getRegistration(){return Promise.resolve(undefined);}, getRegistrations(){return Promise.resolve([]);}, controller: null, oncontrollerchange: null, onmessage: null, addEventListener(){}, removeEventListener(){}, dispatchEvent(event){_demoteAuthorEvent(event);return true;} },
   mediaDevices: {
     enumerateDevices() {
       return Promise.resolve([
@@ -11803,6 +11842,10 @@ class CustomElementRegistry {
       if (el.isConnected) _customElementCallback(el, 'connectedCallback');
     } catch (e) {
       el.__customUpgradeFailed = true;
+      // Surface constructor failures: swallowing them made Polymer/DI
+      // init failures invisible (YouTube rich-grid never populated).
+      if (typeof reportError === 'function') reportError(e);
+      else console.error(e);
     }
   }
   get(name) { return this._registry.get(name); }
@@ -14872,7 +14915,23 @@ globalThis.CSS = {
       return _cssSupportsCondition(String(prop));
     } catch (e) { return false; }
   },
-  escape(s){ return s; }
+  escape(s){
+    s = String(s);
+    let out = '';
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      if (c === 0) { out += '\ufffd'; continue; }
+      if ((c >= 1 && c <= 31) || c === 127 || (i === 0 && c >= 48 && c <= 57) ||
+          (i === 1 && c >= 48 && c <= 57 && s.charCodeAt(0) === 45)) {
+        out += '\\' + c.toString(16) + ' '; continue;
+      }
+      if (i === 0 && c === 45 && s.length === 1) { out += '\\-'; continue; }
+      if (c >= 128 || c === 45 || c === 95 || (c >= 48 && c <= 57) ||
+          (c >= 65 && c <= 90) || (c >= 97 && c <= 122)) { out += s[i]; continue; }
+      out += '\\' + s[i];
+    }
+    return out;
+  }
 };
 
 globalThis.HTMLElement = Element;

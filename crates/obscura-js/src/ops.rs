@@ -5947,6 +5947,30 @@ async fn stealth_fetch_all(
         for (k, v) in &current_headers {
             req_headers.insert(k.to_lowercase(), v.clone());
         }
+        // Fetch/XHR header profile: without these the wreq emulation
+        // defaults (sec-fetch-dest: document, mode: navigate, site: none,
+        // accept: text/html) go out on API/challenge traffic, a navigation
+        // impersonation no real Chrome fetch produces.
+        let dest = match resource_type {
+            ResourceType::Script => "script",
+            ResourceType::Stylesheet => "style",
+            ResourceType::Document => "document",
+            _ => "empty",
+        };
+        req_headers.entry("sec-fetch-dest".to_string()).or_insert_with(|| dest.to_string());
+        req_headers.entry("sec-fetch-mode".to_string()).or_insert_with(|| {
+            if internal_load { "no-cors".to_string() } else { mode.clone() }
+        });
+        req_headers.entry("sec-fetch-site".to_string()).or_insert_with(|| {
+            if !current_is_cross_origin {
+                "same-origin".to_string()
+            } else if cookie_initiator.as_ref().is_some_and(|src| same_site(src, &parsed_current)) {
+                "same-site".to_string()
+            } else {
+                "cross-site".to_string()
+            }
+        });
+        req_headers.entry("accept".to_string()).or_insert_with(|| "*/*".to_string());
 
         let credentials_allowed = credentials.allows(&page_origin, &current_url);
         let cookie_context = credentials_allowed.then(|| {
