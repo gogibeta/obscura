@@ -29,7 +29,7 @@ use crate::dom::{
 };
 
 const DEFAULT_RESOURCE_CACHE_ENTRIES: usize = 512;
-const DEFAULT_RESOURCE_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const DEFAULT_RESOURCE_CACHE_BYTES: usize = 32 * 1024 * 1024;
 /// CSS `content:url(...)` is only discoverable after cascade. Remember a
 /// bounded set of successful selections so repeated prepares can seed their
 /// intrinsic geometry before that cascade instead of always laying out twice.
@@ -149,7 +149,7 @@ struct RememberedContentImageIntrinsic {
     intrinsic: crate::ReplacedIntrinsic,
 }
 
-const RASTER_PAINT_CACHE_BYTES: usize = 8 * 1024 * 1024;
+const RASTER_PAINT_CACHE_BYTES: usize = 4 * 1024 * 1024;
 const RASTER_PAINT_CACHE_ENTRIES: usize = 64;
 const RASTER_PAINT_CACHE_ENTRY_BYTES: usize = 2 * 1024 * 1024;
 
@@ -10233,6 +10233,15 @@ fn collect_image_intrinsics(
             intrinsic.width = intrinsic.width.map(|width| width / density);
             intrinsic.height = intrinsic.height.map(|height| height / density);
             out.insert(nid, intrinsic);
+        } else if is_html_image
+            && cache.failed_html_image(tree, nid, &resolved_url, profile)
+            && tree
+                .with_node(nid, |node| node.get_attribute("alt").is_none())
+                .unwrap_or(false)
+        {
+            // Chromium sizes a broken image with no alt text as a 16x16
+            // placeholder box. naturalWidth stays 0; only layout uses this.
+            out.insert(nid, crate::ReplacedIntrinsic::from_dimensions(16.0, 16.0));
         }
     }
     (out, selected)

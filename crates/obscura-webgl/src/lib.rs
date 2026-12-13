@@ -1,11 +1,13 @@
 //! Experimental Linux WebGL 1 backend for canvas.getContext("webgl").
 //!
-//! The native-webgl Cargo feature compiles the JavaScript binding. Runtime use
-//! also requires OBSCURA_WEBGL_ENABLE=1, OBSCURA_WEBGL_HELPER pointing to the
-//! obscura-webgl-helper executable, and OBSCURA_WEBGL_RUNTIME_DIR containing
-//! the five ANGLE/SwiftShader runtime files. The helper needs bubblewrap and
-//! Linux user namespaces. Ordinary pages do not start it or load graphics
-//! libraries; each WebGL context starts a separate sandboxed helper on demand.
+//! The native-webgl Cargo feature compiles the JavaScript binding (the CLI
+//! render build enables it). At runtime the binding discovers the
+//! obscura-webgl-helper sibling executable and an ANGLE/SwiftShader runtime
+//! directory; OBSCURA_WEBGL_HELPER / OBSCURA_WEBGL_RUNTIME_DIR override the
+//! discovery and OBSCURA_WEBGL_ENABLE=0 disables WebGL. The helper needs
+//! bubblewrap and Linux user namespaces. Ordinary pages do not start it or
+//! load graphics libraries; each WebGL context starts a separate sandboxed
+//! helper on demand.
 //!
 //! The backend caps context count, memory, command sizes and helper CPU time.
 //! It retains at most four contexts per document; removing a canvas does not

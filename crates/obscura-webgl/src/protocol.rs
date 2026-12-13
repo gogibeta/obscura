@@ -36,6 +36,13 @@ pub fn matrix_count(dimension: u32, transpose: bool, components: usize) -> Resul
     Ok(components / size)
 }
 
+pub fn compressed_format(format: u32) -> bool {
+    matches!(
+        format,
+        0x83f0..=0x83f3 | 0x8c4c..=0x8c4f | 0x8d64 | 0x93b0..=0x93bd
+    )
+}
+
 pub fn texture_storage_bytes(width: u32, height: u32) -> Result<usize> {
     ensure!(
         width <= 4096 && height <= 4096,
@@ -176,6 +183,253 @@ pub enum Command {
         kind: u32,
         offset: u32,
     },
+    DrawArraysInstanced {
+        mode: u32,
+        first: u32,
+        count: u32,
+        instances: u32,
+    },
+    DrawElementsInstanced {
+        buffer: u32,
+        mode: u32,
+        count: u32,
+        kind: u32,
+        offset: u32,
+        instances: u32,
+    },
+    VertexAttribDivisor {
+        index: u32,
+        divisor: u32,
+    },
+    CreateVertexArray(u32),
+    BindVertexArray(u32),
+    DeleteVertexArray(u32),
+    IsVertexArray(u32),
+    DrawBuffers(Vec<u32>),
+    CompressedTextureImage2D {
+        unit: u32,
+        level: u32,
+        format: u32,
+        width: u32,
+        height: u32,
+        data: Vec<u8>,
+    },
+    CompressedTextureSubImage2D {
+        unit: u32,
+        level: u32,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        format: u32,
+        data: Vec<u8>,
+    },
+    RequestExtension(u32),
+    BlitFramebuffer {
+        src_x0: i32,
+        src_y0: i32,
+        src_x1: i32,
+        src_y1: i32,
+        dst_x0: i32,
+        dst_y0: i32,
+        dst_x1: i32,
+        dst_y1: i32,
+        mask: u32,
+        filter: u32,
+    },
+    RenderbufferStorageMultisample {
+        id: u32,
+        samples: u32,
+        format: u32,
+        width: u32,
+        height: u32,
+    },
+    VertexAttribIPointer {
+        index: u32,
+        buffer: u32,
+        size: u32,
+        kind: u32,
+        stride: u32,
+        offset: u32,
+    },
+    ReadBuffer(u32),
+    BindFramebufferTarget {
+        target: u32,
+        id: u32,
+    },
+    CreateQuery(u32),
+    DeleteQuery(u32),
+    IsQuery(u32),
+    BeginQuery {
+        target: u32,
+        id: u32,
+    },
+    EndQuery(u32),
+    QueryParameter {
+        id: u32,
+        pname: u32,
+    },
+    CreateSampler(u32),
+    DeleteSampler(u32),
+    IsSampler(u32),
+    BindSampler {
+        unit: u32,
+        id: u32,
+    },
+    SamplerParameter {
+        id: u32,
+        pname: u32,
+        value: u32,
+        is_float: bool,
+    },
+    SamplerParameterQuery {
+        id: u32,
+        pname: u32,
+    },
+    CreateSync(u32),
+    DeleteSync(u32),
+    IsSync(u32),
+    ClientWaitSync {
+        id: u32,
+        flags: u32,
+        timeout_lo: u32,
+        timeout_hi: u32,
+    },
+    SyncParameter {
+        id: u32,
+        pname: u32,
+    },
+    WaitSync(u32),
+    TargetBufferData {
+        id: u32,
+        target: u32,
+        data: Vec<u8>,
+    },
+    BindBufferBase {
+        target: u32,
+        index: u32,
+        id: u32,
+    },
+    BindBufferRange {
+        target: u32,
+        index: u32,
+        id: u32,
+        offset: u32,
+        size: u32,
+    },
+    UniformBlockIndex {
+        program: u32,
+        name: String,
+    },
+    UniformBlockBinding {
+        program: u32,
+        index: u32,
+        binding: u32,
+    },
+    ActiveUniformBlockParameter {
+        program: u32,
+        index: u32,
+        pname: u32,
+    },
+    UniformIndices {
+        program: u32,
+        names: Vec<String>,
+    },
+    ActiveUniforms {
+        program: u32,
+        pname: u32,
+        indices: Vec<u32>,
+    },
+    CreateTransformFeedback(u32),
+    DeleteTransformFeedback(u32),
+    IsTransformFeedback(u32),
+    BindTransformFeedback(u32),
+    BeginTransformFeedback(u32),
+    EndTransformFeedback,
+    PauseTransformFeedback,
+    ResumeTransformFeedback,
+    TransformFeedbackVaryings {
+        program: u32,
+        buffer_mode: u32,
+        names: Vec<String>,
+    },
+    TransformFeedbackVarying {
+        program: u32,
+        index: u32,
+    },
+    UniformBlockName {
+        program: u32,
+        index: u32,
+    },
+    FramebufferTexture2DAttachment {
+        attachment: u32,
+        textarget: u32,
+        texture: u32,
+        level: u32,
+    },
+    FramebufferTextureLayer {
+        attachment: u32,
+        texture: u32,
+        level: u32,
+        layer: u32,
+    },
+    BindTextureTarget {
+        unit: u32,
+        target: u32,
+        id: u32,
+    },
+    TexStorage2D {
+        unit: u32,
+        levels: u32,
+        internalformat: u32,
+        width: u32,
+        height: u32,
+    },
+    TexStorage3D {
+        unit: u32,
+        target: u32,
+        levels: u32,
+        internalformat: u32,
+        width: u32,
+        height: u32,
+        depth: u32,
+    },
+    TexImage3D {
+        unit: u32,
+        target: u32,
+        level: u32,
+        internalformat: u32,
+        width: u32,
+        height: u32,
+        depth: u32,
+        format: u32,
+        kind: u32,
+        data: Vec<u8>,
+    },
+    TexSubImage3D {
+        unit: u32,
+        target: u32,
+        level: u32,
+        x: u32,
+        y: u32,
+        z: u32,
+        width: u32,
+        height: u32,
+        depth: u32,
+        format: u32,
+        kind: u32,
+        data: Vec<u8>,
+    },
+    TextureParameterTarget {
+        unit: u32,
+        target: u32,
+        pname: u32,
+        value: u32,
+    },
+    GenerateMipmapTarget {
+        unit: u32,
+        target: u32,
+    },
     Viewport {
         x: i32,
         y: i32,
@@ -305,6 +559,17 @@ impl Command {
             Self::ShaderStatus(_)
             | Self::ProgramStatus(_)
             | Self::FramebufferStatus
+            | Self::IsVertexArray(_)
+            | Self::IsQuery(_)
+            | Self::IsSampler(_)
+            | Self::IsSync(_)
+            | Self::IsTransformFeedback(_)
+            | Self::UniformBlockIndex { .. }
+            | Self::QueryParameter { .. }
+            | Self::SamplerParameterQuery { .. }
+            | Self::ClientWaitSync { .. }
+            | Self::SyncParameter { .. }
+            | Self::RequestExtension(_)
             | Self::GetError => Some(4),
             Self::ShaderInfoLog(_) | Self::ProgramInfoLog(_) => Some(4104),
             Self::GetParameter(_) => Some(264),
@@ -315,7 +580,11 @@ impl Command {
             | Self::GetUniformLocation { .. }
             | Self::ProgramParameter { .. }
             | Self::ShaderParameter { .. } => Some(4),
-            Self::ActiveInfo { .. } => Some(268),
+            Self::ActiveInfo { .. } | Self::TransformFeedbackVarying { .. } => Some(268),
+            Self::ActiveUniformBlockParameter { .. }
+            | Self::UniformIndices { .. }
+            | Self::ActiveUniforms { .. }
+            | Self::UniformBlockName { .. } => Some(264),
             Self::ShaderPrecision { .. } => Some(12),
             Self::ReadPixelsRect { width, height, .. } => {
                 Some(*width as usize * *height as usize * 4)
@@ -778,6 +1047,314 @@ impl Batch {
                 89 => Command::StencilMask { face: word(&mut input)?, mask: word(&mut input)? },
                 90 => Command::StencilOp { face: word(&mut input)?, fail: word(&mut input)?,
                     depth_fail: word(&mut input)?, depth_pass: word(&mut input)? },
+                91 => Command::DrawArraysInstanced {
+                    mode: word(&mut input)?,
+                    first: word(&mut input)?,
+                    count: word(&mut input)?,
+                    instances: word(&mut input)?,
+                },
+                92 => Command::DrawElementsInstanced {
+                    buffer: word(&mut input)?,
+                    mode: word(&mut input)?,
+                    count: word(&mut input)?,
+                    kind: word(&mut input)?,
+                    offset: word(&mut input)?,
+                    instances: word(&mut input)?,
+                },
+                93 => Command::VertexAttribDivisor {
+                    index: word(&mut input)?,
+                    divisor: word(&mut input)?,
+                },
+                94 => Command::CreateVertexArray(word(&mut input)?),
+                95 => Command::BindVertexArray(word(&mut input)?),
+                96 => Command::DeleteVertexArray(word(&mut input)?),
+                97 => Command::IsVertexArray(word(&mut input)?),
+                101 => Command::RequestExtension(word(&mut input)?),
+                102 => Command::BlitFramebuffer {
+                    src_x0: word(&mut input)? as i32,
+                    src_y0: word(&mut input)? as i32,
+                    src_x1: word(&mut input)? as i32,
+                    src_y1: word(&mut input)? as i32,
+                    dst_x0: word(&mut input)? as i32,
+                    dst_y0: word(&mut input)? as i32,
+                    dst_x1: word(&mut input)? as i32,
+                    dst_y1: word(&mut input)? as i32,
+                    mask: word(&mut input)?,
+                    filter: word(&mut input)?,
+                },
+                103 => Command::RenderbufferStorageMultisample {
+                    id: word(&mut input)?,
+                    samples: word(&mut input)?,
+                    format: word(&mut input)?,
+                    width: word(&mut input)?,
+                    height: word(&mut input)?,
+                },
+                104 => Command::VertexAttribIPointer {
+                    index: word(&mut input)?,
+                    buffer: word(&mut input)?,
+                    size: word(&mut input)?,
+                    kind: word(&mut input)?,
+                    stride: word(&mut input)?,
+                    offset: word(&mut input)?,
+                },
+                105 => Command::ReadBuffer(word(&mut input)?),
+                106 => Command::BindFramebufferTarget {
+                    target: word(&mut input)?,
+                    id: word(&mut input)?,
+                },
+                107 => Command::CreateQuery(word(&mut input)?),
+                108 => Command::DeleteQuery(word(&mut input)?),
+                109 => Command::IsQuery(word(&mut input)?),
+                110 => Command::BeginQuery {
+                    target: word(&mut input)?,
+                    id: word(&mut input)?,
+                },
+                111 => Command::EndQuery(word(&mut input)?),
+                112 => Command::QueryParameter {
+                    id: word(&mut input)?,
+                    pname: word(&mut input)?,
+                },
+                113 => Command::CreateSampler(word(&mut input)?),
+                114 => Command::DeleteSampler(word(&mut input)?),
+                115 => Command::IsSampler(word(&mut input)?),
+                116 => Command::BindSampler {
+                    unit: word(&mut input)?,
+                    id: word(&mut input)?,
+                },
+                117 => Command::SamplerParameter {
+                    id: word(&mut input)?,
+                    pname: word(&mut input)?,
+                    value: word(&mut input)?,
+                    is_float: word(&mut input)? != 0,
+                },
+                118 => Command::SamplerParameterQuery {
+                    id: word(&mut input)?,
+                    pname: word(&mut input)?,
+                },
+                119 => Command::CreateSync(word(&mut input)?),
+                120 => Command::DeleteSync(word(&mut input)?),
+                121 => Command::IsSync(word(&mut input)?),
+                122 => Command::ClientWaitSync {
+                    id: word(&mut input)?,
+                    flags: word(&mut input)?,
+                    timeout_lo: word(&mut input)?,
+                    timeout_hi: word(&mut input)?,
+                },
+                123 => Command::SyncParameter {
+                    id: word(&mut input)?,
+                    pname: word(&mut input)?,
+                },
+                124 => Command::WaitSync(word(&mut input)?),
+                125 => {
+                    let id = word(&mut input)?;
+                    let target = word(&mut input)?;
+                    let length = word(&mut input)? as usize;
+                    ensure!(length <= MAX_BUFFER_BYTES, "buffer upload too large");
+                    let mut data = vec![0; length];
+                    input.read_exact(&mut data)?;
+                    Command::TargetBufferData { id, target, data }
+                }
+                126 => Command::BindBufferBase {
+                    target: word(&mut input)?,
+                    index: word(&mut input)?,
+                    id: word(&mut input)?,
+                },
+                127 => Command::BindBufferRange {
+                    target: word(&mut input)?,
+                    index: word(&mut input)?,
+                    id: word(&mut input)?,
+                    offset: word(&mut input)?,
+                    size: word(&mut input)?,
+                },
+                128 => {
+                    let program = word(&mut input)?;
+                    let length = word(&mut input)? as usize;
+                    ensure!(length <= 256, "uniform block name too long");
+                    let mut name = vec![0; length];
+                    input.read_exact(&mut name)?;
+                    Command::UniformBlockIndex {
+                        program,
+                        name: String::from_utf8(name)?,
+                    }
+                }
+                129 => Command::UniformBlockBinding {
+                    program: word(&mut input)?,
+                    index: word(&mut input)?,
+                    binding: word(&mut input)?,
+                },
+                130 => Command::ActiveUniformBlockParameter {
+                    program: word(&mut input)?,
+                    index: word(&mut input)?,
+                    pname: word(&mut input)?,
+                },
+                131 => {
+                    let program = word(&mut input)?;
+                    let count = word(&mut input)? as usize;
+                    ensure!((1..=64).contains(&count), "invalid uniform name count");
+                    let mut names = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        let length = word(&mut input)? as usize;
+                        ensure!(length <= 256, "uniform name too long");
+                        let mut name = vec![0; length];
+                        input.read_exact(&mut name)?;
+                        names.push(String::from_utf8(name)?);
+                    }
+                    Command::UniformIndices { program, names }
+                }
+                132 => {
+                    let program = word(&mut input)?;
+                    let pname = word(&mut input)?;
+                    let count = word(&mut input)? as usize;
+                    ensure!((1..=64).contains(&count), "invalid uniform index count");
+                    let mut indices = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        indices.push(word(&mut input)?);
+                    }
+                    Command::ActiveUniforms { program, pname, indices }
+                }
+                133 => Command::CreateTransformFeedback(word(&mut input)?),
+                134 => Command::DeleteTransformFeedback(word(&mut input)?),
+                135 => Command::IsTransformFeedback(word(&mut input)?),
+                136 => Command::BindTransformFeedback(word(&mut input)?),
+                137 => Command::BeginTransformFeedback(word(&mut input)?),
+                138 => Command::EndTransformFeedback,
+                139 => Command::PauseTransformFeedback,
+                140 => Command::ResumeTransformFeedback,
+                141 => {
+                    let program = word(&mut input)?;
+                    let buffer_mode = word(&mut input)?;
+                    let count = word(&mut input)? as usize;
+                    ensure!(count <= 64, "invalid varying count");
+                    let mut names = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        let length = word(&mut input)? as usize;
+                        ensure!(length <= 256, "varying name too long");
+                        let mut name = vec![0; length];
+                        input.read_exact(&mut name)?;
+                        names.push(String::from_utf8(name)?);
+                    }
+                    Command::TransformFeedbackVaryings { program, buffer_mode, names }
+                }
+                142 => Command::TransformFeedbackVarying {
+                    program: word(&mut input)?,
+                    index: word(&mut input)?,
+                },
+                143 => Command::UniformBlockName {
+                    program: word(&mut input)?,
+                    index: word(&mut input)?,
+                },
+                144 => Command::FramebufferTexture2DAttachment {
+                    attachment: word(&mut input)?,
+                    textarget: word(&mut input)?,
+                    texture: word(&mut input)?,
+                    level: word(&mut input)?,
+                },
+                145 => Command::FramebufferTextureLayer {
+                    attachment: word(&mut input)?,
+                    texture: word(&mut input)?,
+                    level: word(&mut input)?,
+                    layer: word(&mut input)?,
+                },
+                146 => Command::BindTextureTarget {
+                    unit: word(&mut input)?,
+                    target: word(&mut input)?,
+                    id: word(&mut input)?,
+                },
+                147 => Command::TexStorage2D {
+                    unit: word(&mut input)?,
+                    levels: word(&mut input)?,
+                    internalformat: word(&mut input)?,
+                    width: word(&mut input)?,
+                    height: word(&mut input)?,
+                },
+                148 => Command::TexStorage3D {
+                    unit: word(&mut input)?,
+                    target: word(&mut input)?,
+                    levels: word(&mut input)?,
+                    internalformat: word(&mut input)?,
+                    width: word(&mut input)?,
+                    height: word(&mut input)?,
+                    depth: word(&mut input)?,
+                },
+                149 => {
+                    let unit = word(&mut input)?;
+                    let target = word(&mut input)?;
+                    let level = word(&mut input)?;
+                    let internalformat = word(&mut input)?;
+                    let width = word(&mut input)?;
+                    let height = word(&mut input)?;
+                    let depth = word(&mut input)?;
+                    let format = word(&mut input)?;
+                    let kind = word(&mut input)?;
+                    let length = word(&mut input)? as usize;
+                    ensure!(length <= MAX_BUFFER_BYTES, "texture upload too large");
+                    let mut data = vec![0; length];
+                    input.read_exact(&mut data)?;
+                    Command::TexImage3D { unit, target, level, internalformat, width, height, depth, format, kind, data }
+                }
+                150 => {
+                    let unit = word(&mut input)?;
+                    let target = word(&mut input)?;
+                    let level = word(&mut input)?;
+                    let x = word(&mut input)?;
+                    let y = word(&mut input)?;
+                    let z = word(&mut input)?;
+                    let width = word(&mut input)?;
+                    let height = word(&mut input)?;
+                    let depth = word(&mut input)?;
+                    let format = word(&mut input)?;
+                    let kind = word(&mut input)?;
+                    let length = word(&mut input)? as usize;
+                    ensure!(length <= MAX_BUFFER_BYTES, "texture upload too large");
+                    let mut data = vec![0; length];
+                    input.read_exact(&mut data)?;
+                    Command::TexSubImage3D { unit, target, level, x, y, z, width, height, depth, format, kind, data }
+                }
+                151 => Command::TextureParameterTarget {
+                    unit: word(&mut input)?,
+                    target: word(&mut input)?,
+                    pname: word(&mut input)?,
+                    value: word(&mut input)?,
+                },
+                152 => Command::GenerateMipmapTarget {
+                    unit: word(&mut input)?,
+                    target: word(&mut input)?,
+                },
+                98 => {
+                    let count = word(&mut input)? as usize;
+                    ensure!((1..=16).contains(&count), "invalid draw buffer count");
+                    let mut buffers = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        buffers.push(word(&mut input)?);
+                    }
+                    Command::DrawBuffers(buffers)
+                }
+                99 => {
+                    let unit = word(&mut input)?;
+                    let level = word(&mut input)?;
+                    let format = word(&mut input)?;
+                    let width = word(&mut input)?;
+                    let height = word(&mut input)?;
+                    let length = word(&mut input)? as usize;
+                    ensure!(length <= MAX_TEXTURE_UPLOAD_BYTES, "compressed texture too large");
+                    let mut data = vec![0; length];
+                    input.read_exact(&mut data)?;
+                    Command::CompressedTextureImage2D { unit, level, format, width, height, data }
+                }
+                100 => {
+                    let unit = word(&mut input)?;
+                    let level = word(&mut input)?;
+                    let x = word(&mut input)? as i32;
+                    let y = word(&mut input)? as i32;
+                    let width = word(&mut input)?;
+                    let height = word(&mut input)?;
+                    let format = word(&mut input)?;
+                    let length = word(&mut input)? as usize;
+                    ensure!(length <= MAX_TEXTURE_UPLOAD_BYTES, "compressed texture too large");
+                    let mut data = vec![0; length];
+                    input.read_exact(&mut data)?;
+                    Command::CompressedTextureSubImage2D { unit, level, x, y, width, height, format, data }
+                }
                 _ => bail!("unknown graphics command"),
             });
         }
@@ -853,6 +1430,7 @@ impl Batch {
                     total += 4;
                 }
                 Command::FramebufferStatus | Command::GetError
+                | Command::IsVertexArray(_)
                 | Command::FramebufferAttachmentParameter { .. }
                 | Command::RenderbufferParameter { .. } => total += 4,
                 Command::BindFramebuffer(_)
@@ -982,6 +1560,145 @@ impl Batch {
                         "invalid buffer upload"
                     );
                 }
+                Command::TargetBufferData { id, target, data } => {
+                    ensure!(
+                        *id != 0
+                            && data.len() <= MAX_BUFFER_BYTES
+                            && matches!(
+                                *target,
+                                0x8892 | 0x8893 | 0x8a11 | 0x8c8e | 0x8f36 | 0x8f37 | 0x88eb
+                                    | 0x88ec
+                            ),
+                        "invalid buffer upload"
+                    );
+                }
+                Command::BindBufferBase { target, index, .. }
+                | Command::BindBufferRange { target, index, .. } => {
+                    ensure!(
+                        matches!(*target, 0x8a11 | 0x8c8e) && *index <= 255,
+                        "invalid indexed buffer binding"
+                    );
+                }
+                Command::UniformBlockIndex { program, name } => {
+                    ensure!(
+                        *program != 0 && name.len() <= 256 && name.is_ascii(),
+                        "invalid uniform block name"
+                    );
+                    total += 4;
+                }
+                Command::UniformBlockBinding { program, .. } => {
+                    ensure!(*program != 0, "invalid program handle");
+                }
+                Command::ActiveUniformBlockParameter { program, pname, .. } => {
+                    ensure!(
+                        *program != 0
+                            && matches!(
+                                *pname,
+                                0x8a3f | 0x8a40 | 0x8a41 | 0x8a42 | 0x8a43 | 0x8a44 | 0x8a46
+                            ),
+                        "invalid uniform block parameter"
+                    );
+                    total += 264;
+                }
+                Command::UniformIndices { program, names } => {
+                    ensure!(
+                        *program != 0
+                            && (1..=64).contains(&names.len())
+                            && names.iter().all(|name| name.len() <= 256 && name.is_ascii()),
+                        "invalid uniform names"
+                    );
+                    total += 264;
+                }
+                Command::ActiveUniforms { program, pname, indices } => {
+                    ensure!(
+                        *program != 0
+                            && (1..=64).contains(&indices.len())
+                            && matches!(
+                                *pname,
+                                0x8a37 | 0x8a38 | 0x8a3a | 0x8a3b | 0x8a3c | 0x8a3d | 0x8a3e
+                            ),
+                        "invalid active uniforms query"
+                    );
+                    total += 264;
+                }
+                Command::CreateTransformFeedback(id)
+                | Command::DeleteTransformFeedback(id) => {
+                    ensure!(*id != 0, "invalid transform feedback handle")
+                }
+                Command::IsTransformFeedback(_) => total += 4,
+                Command::BindTransformFeedback(_)
+                | Command::EndTransformFeedback
+                | Command::PauseTransformFeedback
+                | Command::ResumeTransformFeedback => {}
+                Command::BeginTransformFeedback(mode) => {
+                    ensure!(matches!(*mode, 0 | 1 | 4), "invalid transform feedback mode");
+                }
+                Command::TransformFeedbackVaryings { program, buffer_mode, names } => {
+                    ensure!(
+                        *program != 0
+                            && matches!(*buffer_mode, 0x8c8c | 0x8c8d)
+                            && names.len() <= 64
+                            && names.iter().all(|name| name.len() <= 256 && name.is_ascii()),
+                        "invalid transform feedback varyings"
+                    );
+                }
+                Command::TransformFeedbackVarying { program, .. } => {
+                    ensure!(*program != 0, "invalid program handle");
+                    total += 268;
+                }
+                Command::UniformBlockName { program, .. } => {
+                    ensure!(*program != 0, "invalid program handle");
+                    total += 264;
+                }
+                Command::FramebufferTexture2DAttachment { attachment, textarget, level, .. } => {
+                    ensure!(
+                        (0x8ce0..=0x8ce7).contains(attachment)
+                            && (*textarget == 0x0de1 || (0x8515..=0x851a).contains(textarget))
+                            && *level <= 16,
+                        "invalid framebuffer texture attachment"
+                    );
+                }
+                Command::FramebufferTextureLayer { attachment, level, layer, .. } => {
+                    ensure!(
+                        (0x8ce0..=0x8ce7).contains(attachment) && *level <= 16 && *layer <= 2048,
+                        "invalid framebuffer texture layer"
+                    );
+                }
+                Command::BindTextureTarget { target, .. }
+                | Command::GenerateMipmapTarget { target, .. } => {
+                    ensure!(matches!(*target, 0x806f | 0x8c1a), "invalid texture target");
+                }
+                Command::TexStorage2D { levels, width, height, .. } => {
+                    ensure!(
+                        *levels >= 1 && *levels <= 16 && *width <= 4096 && *height <= 4096,
+                        "invalid texture storage"
+                    );
+                }
+                Command::TexStorage3D { target, levels, width, height, depth, .. } => {
+                    ensure!(
+                        matches!(*target, 0x806f | 0x8c1a)
+                            && *levels >= 1 && *levels <= 16
+                            && *width <= 4096 && *height <= 4096 && *depth <= 2048,
+                        "invalid texture storage"
+                    );
+                }
+                Command::TexImage3D { target, level, width, height, depth, data, .. }
+                | Command::TexSubImage3D { target, level, width, height, depth, data, .. } => {
+                    ensure!(
+                        matches!(*target, 0x806f | 0x8c1a)
+                            && *level <= 16
+                            && *width <= 4096 && *height <= 4096 && *depth <= 2048
+                            && data.len() <= MAX_BUFFER_BYTES,
+                        "invalid texture image"
+                    );
+                }
+                Command::TextureParameterTarget { target, pname, .. } => {
+                    ensure!(
+                        matches!(*target, 0x0de1 | 0x806f | 0x8c1a)
+                            && matches!(*pname, 0x2800..=0x2803 | 0x8072 | 0x813a | 0x813b | 0x813c | 0x813d | 0x884c | 0x884d | 0x84fe),
+                        "invalid texture parameter"
+                    );
+                }
                 Command::VertexAttribPointer {
                     buffer,
                     size,
@@ -1015,12 +1732,185 @@ impl Batch {
                         *buffer != 0
                             && *mode <= 6
                             && *count <= i32::MAX as u32
-                            && matches!(*kind, 0x1401 | 0x1403),
+                            && matches!(*kind, 0x1401 | 0x1403 | 0x1405),
                         "invalid indexed draw"
                     );
                     ensure!(
-                        *kind != 0x1403 || offset.is_multiple_of(2),
+                        (*kind != 0x1403 || offset.is_multiple_of(2))
+                            && (*kind != 0x1405 || offset.is_multiple_of(4)),
                         "unaligned index offset"
+                    );
+                }
+                Command::DrawArraysInstanced {
+                    mode,
+                    first,
+                    count,
+                    instances,
+                } => {
+                    ensure!(
+                        *mode <= 6
+                            && *first <= i32::MAX as u32
+                            && *count <= i32::MAX as u32
+                            && *instances <= i32::MAX as u32,
+                        "invalid instanced draw range or mode"
+                    );
+                }
+                Command::DrawElementsInstanced {
+                    buffer,
+                    mode,
+                    count,
+                    kind,
+                    offset,
+                    instances,
+                } => {
+                    ensure!(
+                        *buffer != 0
+                            && *mode <= 6
+                            && *count <= i32::MAX as u32
+                            && *instances <= i32::MAX as u32
+                            && matches!(*kind, 0x1401 | 0x1403 | 0x1405),
+                        "invalid instanced indexed draw"
+                    );
+                    ensure!(
+                        (*kind != 0x1403 || offset.is_multiple_of(2))
+                            && (*kind != 0x1405 || offset.is_multiple_of(4)),
+                        "unaligned index offset"
+                    );
+                }
+                Command::VertexAttribDivisor { index, .. } => {
+                    ensure!(*index < 16, "invalid attribute index");
+                }
+                Command::CreateVertexArray(id) | Command::DeleteVertexArray(id) => {
+                    ensure!(*id != 0, "invalid vertex array handle");
+                }
+                Command::BindVertexArray(_) => {}
+                Command::RequestExtension(code) => {
+                    ensure!(*code <= 23, "invalid extension code");
+                    total += 4;
+                }
+                Command::BlitFramebuffer { mask, filter, .. } => {
+                    ensure!(
+                        mask & !0x4500 == 0 && matches!(*filter, 0x2600 | 0x2601),
+                        "invalid blit parameters"
+                    );
+                }
+                Command::RenderbufferStorageMultisample { id, samples, width, height, .. } => {
+                    ensure!(*id != 0 && *samples <= 64, "invalid multisample renderbuffer");
+                    depth_storage_bytes(*width, *height)?;
+                }
+                Command::VertexAttribIPointer { index, size, kind, .. } => {
+                    ensure!(
+                        *index < 16
+                            && (1..=4).contains(size)
+                            && matches!(*kind, 0x1400 | 0x1401 | 0x1402 | 0x1403 | 0x1404 | 0x1405),
+                        "invalid integer attribute pointer"
+                    );
+                }
+                Command::ReadBuffer(src) => {
+                    ensure!(
+                        matches!(*src, 0 | 0x0404 | 0x0405 | 0x8ce0..=0x8cef),
+                        "invalid read buffer"
+                    );
+                }
+                Command::BindFramebufferTarget { target, .. } => {
+                    ensure!(
+                        matches!(*target, 0x8d40 | 0x8ca8 | 0x8ca9),
+                        "invalid framebuffer target"
+                    );
+                }
+                Command::CreateQuery(id)
+                | Command::DeleteQuery(id)
+                | Command::CreateSampler(id)
+                | Command::DeleteSampler(id)
+                | Command::CreateSync(id)
+                | Command::DeleteSync(id)
+                | Command::WaitSync(id) => {
+                    ensure!(*id != 0, "invalid graphics handle")
+                }
+                Command::IsQuery(_)
+                | Command::IsSampler(_)
+                | Command::IsSync(_) => total += 4,
+                Command::BeginQuery { target, id } => {
+                    ensure!(
+                        *id != 0
+                            && matches!(*target, 0x8c2f | 0x8d6a | 0x8c88),
+                        "invalid query target"
+                    );
+                }
+                Command::EndQuery(target) => {
+                    ensure!(
+                        matches!(*target, 0x8c2f | 0x8d6a | 0x8c88),
+                        "invalid query target"
+                    );
+                }
+                Command::QueryParameter { id, pname } => {
+                    ensure!(
+                        *id != 0 && matches!(*pname, 0x8866 | 0x8867),
+                        "invalid query parameter"
+                    );
+                    total += 4;
+                }
+                Command::BindSampler { unit, .. } => {
+                    ensure!(*unit <= 255, "invalid sampler unit");
+                }
+                Command::SamplerParameter { id, pname, .. }
+                | Command::SamplerParameterQuery { id, pname } => {
+                    ensure!(
+                        *id != 0
+                            && matches!(
+                                *pname,
+                                0x2800 | 0x2801 | 0x2802 | 0x2803 | 0x8072 | 0x813a | 0x813b
+                                    | 0x884c | 0x884d
+                            ),
+                        "invalid sampler parameter"
+                    );
+                    if matches!(command, Command::SamplerParameterQuery { .. }) {
+                        total += 4;
+                    }
+                }
+                Command::ClientWaitSync { id, flags, .. } => {
+                    ensure!(*id != 0 && *flags <= 1, "invalid sync wait");
+                    total += 4;
+                }
+                Command::SyncParameter { id, pname } => {
+                    ensure!(
+                        *id != 0 && matches!(*pname, 0x9112 | 0x9113 | 0x9114 | 0x9115),
+                        "invalid sync parameter"
+                    );
+                    total += 4;
+                }
+                Command::DrawBuffers(buffers) => {
+                    ensure!(
+                        (1..=16).contains(&buffers.len())
+                            && buffers
+                                .iter()
+                                .all(|value| matches!(*value, 0 | 0x0404 | 0x0405 | 0x8ce0..=0x8cef)),
+                        "invalid draw buffers"
+                    );
+                }
+                Command::CompressedTextureImage2D {
+                    level,
+                    format,
+                    width,
+                    height,
+                    data,
+                    ..
+                } => {
+                    ensure!(
+                        *level <= 16 && compressed_format(*format) && data.len() <= MAX_TEXTURE_UPLOAD_BYTES,
+                        "invalid compressed texture upload"
+                    );
+                    texture_storage_bytes(*width, *height)?;
+                }
+                Command::CompressedTextureSubImage2D {
+                    level,
+                    format,
+                    data,
+                    ..
+                } => {
+                    ensure!(
+                        *level <= 16 && compressed_format(*format) && data.len() <= MAX_TEXTURE_UPLOAD_BYTES,
+                        "invalid compressed texture upload"
                     );
                 }
                 Command::BindTexture2D { .. } | Command::GenerateMipmap(_) => {}
@@ -1218,6 +2108,391 @@ impl Batch {
                     for word in [buffer, mode, count, kind, offset] {
                         bytes.extend(word.to_le_bytes());
                     }
+                }
+                Command::DrawArraysInstanced {
+                    mode,
+                    first,
+                    count,
+                    instances,
+                } => {
+                    bytes.push(91);
+                    for word in [mode, first, count, instances] {
+                        bytes.extend(word.to_le_bytes());
+                    }
+                }
+                Command::DrawElementsInstanced {
+                    buffer,
+                    mode,
+                    count,
+                    kind,
+                    offset,
+                    instances,
+                } => {
+                    bytes.push(92);
+                    for word in [buffer, mode, count, kind, offset, instances] {
+                        bytes.extend(word.to_le_bytes());
+                    }
+                }
+                Command::VertexAttribDivisor { index, divisor } => {
+                    bytes.push(93);
+                    bytes.extend(index.to_le_bytes());
+                    bytes.extend(divisor.to_le_bytes());
+                }
+                Command::CreateVertexArray(id) => {
+                    bytes.push(94);
+                    bytes.extend(id.to_le_bytes());
+                }
+                Command::BindVertexArray(id) => {
+                    bytes.push(95);
+                    bytes.extend(id.to_le_bytes());
+                }
+                Command::DeleteVertexArray(id) => {
+                    bytes.push(96);
+                    bytes.extend(id.to_le_bytes());
+                }
+                Command::IsVertexArray(id) => {
+                    bytes.push(97);
+                    bytes.extend(id.to_le_bytes());
+                }
+                Command::RequestExtension(code) => {
+                    bytes.push(101);
+                    bytes.extend(code.to_le_bytes());
+                }
+                Command::BlitFramebuffer { src_x0, src_y0, src_x1, src_y1, dst_x0, dst_y0, dst_x1, dst_y1, mask, filter } => {
+                    bytes.push(102);
+                    for word in [src_x0, src_y0, src_x1, src_y1, dst_x0, dst_y0, dst_x1, dst_y1] {
+                        bytes.extend(word.to_le_bytes());
+                    }
+                    bytes.extend(mask.to_le_bytes());
+                    bytes.extend(filter.to_le_bytes());
+                }
+                Command::RenderbufferStorageMultisample { id, samples, format, width, height } => {
+                    bytes.push(103);
+                    for word in [id, samples, format, width, height] {
+                        bytes.extend(word.to_le_bytes());
+                    }
+                }
+                Command::VertexAttribIPointer { index, buffer, size, kind, stride, offset } => {
+                    bytes.push(104);
+                    for word in [index, buffer, size, kind, stride, offset] {
+                        bytes.extend(word.to_le_bytes());
+                    }
+                }
+                Command::ReadBuffer(src) => {
+                    bytes.push(105);
+                    bytes.extend(src.to_le_bytes());
+                }
+                Command::BindFramebufferTarget { target, id } => {
+                    bytes.push(106);
+                    bytes.extend(target.to_le_bytes());
+                    bytes.extend(id.to_le_bytes());
+                }
+                Command::CreateQuery(id) => {
+                    bytes.push(107);
+                    bytes.extend(id.to_le_bytes());
+                }
+                Command::DeleteQuery(id) => {
+                    bytes.push(108);
+                    bytes.extend(id.to_le_bytes());
+                }
+                Command::IsQuery(id) => {
+                    bytes.push(109);
+                    bytes.extend(id.to_le_bytes());
+                }
+                Command::BeginQuery { target, id } => {
+                    bytes.push(110);
+                    bytes.extend(target.to_le_bytes());
+                    bytes.extend(id.to_le_bytes());
+                }
+                Command::EndQuery(target) => {
+                    bytes.push(111);
+                    bytes.extend(target.to_le_bytes());
+                }
+                Command::QueryParameter { id, pname } => {
+                    bytes.push(112);
+                    bytes.extend(id.to_le_bytes());
+                    bytes.extend(pname.to_le_bytes());
+                }
+                Command::CreateSampler(id) => {
+                    bytes.push(113);
+                    bytes.extend(id.to_le_bytes());
+                }
+                Command::DeleteSampler(id) => {
+                    bytes.push(114);
+                    bytes.extend(id.to_le_bytes());
+                }
+                Command::IsSampler(id) => {
+                    bytes.push(115);
+                    bytes.extend(id.to_le_bytes());
+                }
+                Command::BindSampler { unit, id } => {
+                    bytes.push(116);
+                    bytes.extend(unit.to_le_bytes());
+                    bytes.extend(id.to_le_bytes());
+                }
+                Command::SamplerParameter { id, pname, value, is_float } => {
+                    bytes.push(117);
+                    bytes.extend(id.to_le_bytes());
+                    bytes.extend(pname.to_le_bytes());
+                    bytes.extend(value.to_le_bytes());
+                    bytes.extend(u32::from(*is_float).to_le_bytes());
+                }
+                Command::SamplerParameterQuery { id, pname } => {
+                    bytes.push(118);
+                    bytes.extend(id.to_le_bytes());
+                    bytes.extend(pname.to_le_bytes());
+                }
+                Command::CreateSync(id) => {
+                    bytes.push(119);
+                    bytes.extend(id.to_le_bytes());
+                }
+                Command::DeleteSync(id) => {
+                    bytes.push(120);
+                    bytes.extend(id.to_le_bytes());
+                }
+                Command::IsSync(id) => {
+                    bytes.push(121);
+                    bytes.extend(id.to_le_bytes());
+                }
+                Command::ClientWaitSync { id, flags, timeout_lo, timeout_hi } => {
+                    bytes.push(122);
+                    bytes.extend(id.to_le_bytes());
+                    bytes.extend(flags.to_le_bytes());
+                    bytes.extend(timeout_lo.to_le_bytes());
+                    bytes.extend(timeout_hi.to_le_bytes());
+                }
+                Command::SyncParameter { id, pname } => {
+                    bytes.push(123);
+                    bytes.extend(id.to_le_bytes());
+                    bytes.extend(pname.to_le_bytes());
+                }
+                Command::WaitSync(id) => {
+                    bytes.push(124);
+                    bytes.extend(id.to_le_bytes());
+                }
+                Command::TargetBufferData { id, target, data } => {
+                    bytes.push(125);
+                    bytes.extend(id.to_le_bytes());
+                    bytes.extend(target.to_le_bytes());
+                    bytes.extend((data.len() as u32).to_le_bytes());
+                    bytes.extend(data);
+                }
+                Command::BindBufferBase { target, index, id } => {
+                    bytes.push(126);
+                    bytes.extend(target.to_le_bytes());
+                    bytes.extend(index.to_le_bytes());
+                    bytes.extend(id.to_le_bytes());
+                }
+                Command::BindBufferRange { target, index, id, offset, size } => {
+                    bytes.push(127);
+                    bytes.extend(target.to_le_bytes());
+                    bytes.extend(index.to_le_bytes());
+                    bytes.extend(id.to_le_bytes());
+                    bytes.extend(offset.to_le_bytes());
+                    bytes.extend(size.to_le_bytes());
+                }
+                Command::UniformBlockIndex { program, name } => {
+                    bytes.push(128);
+                    bytes.extend(program.to_le_bytes());
+                    bytes.extend((name.len() as u32).to_le_bytes());
+                    bytes.extend(name.as_bytes());
+                }
+                Command::UniformBlockBinding { program, index, binding } => {
+                    bytes.push(129);
+                    bytes.extend(program.to_le_bytes());
+                    bytes.extend(index.to_le_bytes());
+                    bytes.extend(binding.to_le_bytes());
+                }
+                Command::ActiveUniformBlockParameter { program, index, pname } => {
+                    bytes.push(130);
+                    bytes.extend(program.to_le_bytes());
+                    bytes.extend(index.to_le_bytes());
+                    bytes.extend(pname.to_le_bytes());
+                }
+                Command::UniformIndices { program, names } => {
+                    bytes.push(131);
+                    bytes.extend(program.to_le_bytes());
+                    bytes.extend((names.len() as u32).to_le_bytes());
+                    for name in names {
+                        bytes.extend((name.len() as u32).to_le_bytes());
+                        bytes.extend(name.as_bytes());
+                    }
+                }
+                Command::ActiveUniforms { program, pname, indices } => {
+                    bytes.push(132);
+                    bytes.extend(program.to_le_bytes());
+                    bytes.extend(pname.to_le_bytes());
+                    bytes.extend((indices.len() as u32).to_le_bytes());
+                    for index in indices {
+                        bytes.extend(index.to_le_bytes());
+                    }
+                }
+                Command::CreateTransformFeedback(id) => {
+                    bytes.push(133);
+                    bytes.extend(id.to_le_bytes());
+                }
+                Command::DeleteTransformFeedback(id) => {
+                    bytes.push(134);
+                    bytes.extend(id.to_le_bytes());
+                }
+                Command::IsTransformFeedback(id) => {
+                    bytes.push(135);
+                    bytes.extend(id.to_le_bytes());
+                }
+                Command::BindTransformFeedback(id) => {
+                    bytes.push(136);
+                    bytes.extend(id.to_le_bytes());
+                }
+                Command::BeginTransformFeedback(mode) => {
+                    bytes.push(137);
+                    bytes.extend(mode.to_le_bytes());
+                }
+                Command::EndTransformFeedback => bytes.push(138),
+                Command::PauseTransformFeedback => bytes.push(139),
+                Command::ResumeTransformFeedback => bytes.push(140),
+                Command::TransformFeedbackVaryings { program, buffer_mode, names } => {
+                    bytes.push(141);
+                    bytes.extend(program.to_le_bytes());
+                    bytes.extend(buffer_mode.to_le_bytes());
+                    bytes.extend((names.len() as u32).to_le_bytes());
+                    for name in names {
+                        bytes.extend((name.len() as u32).to_le_bytes());
+                        bytes.extend(name.as_bytes());
+                    }
+                }
+                Command::TransformFeedbackVarying { program, index } => {
+                    bytes.push(142);
+                    bytes.extend(program.to_le_bytes());
+                    bytes.extend(index.to_le_bytes());
+                }
+                Command::UniformBlockName { program, index } => {
+                    bytes.push(143);
+                    bytes.extend(program.to_le_bytes());
+                    bytes.extend(index.to_le_bytes());
+                }
+                Command::FramebufferTexture2DAttachment { attachment, textarget, texture, level } => {
+                    bytes.push(144);
+                    bytes.extend(attachment.to_le_bytes());
+                    bytes.extend(textarget.to_le_bytes());
+                    bytes.extend(texture.to_le_bytes());
+                    bytes.extend(level.to_le_bytes());
+                }
+                Command::FramebufferTextureLayer { attachment, texture, level, layer } => {
+                    bytes.push(145);
+                    bytes.extend(attachment.to_le_bytes());
+                    bytes.extend(texture.to_le_bytes());
+                    bytes.extend(level.to_le_bytes());
+                    bytes.extend(layer.to_le_bytes());
+                }
+                Command::BindTextureTarget { unit, target, id } => {
+                    bytes.push(146);
+                    bytes.extend(unit.to_le_bytes());
+                    bytes.extend(target.to_le_bytes());
+                    bytes.extend(id.to_le_bytes());
+                }
+                Command::TexStorage2D { unit, levels, internalformat, width, height } => {
+                    bytes.push(147);
+                    bytes.extend(unit.to_le_bytes());
+                    bytes.extend(levels.to_le_bytes());
+                    bytes.extend(internalformat.to_le_bytes());
+                    bytes.extend(width.to_le_bytes());
+                    bytes.extend(height.to_le_bytes());
+                }
+                Command::TexStorage3D { unit, target, levels, internalformat, width, height, depth } => {
+                    bytes.push(148);
+                    bytes.extend(unit.to_le_bytes());
+                    bytes.extend(target.to_le_bytes());
+                    bytes.extend(levels.to_le_bytes());
+                    bytes.extend(internalformat.to_le_bytes());
+                    bytes.extend(width.to_le_bytes());
+                    bytes.extend(height.to_le_bytes());
+                    bytes.extend(depth.to_le_bytes());
+                }
+                Command::TexImage3D { unit, target, level, internalformat, width, height, depth, format, kind, data } => {
+                    bytes.push(149);
+                    bytes.extend(unit.to_le_bytes());
+                    bytes.extend(target.to_le_bytes());
+                    bytes.extend(level.to_le_bytes());
+                    bytes.extend(internalformat.to_le_bytes());
+                    bytes.extend(width.to_le_bytes());
+                    bytes.extend(height.to_le_bytes());
+                    bytes.extend(depth.to_le_bytes());
+                    bytes.extend(format.to_le_bytes());
+                    bytes.extend(kind.to_le_bytes());
+                    bytes.extend((data.len() as u32).to_le_bytes());
+                    bytes.extend(data);
+                }
+                Command::TexSubImage3D { unit, target, level, x, y, z, width, height, depth, format, kind, data } => {
+                    bytes.push(150);
+                    bytes.extend(unit.to_le_bytes());
+                    bytes.extend(target.to_le_bytes());
+                    bytes.extend(level.to_le_bytes());
+                    bytes.extend(x.to_le_bytes());
+                    bytes.extend(y.to_le_bytes());
+                    bytes.extend(z.to_le_bytes());
+                    bytes.extend(width.to_le_bytes());
+                    bytes.extend(height.to_le_bytes());
+                    bytes.extend(depth.to_le_bytes());
+                    bytes.extend(format.to_le_bytes());
+                    bytes.extend(kind.to_le_bytes());
+                    bytes.extend((data.len() as u32).to_le_bytes());
+                    bytes.extend(data);
+                }
+                Command::TextureParameterTarget { unit, target, pname, value } => {
+                    bytes.push(151);
+                    bytes.extend(unit.to_le_bytes());
+                    bytes.extend(target.to_le_bytes());
+                    bytes.extend(pname.to_le_bytes());
+                    bytes.extend(value.to_le_bytes());
+                }
+                Command::GenerateMipmapTarget { unit, target } => {
+                    bytes.push(152);
+                    bytes.extend(unit.to_le_bytes());
+                    bytes.extend(target.to_le_bytes());
+                }
+                Command::DrawBuffers(buffers) => {
+                    bytes.push(98);
+                    bytes.extend((buffers.len() as u32).to_le_bytes());
+                    for word in buffers {
+                        bytes.extend(word.to_le_bytes());
+                    }
+                }
+                Command::CompressedTextureImage2D {
+                    unit,
+                    level,
+                    format,
+                    width,
+                    height,
+                    data,
+                } => {
+                    bytes.push(99);
+                    for word in [unit, level, format, width, height] {
+                        bytes.extend(word.to_le_bytes());
+                    }
+                    bytes.extend((data.len() as u32).to_le_bytes());
+                    bytes.extend(data);
+                }
+                Command::CompressedTextureSubImage2D {
+                    unit,
+                    level,
+                    x,
+                    y,
+                    width,
+                    height,
+                    format,
+                    data,
+                } => {
+                    bytes.push(100);
+                    for word in [unit, level] {
+                        bytes.extend(word.to_le_bytes());
+                    }
+                    bytes.extend(x.to_le_bytes());
+                    bytes.extend(y.to_le_bytes());
+                    for word in [width, height, format] {
+                        bytes.extend(word.to_le_bytes());
+                    }
+                    bytes.extend((data.len() as u32).to_le_bytes());
+                    bytes.extend(data);
                 }
                 Command::CreateTexture(id) | Command::DeleteTexture(id) => {
                     bytes.push(if matches!(command, Command::CreateTexture(_)) {

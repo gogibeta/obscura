@@ -8,7 +8,68 @@ use obscura_webgl::{
     BatchResult, Session, WebGlAttributes,
     protocol::{Batch, Command},
 };
-use std::{path::Path, time::Duration};
+use std::{path::{Path, PathBuf}, sync::OnceLock, time::Duration};
+
+/// ANGLE/SwiftShader runtime files the helper needs beside each other.
+const WEBGL_RUNTIME_FILES: [&str; 5] = [
+    "libEGL.so",
+    "libGLESv2.so",
+    "libvulkan.so.1",
+    "libvk_swiftshader.so",
+    "vk_swiftshader_icd.json",
+];
+
+fn webgl_runtime_dir(candidate: &Path) -> bool {
+    WEBGL_RUNTIME_FILES
+        .iter()
+        .all(|file| candidate.join(file).is_file())
+}
+
+/// Helper + runtime discovery for standard builds. Explicit environment
+/// configuration wins; otherwise the helper is the `obscura-webgl-helper`
+/// sibling of the running executable and the runtime is the first directory
+/// holding the ANGLE files. `OBSCURA_WEBGL_ENABLE=0` disables WebGL even
+/// when both are present. Returns `None` when no real backend is available,
+/// so `getContext('webgl')` stays null instead of faking a context.
+fn webgl_backend() -> Option<(PathBuf, PathBuf)> {
+    static BACKEND: OnceLock<Option<(PathBuf, PathBuf)>> = OnceLock::new();
+    BACKEND
+        .get_or_init(|| {
+            if std::env::var("OBSCURA_WEBGL_ENABLE").as_deref() == Ok("0") {
+                return None;
+            }
+            let exe_dir = std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(Path::to_path_buf));
+            let helper = match std::env::var_os("OBSCURA_WEBGL_HELPER") {
+                Some(helper) => PathBuf::from(helper),
+                None => {
+                    let candidate = exe_dir.as_ref()?.join("obscura-webgl-helper");
+                    if candidate.is_file() {
+                        candidate
+                    } else {
+                        return None;
+                    }
+                }
+            };
+            let runtime = match std::env::var_os("OBSCURA_WEBGL_RUNTIME_DIR") {
+                Some(runtime) => PathBuf::from(runtime),
+                None => {
+                    let mut candidates: Vec<PathBuf> = Vec::new();
+                    if let Some(dir) = &exe_dir {
+                        candidates.push(dir.join("webgl-runtime"));
+                        candidates.push(dir.clone());
+                    }
+                    candidates.push(PathBuf::from("/opt/meta-chromium"));
+                    candidates.push(PathBuf::from("/opt/chromium"));
+                    candidates.push(PathBuf::from("/usr/lib/chromium"));
+                    candidates.into_iter().find(|dir| webgl_runtime_dir(dir))?
+                }
+            };
+            Some((helper, runtime))
+        })
+        .clone()
+}
 
 impl ObscuraJsRuntime {
     /// Rust-only native canvas qualification; JavaScript contexts use the opt-in ops.
@@ -809,7 +870,7 @@ fn op_native_webgl_create(
 ) -> serde_json::Value {
     let result = guarded(|| {
         ensure!(
-            std::env::var("OBSCURA_WEBGL_ENABLE").as_deref() == Ok("1"),
+            std::env::var("OBSCURA_WEBGL_ENABLE").as_deref() != Ok("0"),
             "native WebGL is disabled"
         );
         ensure!(attributes.len() <= 4096, "context attributes exceed budget");
@@ -824,10 +885,7 @@ fn op_native_webgl_create(
             !flag("failIfMajorPerformanceCaveat", false),
             "software graphics backend"
         );
-        let helper =
-            std::env::var_os("OBSCURA_WEBGL_HELPER").context("graphics helper not configured")?;
-        let runtime = std::env::var_os("OBSCURA_WEBGL_RUNTIME_DIR")
-            .context("graphics runtime not configured")?;
+        let (helper, runtime) = webgl_backend().context("graphics backend not available")?;
         let shared = webgl_state(state, frame_id)?;
         let node = NodeId::new(nid);
         let (width, height) = native_dimensions(&shared, node)?;
@@ -844,6 +902,7 @@ fn op_native_webgl_create(
                 alpha: flag("alpha", true),
                 depth: flag("depth", true),
                 stencil: flag("stencil", false),
+                version: if requested.get("version").and_then(serde_json::Value::as_u64) == Some(2) { 2 } else { 1 },
             }),
         )?;
         let properties = execute_native_canvas(

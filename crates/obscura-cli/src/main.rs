@@ -178,7 +178,10 @@ enum Command {
         #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
         timeout: u64,
 
-        #[arg(long, default_value = "load")]
+        /// Navigation wait condition. Defaults to domcontentloaded so heavy
+        /// real sites return usable DOM quickly; pass load or networkidle0
+        /// explicitly when full load completion matters.
+        #[arg(long, default_value = "domcontentloaded")]
         wait_until: String,
 
         #[arg(long)]
@@ -389,7 +392,7 @@ fn normalize_v8_flags(raw: Option<&str>) -> Option<String> {
 /// 173 MB -> 140 MB) at no measurable speed cost (V8 still JITs hot paths).
 #[cfg(target_pointer_width = "64")]
 const DEFAULT_V8_FLAGS: &str =
-    "--max-old-space-size=4096 --max-semi-space-size=4 --optimize-for-size";
+    "--max-old-space-size=512 --max-semi-space-size=4 --optimize-for-size";
 #[cfg(not(target_pointer_width = "64"))]
 const DEFAULT_V8_FLAGS: &str =
     "--max-old-space-size=1024 --max-semi-space-size=4 --optimize-for-size";
@@ -424,9 +427,99 @@ fn operator_network_error(error: impl std::fmt::Display) -> String {
     }
 }
 
+/// Opt-in geoip alignment (OBSCURA_GEOIP=1): look up the exit IP's timezone
+/// and coordinates through the configured proxy and pin OBSCURA_TIMEZONE /
+/// OBSCURA_GEOLOCATION to them, unless the user already set those. Runs
+/// before the TZ pin below so V8/ICU and the identity layer agree with the
+/// exit IP region instead of the Europe/Berlin default. The lookup endpoint
+/// defaults to ipapi.co and can be overridden with OBSCURA_GEOIP_URL (any
+/// endpoint returning ipapi-shaped JSON). Failures are non-fatal: the
+/// defaults stay in place.
+async fn apply_geoip(proxy: Option<&str>, allow_private_network: bool) {
+    let enabled = std::env::var("OBSCURA_GEOIP")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+    if !enabled {
+        return;
+    }
+    let tz_set = std::env::var("OBSCURA_TIMEZONE")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    let geo_set = std::env::var("OBSCURA_GEOLOCATION")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    if tz_set && geo_set {
+        return;
+    }
+    let raw_url = std::env::var("OBSCURA_GEOIP_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "https://ipapi.co/json/".to_string());
+    let url = match url::Url::parse(&raw_url) {
+        Ok(url) => url,
+        Err(_) => {
+            eprintln!("geoip: invalid OBSCURA_GEOIP_URL, skipping");
+            return;
+        }
+    };
+    let client = obscura_net::ObscuraHttpClient::with_full_options(
+        std::sync::Arc::new(obscura_net::CookieJar::new()),
+        proxy,
+        allow_private_network,
+    );
+    let response = match tokio::time::timeout(std::time::Duration::from_secs(5), client.fetch(&url)).await {
+        Ok(Ok(response)) if response.status == 200 => response,
+        Ok(Ok(response)) => {
+            eprintln!("geoip: lookup returned HTTP {}, skipping", response.status);
+            return;
+        }
+        Ok(Err(error)) => {
+            eprintln!("geoip: lookup failed ({error}), skipping");
+            return;
+        }
+        Err(_) => {
+            eprintln!("geoip: lookup timed out, skipping");
+            return;
+        }
+    };
+    let value: serde_json::Value = match serde_json::from_slice(&response.body) {
+        Ok(value) => value,
+        Err(_) => {
+            eprintln!("geoip: lookup response was not JSON, skipping");
+            return;
+        }
+    };
+    // SAFETY: same pre-V8, effectively single-threaded window as the TZ pin.
+    if !tz_set {
+        if let Some(tz) = value.get("timezone").and_then(|v| v.as_str()) {
+            let tz = tz.trim();
+            if tz.contains('/') && tz.len() <= 64 {
+                unsafe {
+                    std::env::set_var("OBSCURA_TIMEZONE", tz);
+                }
+                eprintln!("geoip: timezone aligned to {tz}");
+            }
+        }
+    }
+    if !geo_set {
+        let lat = value.get("latitude").and_then(|v| v.as_f64());
+        let lon = value.get("longitude").and_then(|v| v.as_f64());
+        if let (Some(lat), Some(lon)) = (lat, lon) {
+            if lat.abs() <= 90.0 && lon.abs() <= 180.0 {
+                unsafe {
+                    std::env::set_var("OBSCURA_GEOLOCATION", format!("{lat},{lon}"));
+                }
+                eprintln!("geoip: geolocation aligned to {lat},{lon}");
+            }
+        }
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn run_cli() -> anyhow::Result<()> {
     let args = Args::parse();
+
+    apply_geoip(args.proxy.as_deref(), args.allow_private_network).await;
 
     // Pin the process timezone before V8/ICU reads it. V8 sources the zone for
     // both Date (getTimezoneOffset, toString) and Intl.DateTimeFormat from TZ; left

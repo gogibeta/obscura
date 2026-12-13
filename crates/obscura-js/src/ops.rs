@@ -519,6 +519,22 @@ pub struct ObscuraState {
     pub title: String,
     /// (reduced motion, dark scheme), shared by every document in this page.
     pub(crate) media_preferences: Rc<Cell<(bool, bool)>>,
+    /// The coherence-validated identity backing the native navigator
+    /// getters (`op_identity_value`). Page script cannot reach or mutate
+    /// this state, unlike the `__obscura_*` globals it replaces.
+    pub identity: Option<&'static obscura_identity::Identity>,
+    pub identity_user_agent: Option<String>,
+    pub identity_platform: Option<String>,
+    pub identity_ua_platform: Option<String>,
+    pub identity_ua_platform_version: Option<String>,
+    pub identity_language: Option<String>,
+    /// CDP screen-size override (width, height, emulated), mirrored from
+    /// `set_screen_size_override` so the native screen getters and the JS
+    /// screen object cannot disagree.
+    pub screen_override: Option<(f64, f64, bool)>,
+    /// CDP device-scale override for `devicePixelRatio`; wins over the
+    /// identity's recorded ratio.
+    pub device_pixel_ratio_override: Option<f64>,
     /// URL of the document that initiated this document's navigation. Direct
     /// browser/API navigations leave this empty; document-initiated
     /// navigations set it to the source document URL.
@@ -814,6 +830,14 @@ impl ObscuraState {
             self.render_media = self.render_media.with_reduced_motion(reduce).with_dark_color_scheme(dark);
         }
         self.cookie_jar = parent.cookie_jar.clone();
+        self.identity = parent.identity;
+        self.identity_user_agent = parent.identity_user_agent.clone();
+        self.identity_platform = parent.identity_platform.clone();
+        self.identity_ua_platform = parent.identity_ua_platform.clone();
+        self.identity_ua_platform_version = parent.identity_ua_platform_version.clone();
+        self.identity_language = parent.identity_language.clone();
+        self.screen_override = parent.screen_override;
+        self.device_pixel_ratio_override = parent.device_pixel_ratio_override;
         // A frame shares its page's Web Storage Arcs. The ops key by the frame
         // realm's own document URL, so a cross-origin frame still lands in its
         // own bucket instead of the top document's.
@@ -854,6 +878,14 @@ impl ObscuraState {
             content_type: String::new(),
             title: String::new(),
             media_preferences: Rc::new(Cell::new((false, false))),
+            identity: None,
+            identity_user_agent: None,
+            identity_platform: None,
+            identity_ua_platform: None,
+            identity_ua_platform_version: None,
+            identity_language: None,
+            screen_override: None,
+            device_pixel_ratio_override: None,
             referrer: String::new(),
             navigation_timing: NavigationTiming::default(),
             blocked_urls: Vec::new(),
@@ -1732,14 +1764,27 @@ pub fn frame_state(op_state: &OpState, frame_id: u32) -> SharedState {
 /// A page with no frames pays only an `is_empty` check: looking up the current
 /// context is not free, and `op_dom` is the hottest op in the system.
 pub fn realm_state(scope: &mut v8::PinScope, op_state: &OpState) -> SharedState {
-    let page = || op_state.borrow::<SharedState>().clone();
+    let page = op_state.borrow::<SharedState>().clone();
     let registry = match op_state.try_borrow::<Rc<RefCell<RealmStates>>>() {
         Some(registry) => registry.clone(),
-        None => return page(),
+        None => return page,
     };
-    let registry = registry.borrow();
+    realm_state_from(scope, &page, &registry)
+}
+
+/// [`realm_state`] for callers that already hold the page state and the
+/// realm registry (the native identity accessors reach them through an
+/// isolate slot instead of the op state).
+pub(crate) fn realm_state_from(
+    scope: &mut v8::PinScope,
+    page: &SharedState,
+    realms: &Rc<RefCell<RealmStates>>,
+) -> SharedState {
+    let Ok(registry) = realms.try_borrow() else {
+        return page.clone();
+    };
     if registry.entries.is_empty() {
-        return page();
+        return page.clone();
     }
     // Not `get_current_context`: an op is a native function bound in the page
     // realm, so V8 reports that realm as current no matter who called it. This
@@ -1750,7 +1795,7 @@ pub fn realm_state(scope: &mut v8::PinScope, op_state: &OpState) -> SharedState 
         .iter()
         .find(|(context, _, _)| *context == current)
         .map(|(_, _, state)| state.clone())
-        .unwrap_or_else(page)
+        .unwrap_or_else(|| page.clone())
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -2831,6 +2876,377 @@ fn op_dom(
         tracing::error!("op_dom panicked; returning null");
         "null".to_string()
     })
+}
+
+/// DOM adoption across frame trees: copies the subtree rooted at `src_nid`
+/// in the source frame's tree into the destination frame's tree (detached),
+/// removes it from the source tree, and returns JSON
+/// `{"root":<dst_nid>,"map":[[<src_nid>,<dst_nid>],...]}` so the JS layer
+/// can rebind its wrappers. Returns "null" when adoption is not possible.
+#[op2]
+#[string]
+fn op_adopt_node(state: &OpState, src_frame: u32, src_nid: u32, dst_frame: u32) -> String {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if src_frame == dst_frame {
+            return "null".into();
+        }
+        let src_state = frame_state(state, src_frame);
+        let dst_state = frame_state(state, dst_frame);
+        let src_borrow = src_state.borrow();
+        let dst_borrow = dst_state.borrow();
+        let (Some(src_dom), Some(dst_dom)) = (src_borrow.dom.as_ref(), dst_borrow.dom.as_ref()) else {
+            return "null".into();
+        };
+        let src_id = NodeId::new(src_nid);
+        let Some((root, mapping)) = dst_dom.adopt_from(src_dom, src_id) else {
+            return "null".into();
+        };
+        src_dom.remove_child(src_id);
+        let map: Vec<(u32, u32)> = mapping.iter().map(|(s, d)| (s.raw(), d.raw())).collect();
+        serde_json::json!({"root": root.raw(), "map": map}).to_string()
+    }))
+    .unwrap_or_else(|_| {
+        tracing::error!("op_adopt_node panicked; returning null");
+        "null".to_string()
+    })
+}
+
+/// Native identity surface for the navigator getters. Values come from
+/// Rust state page script cannot reach, so assigning to the legacy
+/// `__obscura_*` globals no longer changes what fingerprinting code reads.
+/// Returns a JSON-encoded value, or "null" when no identity is applied
+/// (the bootstrap then falls back to its standalone defaults).
+#[op2]
+#[string]
+fn op_identity_value(state: &OpState, #[string] name: String, frame_id: u32) -> String {
+    let shared = frame_state(state, frame_id);
+    let state = shared.borrow();
+    identity_value(&state, &name).to_string()
+}
+
+/// One identity surface by name, or `Null` when no identity value applies
+/// (callers then use their standalone fallback).
+pub(crate) fn identity_value(state: &ObscuraState, name: &str) -> serde_json::Value {
+    let identity = state.identity;
+    match name {
+        "userAgent" => state
+            .identity_user_agent
+            .clone()
+            .or_else(|| identity.map(|i| i.user_agent.to_string()))
+            .into(),
+        "appVersion" => state
+            .identity_user_agent
+            .clone()
+            .or_else(|| identity.map(|i| i.user_agent.to_string()))
+            .map(|ua| ua.replace("Mozilla/", ""))
+            .into(),
+        "platform" => state
+            .identity_platform
+            .clone()
+            .or_else(|| identity.map(|i| i.platform.to_string()))
+            .into(),
+        "language" => state
+            .identity_language
+            .clone()
+            .or_else(|| identity.map(|i| i.locale.to_string()))
+            .into(),
+        "languages" => match &state.identity_language {
+            // A locale override (CDP setLocaleOverride) wins over the
+            // identity's recorded languages, matching `language` above.
+            Some(language) => {
+                let base = language.split('-').next().unwrap_or(language).to_string();
+                if base != *language {
+                    serde_json::json!([language, base])
+                } else {
+                    serde_json::json!([language])
+                }
+            }
+            None => match identity {
+                Some(i) => serde_json::json!(i.languages),
+                None => serde_json::Value::Null,
+            },
+        },
+        "hardwareConcurrency" => identity.map(|i| i.hardware_concurrency).into(),
+        "deviceMemory" => identity
+            .map(|i| i.device_memory_milli as f64 / 1000.0)
+            .into(),
+        "webdriver" => identity.map(|_| false).into(),
+        "maxTouchPoints" => identity.map(|i| i.max_touch_points).into(),
+        "uaPlatform" => state
+            .identity_ua_platform
+            .clone()
+            .or_else(|| identity.map(|i| i.ua_platform.to_string()))
+            .into(),
+        "uaPlatformVersion" => state
+            .identity_ua_platform_version
+            .clone()
+            .or_else(|| identity.map(|i| i.ua_platform_version.to_string()))
+            .into(),
+        "screenWidth" => screen_value(state, 0),
+        "screenHeight" => screen_value(state, 1),
+        "screenAvailWidth" => screen_value(state, 2),
+        "screenAvailHeight" => screen_value(state, 3),
+        "screenColorDepth" => identity.map(|i| i.screen.color_depth).into(),
+        "screenAvailTop" | "screenAvailLeft" => 0.into(),
+        "gpuVendor" => identity.map(|i| i.gpu.vendor.to_string()).into(),
+        "gpuRenderer" => identity.map(|i| i.gpu.renderer.to_string()).into(),
+        "webgl2" => identity.map(|i| i.gpu.webgl2).into(),
+        "audioSampleRate" => identity.map(|i| i.audio.sample_rate).into(),
+        "audioBaseLatency" => identity
+            .map(|i| i.audio.output_latency_ms as f64 / 1000.0)
+            .into(),
+        "audioMaxChannelCount" => identity.map(|i| i.audio.max_channel_count).into(),
+        "devicePixelRatio" => state
+            .device_pixel_ratio_override
+            .or_else(|| identity.map(|i| i.device_pixel_ratio_milli as f64 / 1000.0))
+            .into(),
+        "chromeMajor" => identity.map(|i| i.chrome_major).into(),
+        "uaBrands" => match identity {
+            Some(i) => serde_json::Value::Array(
+                i.ua_brands()
+                    .into_iter()
+                    .map(|(brand, version)| serde_json::json!({"brand": brand, "version": version}))
+                    .collect(),
+            ),
+            None => serde_json::Value::Null,
+        },
+        "uaFullVersionList" => match identity {
+            Some(i) => serde_json::Value::Array(
+                i.ua_full_version_list()
+                    .into_iter()
+                    .map(|(brand, version)| serde_json::json!({"brand": brand, "version": version}))
+                    .collect(),
+            ),
+            None => serde_json::Value::Null,
+        },
+        "uaFullVersion" => identity.map(|i| i.ua_full_version()).into(),
+        "uaArchitecture" => identity.map(|i| i.ua_architecture().to_string()).into(),
+        "uaBitness" => identity.map(|i| i.ua_bitness().to_string()).into(),
+        "uaModel" => identity.map(|i| i.ua_model().to_string()).into(),
+        "uaMobile" => identity.map(|i| i.ua_mobile()).into(),
+        "uaWow64" => identity.map(|i| i.ua_wow64()).into(),
+        "uaFormFactors" => match identity {
+            Some(i) => serde_json::json!(i.ua_form_factors()),
+            None => serde_json::Value::Null,
+        },
+        _ => serde_json::Value::Null,
+    }
+}
+
+/// State the native identity accessors reach through an isolate slot: the
+/// page state plus the realm registry, so a getter invoked from a frame
+/// realm answers with that realm's state.
+pub(crate) struct IdentityAccessorState {
+    pub page: SharedState,
+    pub realms: Rc<RefCell<RealmStates>>,
+}
+
+const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
+    (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36";
+
+/// Native V8 getter behind the navigator/screen identity accessors. The
+/// function data is `[identity_name, holder, allow_self]`. Unlike the
+/// bootstrap shim it replaces, the getter itself is a V8 native function:
+/// its `toString` and descriptor shape match Chrome's WebIDL accessors
+/// without any JS-level masking, and a receiver outside the holder's
+/// prototype chain gets Chrome's illegal-invocation TypeError.
+pub(crate) fn identity_getter_callback(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let data = args.data().to_object(scope).ok_or("invalid getter data")?;
+        let name = data
+            .get_index(scope, 0)
+            .ok_or("invalid getter data")?
+            .to_rust_string_lossy(scope);
+        let holder = data
+            .get_index(scope, 1)
+            .and_then(|value| value.to_object(scope))
+            .ok_or("invalid getter data")?;
+        let allow_self = data.get_index(scope, 2).is_some_and(|v| v.is_true());
+        let receiver = args.this();
+        if !(allow_self && receiver.strict_equals(holder.into()))
+            && !prototype_chain_contains(scope, receiver, holder)
+        {
+            return Err("illegal invocation");
+        }
+        let slot = scope.get_slot::<Rc<IdentityAccessorState>>().cloned();
+        let value = slot
+            .map(|slot| realm_state_from(scope, &slot.page, &slot.realms))
+            .and_then(|shared| {
+                shared
+                    .try_borrow()
+                    .ok()
+                    .map(|state| identity_value(&state, &name))
+            })
+            .unwrap_or(serde_json::Value::Null);
+        let value = if value.is_null() {
+            identity_fallback_value(scope, receiver, &name)
+        } else {
+            value
+        };
+        Ok::<v8::Local<v8::Value>, &'static str>(json_to_v8(scope, &value))
+    }));
+    match result {
+        Ok(Ok(value)) => rv.set(value),
+        Ok(Err("illegal invocation")) => {
+            if let Some(message) = v8::String::new(scope, "Illegal invocation") {
+                let exception = v8::Exception::type_error(scope, message);
+                scope.throw_exception(exception);
+            }
+        }
+        _ => {
+            if let Some(message) = v8::String::new(scope, "identity getter failed") {
+                let exception = v8::Exception::error(scope, message);
+                scope.throw_exception(exception);
+            }
+        }
+    }
+}
+
+fn prototype_chain_contains(
+    scope: &mut v8::PinScope,
+    receiver: v8::Local<v8::Object>,
+    holder: v8::Local<v8::Object>,
+) -> bool {
+    let mut current = receiver;
+    for _ in 0..32 {
+        let Some(prototype) = current.get_prototype(scope) else {
+            return false;
+        };
+        let Some(prototype) = prototype.to_object(scope) else {
+            return false;
+        };
+        if prototype.strict_equals(holder.into()) {
+            return true;
+        }
+        current = prototype;
+    }
+    false
+}
+
+fn json_to_v8<'s>(scope: &mut v8::PinScope<'s, '_>, value: &serde_json::Value) -> v8::Local<'s, v8::Value> {
+    match value {
+        serde_json::Value::Bool(b) => v8::Boolean::new(scope, *b).into(),
+        serde_json::Value::Number(n) => v8::Number::new(scope, n.as_f64().unwrap_or(0.0)).into(),
+        serde_json::Value::String(s) => v8::String::new(scope, s)
+            .map(|s| s.into())
+            .unwrap_or_else(|| v8::undefined(scope).into()),
+        serde_json::Value::Array(items) => {
+            let array = v8::Array::new(scope, items.len() as i32);
+            for (index, item) in items.iter().enumerate() {
+                let item = json_to_v8(scope, item);
+                array.set_index(scope, index as u32, item);
+            }
+            array.into()
+        }
+        _ => v8::undefined(scope).into(),
+    }
+}
+
+/// Standalone (no-identity) answers for the native getters, mirroring the
+/// bootstrap defaults: the legacy `__obscura_*` globals for navigator
+/// surfaces, the screen object's recorded geometry for screen surfaces.
+fn identity_fallback_value(
+    scope: &mut v8::PinScope,
+    receiver: v8::Local<v8::Object>,
+    name: &str,
+) -> serde_json::Value {
+    let global = scope.get_current_context().global(scope);
+    let global_string = |scope: &mut v8::PinScope, key: &str| -> Option<String> {
+        let key = v8::String::new(scope, key)?;
+        let value = global.get(scope, key.into())?;
+        if value.is_string() {
+            Some(value.to_rust_string_lossy(scope))
+        } else {
+            None
+        }
+    };
+    let global_number = |scope: &mut v8::PinScope, key: &str| -> Option<f64> {
+        let key = v8::String::new(scope, key)?;
+        global
+            .get(scope, key.into())?
+            .number_value(scope)
+            .filter(|n| n.is_finite())
+    };
+    let receiver_number = |scope: &mut v8::PinScope, key: &str| -> Option<f64> {
+        let key = v8::String::new(scope, key)?;
+        receiver
+            .get(scope, key.into())?
+            .number_value(scope)
+            .filter(|n| n.is_finite())
+    };
+    match name {
+        "webdriver" => false.into(),
+        "userAgent" => global_string(scope, "__obscura_ua")
+            .unwrap_or_else(|| DEFAULT_USER_AGENT.to_string())
+            .into(),
+        "appVersion" => global_string(scope, "__obscura_ua")
+            .unwrap_or_else(|| DEFAULT_USER_AGENT.to_string())
+            .replace("Mozilla/", "")
+            .into(),
+        "platform" => global_string(scope, "__obscura_platform")
+            .unwrap_or_else(|| "Win32".to_string())
+            .into(),
+        "language" => global_string(scope, "__obscura_language")
+            .unwrap_or_else(|| "en-US".to_string())
+            .into(),
+        "languages" => {
+            let language = global_string(scope, "__obscura_language")
+                .unwrap_or_else(|| "en-US".to_string());
+            let base = language.split('-').next().unwrap_or(&language).to_string();
+            if base != language {
+                serde_json::json!([language, base])
+            } else {
+                serde_json::json!([language])
+            }
+        }
+        "hardwareConcurrency" => global_number(scope, "__obscura_hw").unwrap_or(8.0).into(),
+        "deviceMemory" => global_number(scope, "__obscura_mem").unwrap_or(8.0).into(),
+        "maxTouchPoints" => global_number(scope, "__obscura_touch").unwrap_or(0.0).into(),
+        "uaPlatform" => global_string(scope, "__obscura_ua_platform")
+            .unwrap_or_else(|| "Windows".to_string())
+            .into(),
+        "screenWidth" => receiver_number(scope, "_w").unwrap_or(1920.0).into(),
+        "screenHeight" => receiver_number(scope, "_h").unwrap_or(1080.0).into(),
+        "screenAvailWidth" => receiver_number(scope, "_availW")
+            .or_else(|| receiver_number(scope, "_w"))
+            .unwrap_or(1920.0)
+            .into(),
+        "screenAvailHeight" => receiver_number(scope, "_availH")
+            .or_else(|| receiver_number(scope, "_h").map(|h| h - 40.0))
+            .unwrap_or(1040.0)
+            .into(),
+        "screenColorDepth" => 24.into(),
+        "devicePixelRatio" => global_number(scope, "__obscura_dpr").unwrap_or(1.0).into(),
+        "screenAvailTop" | "screenAvailLeft" => 0.into(),
+        _ => serde_json::Value::Null,
+    }
+}
+
+/// Screen geometry for `op_identity_value`: a CDP override wins, then the
+/// identity's recorded screen. Index: 0 width, 1 height, 2 availWidth,
+/// 3 availHeight.
+fn screen_value(state: &ObscuraState, index: usize) -> serde_json::Value {
+    if let Some((width, height, emulated)) = state.screen_override {
+        return match index {
+            0 => width.into(),
+            1 => height.into(),
+            2 => width.into(),
+            _ => (if emulated { height } else { height - 40.0 }).into(),
+        };
+    }
+    match state.identity {
+        Some(identity) => match index {
+            0 => identity.screen.width.into(),
+            1 => identity.screen.height.into(),
+            2 => identity.screen.avail_width.into(),
+            _ => identity.screen.avail_height.into(),
+        },
+        None => serde_json::Value::Null,
+    }
 }
 
 fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) -> String {
@@ -9103,6 +9519,8 @@ fn op_frame_name(state: &OpState, context_id: u32, #[string] value: Option<Strin
 pub fn build_extension() -> Extension {
     let mut ops = vec![
         op_dom(),
+        op_adopt_node(),
+        op_identity_value(),
         op_form_owner(),
         op_form_cache_buffer(),
         op_create_select_allocator(),

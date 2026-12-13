@@ -24,6 +24,7 @@ pub struct WebGlAttributes {
     pub alpha: bool,
     pub depth: bool,
     pub stencil: bool,
+    pub version: u32,
 }
 
 /// One sandboxed context, retained until dropped or a transport failure occurs.
@@ -65,7 +66,7 @@ impl Session {
     ) -> Result<Self> {
         Self::start_webgl_with_options(
             helper, runtime, width, height, timeout,
-            WebGlAttributes { alpha, depth, stencil: false },
+            WebGlAttributes { alpha, depth, stencil: false, version: 1 },
         )
     }
     pub fn start_webgl_with_options(
@@ -83,7 +84,8 @@ impl Session {
             height,
             timeout,
             Some(u32::from(attributes.alpha) | (u32::from(attributes.depth) << 1)
-                | (u32::from(attributes.stencil) << 2)),
+                | (u32::from(attributes.stencil) << 2)
+                | (u32::from(attributes.version == 2) << 3)),
         )
     }
     fn start_profile(
@@ -497,7 +499,11 @@ fn sandbox_command(helper: &Path, runtime: &Path) -> Command {
         }
     }
     command.args([
-        "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--dir", "/runtime",
+        // Bind the host /proc instead of mounting a fresh procfs: mounting
+        // proc inside a user namespace is refused when the parent procfs
+        // carries masked overmounts (common in containers), while the bind
+        // works in both environments.
+        "--ro-bind", "/proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--dir", "/runtime",
     ]);
     for name in [
         "libEGL.so",

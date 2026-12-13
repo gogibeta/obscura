@@ -1128,6 +1128,8 @@ impl Page {
             None
         };
 
+        let device_scale_factor = context.identity.device_pixel_ratio_milli as f32 / 1000.0;
+
         Page {
             id,
             frame_id,
@@ -1148,7 +1150,7 @@ impl Page {
             device_metrics_baseline: None,
             reduced_motion: false,
             dark_color_scheme: false,
-            device_scale_factor: 1.0,
+            device_scale_factor,
             default_background_color_override: None,
             encoding: "UTF-8".to_string(),
             content_type: String::new(),
@@ -1800,15 +1802,12 @@ impl Page {
             return;
         }
         self.device_scale_factor = if device_scale_factor == 0.0 {
-            1.0
+            self.context.identity.device_pixel_ratio_milli as f32 / 1000.0
         } else {
             device_scale_factor
         };
         if let Some(js) = &mut self.js {
-            let _ = js.execute_script(
-                "<device-metrics>",
-                &format!("globalThis.devicePixelRatio={};", self.device_scale_factor),
-            );
+            js.set_device_pixel_ratio(self.device_scale_factor as f64);
         }
     }
 
@@ -2056,6 +2055,7 @@ impl Page {
                 &self.context.ua_platform_version,
             );
         }
+        rt.set_identity(self.context.identity);
         if let Some(locale) = &self.locale_override {
             rt.set_locale(locale);
         }
@@ -2105,10 +2105,7 @@ impl Page {
         rt.set_frame_preload_scripts(&self.preload_scripts);
         if incomplete { rt.run_incomplete_page_init(); } else { rt.run_page_init(); }
         rt.set_media_preferences(self.reduced_motion, self.dark_color_scheme);
-        let _ = rt.execute_script(
-            "<device-metrics>",
-            &format!("globalThis.devicePixelRatio={};", self.device_scale_factor),
-        );
+        rt.set_device_pixel_ratio(self.device_scale_factor as f64);
 
         self.js = Some(rt);
     }

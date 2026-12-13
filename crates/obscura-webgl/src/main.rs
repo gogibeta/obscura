@@ -188,7 +188,7 @@ fn serve_session(directory: &Path) -> Result<()> {
     } else {
         1
     };
-    ensure!(flags <= 7, "invalid WebGL context flags");
+    ensure!(flags <= 15, "invalid WebGL context flags");
     let mut context = native::Context::new_with_stencil(
         directory,
         width,
@@ -196,6 +196,7 @@ fn serve_session(directory: &Path) -> Result<()> {
         flags & 1 != 0,
         flags & 2 != 0,
         flags & 4 != 0,
+        if flags & 8 != 0 { 2 } else { 1 },
     )?;
     if webgl {
         context.reset_drawing_buffer()?;
@@ -327,6 +328,228 @@ fn serve_session(directory: &Path) -> Result<()> {
                         kind,
                         offset,
                     } => context.draw_elements(buffer, mode, count, kind, offset)?,
+                    Command::DrawArraysInstanced {
+                        mode,
+                        first,
+                        count,
+                        instances,
+                    } => context.draw_arrays_instanced(mode, first, count, instances)?,
+                    Command::DrawElementsInstanced {
+                        buffer,
+                        mode,
+                        count,
+                        kind,
+                        offset,
+                        instances,
+                    } => context.draw_elements_instanced(
+                        buffer, mode, count, kind, offset, instances,
+                    )?,
+                    Command::VertexAttribDivisor { index, divisor } => {
+                        context.vertex_attrib_divisor(index, divisor)?
+                    }
+                    Command::CreateVertexArray(id) => context.create_vertex_array(id)?,
+                    Command::BindVertexArray(id) => context.bind_vertex_array(id)?,
+                    Command::DeleteVertexArray(id) => context.delete_vertex_array(id)?,
+                    Command::IsVertexArray(id) => {
+                        let reply = u32::from(context.is_vertex_array(id)?);
+                        output.write_all(&4u32.to_le_bytes())?;
+                        output.write_all(&reply.to_le_bytes())?;
+                    }
+                    Command::RequestExtension(code) => {
+                        let reply = u32::from(context.request_extension(code)?);
+                        output.write_all(&4u32.to_le_bytes())?;
+                        output.write_all(&reply.to_le_bytes())?;
+                    }
+                    Command::DrawBuffers(buffers) => context.draw_buffers(&buffers)?,
+                    Command::BlitFramebuffer { src_x0, src_y0, src_x1, src_y1, dst_x0, dst_y0, dst_x1, dst_y1, mask, filter } => {
+                        context.blit_framebuffer([src_x0, src_y0, src_x1, src_y1], [dst_x0, dst_y0, dst_x1, dst_y1], mask, filter)?
+                    }
+                    Command::RenderbufferStorageMultisample { id, samples, format, width, height } => {
+                        context.renderbuffer_storage_multisample(id, samples, format, width, height)?;
+                    }
+                    Command::VertexAttribIPointer { index, buffer, size, kind, stride, offset } => {
+                        context.vertex_attrib_i_pointer(index, buffer, size, kind, stride, offset)?
+                    }
+                    Command::ReadBuffer(src) => context.read_buffer(src)?,
+                    Command::BindFramebufferTarget { target, id } => {
+                        context.bind_framebuffer_target(target, id)?
+                    }
+                    Command::CreateQuery(id) => context.create_query(id)?,
+                    Command::DeleteQuery(id) => context.delete_query(id)?,
+                    Command::IsQuery(id) => {
+                        let reply = u32::from(context.is_query(id)?);
+                        output.write_all(&4u32.to_le_bytes())?;
+                        output.write_all(&reply.to_le_bytes())?;
+                    }
+                    Command::BeginQuery { target, id } => context.begin_query(target, id)?,
+                    Command::EndQuery(target) => context.end_query(target)?,
+                    Command::QueryParameter { id, pname } => {
+                        let reply = context.query_parameter(id, pname)?;
+                        output.write_all(&4u32.to_le_bytes())?;
+                        output.write_all(&reply.to_le_bytes())?;
+                    }
+                    Command::CreateSampler(id) => context.create_sampler(id)?,
+                    Command::DeleteSampler(id) => context.delete_sampler(id)?,
+                    Command::IsSampler(id) => {
+                        let reply = u32::from(context.is_sampler(id)?);
+                        output.write_all(&4u32.to_le_bytes())?;
+                        output.write_all(&reply.to_le_bytes())?;
+                    }
+                    Command::BindSampler { unit, id } => context.bind_sampler(unit, id)?,
+                    Command::SamplerParameter { id, pname, value, is_float } => {
+                        context.sampler_parameter(id, pname, value, is_float)?
+                    }
+                    Command::SamplerParameterQuery { id, pname } => {
+                        let reply = context.sampler_parameter_query(id, pname)?;
+                        output.write_all(&4u32.to_le_bytes())?;
+                        output.write_all(&reply.to_le_bytes())?;
+                    }
+                    Command::CreateSync(id) => context.create_sync(id)?,
+                    Command::DeleteSync(id) => context.delete_sync(id)?,
+                    Command::IsSync(id) => {
+                        let reply = u32::from(context.is_sync(id)?);
+                        output.write_all(&4u32.to_le_bytes())?;
+                        output.write_all(&reply.to_le_bytes())?;
+                    }
+                    Command::ClientWaitSync { id, flags, timeout_lo, timeout_hi } => {
+                        let timeout = (timeout_hi as u64) << 32 | timeout_lo as u64;
+                        let reply = context.client_wait_sync(id, flags, timeout)?;
+                        output.write_all(&4u32.to_le_bytes())?;
+                        output.write_all(&reply.to_le_bytes())?;
+                    }
+                    Command::SyncParameter { id, pname } => {
+                        let reply = context.sync_parameter(id, pname)?;
+                        output.write_all(&4u32.to_le_bytes())?;
+                        output.write_all(&reply.to_le_bytes())?;
+                    }
+                    Command::WaitSync(id) => context.wait_sync(id)?,
+                    Command::TargetBufferData { id, target, data } => {
+                        context.target_buffer_data(id, target, &data)?
+                    }
+                    Command::BindBufferBase { target, index, id } => {
+                        context.bind_buffer_base(target, index, id)?
+                    }
+                    Command::BindBufferRange { target, index, id, offset, size } => {
+                        context.bind_buffer_range(target, index, id, offset, size)?
+                    }
+                    Command::UniformBlockIndex { program, name } => {
+                        let reply = context.uniform_block_index(program, &name)?;
+                        output.write_all(&4u32.to_le_bytes())?;
+                        output.write_all(&reply.to_le_bytes())?;
+                    }
+                    Command::UniformBlockBinding { program, index, binding } => {
+                        context.uniform_block_binding(program, index, binding)?
+                    }
+                    Command::ActiveUniformBlockParameter { program, index, pname } => {
+                        let values = context.active_uniform_block_parameter(program, index, pname)?;
+                        let mut reply = vec![0u8; 264];
+                        reply[..4].copy_from_slice(&(values.len() as u32).to_le_bytes());
+                        for (slot, value) in values.iter().enumerate() {
+                            reply[4 + slot * 4..8 + slot * 4].copy_from_slice(&value.to_le_bytes());
+                        }
+                        output.write_all(&264u32.to_le_bytes())?;
+                        output.write_all(&reply)?;
+                    }
+                    Command::UniformIndices { program, names } => {
+                        let values = context.uniform_indices(program, &names)?;
+                        let mut reply = vec![0u8; 264];
+                        reply[..4].copy_from_slice(&(values.len() as u32).to_le_bytes());
+                        for (slot, value) in values.iter().enumerate() {
+                            reply[4 + slot * 4..8 + slot * 4].copy_from_slice(&value.to_le_bytes());
+                        }
+                        output.write_all(&264u32.to_le_bytes())?;
+                        output.write_all(&reply)?;
+                    }
+                    Command::ActiveUniforms { program, pname, indices } => {
+                        let values = context.active_uniforms(program, pname, &indices)?;
+                        let mut reply = vec![0u8; 264];
+                        reply[..4].copy_from_slice(&(values.len() as u32).to_le_bytes());
+                        for (slot, value) in values.iter().enumerate() {
+                            reply[4 + slot * 4..8 + slot * 4].copy_from_slice(&value.to_le_bytes());
+                        }
+                        output.write_all(&264u32.to_le_bytes())?;
+                        output.write_all(&reply)?;
+                    }
+                    Command::CreateTransformFeedback(id) => {
+                        context.create_transform_feedback(id)?
+                    }
+                    Command::DeleteTransformFeedback(id) => {
+                        context.delete_transform_feedback(id)?
+                    }
+                    Command::IsTransformFeedback(id) => {
+                        let reply = u32::from(context.is_transform_feedback(id)?);
+                        output.write_all(&4u32.to_le_bytes())?;
+                        output.write_all(&reply.to_le_bytes())?;
+                    }
+                    Command::BindTransformFeedback(id) => context.bind_transform_feedback(id)?,
+                    Command::BeginTransformFeedback(mode) => {
+                        context.begin_transform_feedback(mode)?
+                    }
+                    Command::EndTransformFeedback => context.end_transform_feedback()?,
+                    Command::PauseTransformFeedback => context.pause_transform_feedback()?,
+                    Command::ResumeTransformFeedback => context.resume_transform_feedback()?,
+                    Command::TransformFeedbackVaryings { program, buffer_mode, names } => {
+                        context.transform_feedback_varyings(program, buffer_mode, &names)?
+                    }
+                    Command::TransformFeedbackVarying { program, index } => {
+                        let reply = context.transform_feedback_varying(program, index)?;
+                        output.write_all(&(reply.len() as u32).to_le_bytes())?;
+                        output.write_all(&reply)?;
+                    }
+                    Command::UniformBlockName { program, index } => {
+                        let reply = context.uniform_block_name(program, index)?;
+                        output.write_all(&(reply.len() as u32).to_le_bytes())?;
+                        output.write_all(&reply)?;
+                    }
+                    Command::FramebufferTexture2DAttachment { attachment, textarget, texture, level } => {
+                        context.framebuffer_texture_2d_attachment(attachment, textarget, texture, level)?
+                    }
+                    Command::FramebufferTextureLayer { attachment, texture, level, layer } => {
+                        context.framebuffer_texture_layer(attachment, texture, level, layer)?
+                    }
+                    Command::BindTextureTarget { unit, target, id } => {
+                        context.bind_texture_target(unit, target, id)?
+                    }
+                    Command::TexStorage2D { unit, levels, internalformat, width, height } => {
+                        context.tex_storage_2d(unit, levels, internalformat, width, height)?
+                    }
+                    Command::TexStorage3D { unit, target, levels, internalformat, width, height, depth } => {
+                        context.tex_storage_3d(unit, target, levels, internalformat, width, height, depth)?
+                    }
+                    Command::TexImage3D { unit, target, level, internalformat, width, height, depth, format, kind, data } => {
+                        context.tex_image_3d(unit, target, level, internalformat, width, height, depth, format, kind, &data)?
+                    }
+                    Command::TexSubImage3D { unit, target, level, x, y, z, width, height, depth, format, kind, data } => {
+                        context.tex_sub_image_3d(unit, target, level, x, y, z, width, height, depth, format, kind, &data)?
+                    }
+                    Command::TextureParameterTarget { unit, target, pname, value } => {
+                        context.texture_parameter_target(unit, target, pname, value)?
+                    }
+                    Command::GenerateMipmapTarget { unit, target } => {
+                        context.generate_mipmap_target(unit, target)?
+                    }
+                    Command::CompressedTextureImage2D {
+                        unit,
+                        level,
+                        format,
+                        width,
+                        height,
+                        data,
+                    } => context.compressed_texture_image_2d(
+                        unit, level, format, width, height, &data,
+                    )?,
+                    Command::CompressedTextureSubImage2D {
+                        unit,
+                        level,
+                        x,
+                        y,
+                        width,
+                        height,
+                        format,
+                        data,
+                    } => context.compressed_texture_sub_image_2d(
+                        unit, level, x, y, width, height, format, &data,
+                    )?,
                     Command::CreateTexture(id) => context.create_texture(id)?,
                     Command::BindTexture2D { unit, id } => context.bind_texture_2d(unit, id)?,
                     Command::TextureImage2D {

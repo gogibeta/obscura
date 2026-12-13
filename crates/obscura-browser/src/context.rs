@@ -21,6 +21,9 @@ pub struct BrowserContext {
     pub platform: String,
     pub ua_platform: String,
     pub ua_platform_version: String,
+    /// The coherence-validated identity every fingerprint surface in this
+    /// context derives from (screen, GPU, timezone, locale, hardware).
+    pub identity: &'static obscura_identity::Identity,
     pub proxy_url: Option<String>,
     pub robots_cache: Arc<RobotsCache>,
     pub obey_robots: bool,
@@ -185,17 +188,40 @@ impl BrowserContext {
         if stealth {
             client.block_trackers = true;
         }
-        let profile = crate::profiles::select_profile();
+        let identity = crate::profiles::select_identity(stealth);
         let user_agent_override = user_agent.clone();
-        let resolved_ua = user_agent.unwrap_or_else(|| profile.user_agent.to_string());
-        let platform = profile.platform.to_string();
-        let ua_platform = profile.ua_platform.to_string();
-        let ua_platform_version = profile.ua_platform_version.to_string();
+        if let Some(ua) = user_agent_override.as_deref() {
+            if obscura_identity::user_agent_override_warning(identity, ua).is_some() {
+                tracing::warn!(
+                    "User-Agent override disagrees with identity {} ({}); \
+                     navigator and client-hint surfaces keep the identity values",
+                    identity.id,
+                    identity.user_agent
+                );
+            }
+        }
+        let timezone = crate::profiles::effective_timezone();
+        if identity.timezone != timezone {
+            tracing::warn!(
+                "Identity {} expects timezone {} but the effective timezone is {}; \
+                 set OBSCURA_TIMEZONE to match the exit IP region",
+                identity.id,
+                identity.timezone,
+                timezone
+            );
+        }
+        let resolved_ua = user_agent.unwrap_or_else(|| identity.user_agent.to_string());
+        let platform = identity.platform.to_string();
+        let ua_platform = identity.ua_platform.to_string();
+        let ua_platform_version = identity.ua_platform_version.to_string();
         // Sync the http client's UA at construction so navigation requests pick it
         // up before any async setup runs. The lock has no other holders here, so
         // try_write always succeeds; we fall back silently if it ever fails.
         if let Ok(mut guard) = client.user_agent.try_write() {
             *guard = resolved_ua.clone();
+        }
+        if let Ok(mut guard) = client.accept_language.try_write() {
+            *guard = identity.accept_language();
         }
         let http_client = Arc::new(client);
         let local_storage = Arc::new(OriginStorage::default());
@@ -214,6 +240,7 @@ impl BrowserContext {
             platform,
             ua_platform,
             ua_platform_version,
+            identity,
             proxy_url,
             robots_cache: Arc::new(RobotsCache::new()),
             obey_robots: false,
@@ -280,6 +307,9 @@ impl BrowserContext {
         if let Ok(mut guard) = client.user_agent.try_write() {
             *guard = self.user_agent.clone();
         }
+        if let Ok(mut guard) = client.accept_language.try_write() {
+            *guard = self.identity.accept_language();
+        }
 
         BrowserContext {
             id,
@@ -300,6 +330,7 @@ impl BrowserContext {
             platform: self.platform.clone(),
             ua_platform: self.ua_platform.clone(),
             ua_platform_version: self.ua_platform_version.clone(),
+            identity: self.identity,
             proxy_url: self.proxy_url.clone(),
             robots_cache: Arc::new(RobotsCache::new()),
             obey_robots: self.obey_robots,

@@ -15,6 +15,7 @@ native-webgl = ["render", "obscura-js/native-webgl"]
 obscura-dom = { workspace = true }
 obscura-net = { workspace = true }
 obscura-js = { workspace = true }
+obscura-identity = { workspace = true }
 tokio = { workspace = true }
 futures = "0.3"
 url = { workspace = true }

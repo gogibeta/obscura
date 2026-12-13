@@ -86,6 +86,11 @@ pub struct BrowserState {
     /// refilled on the next snapshot call.
     interactive_refs: HashMap<String, ElementRef>,
     ref_generation: u64,
+    /// Last humanized cursor position (client coordinates). Mouse paths
+    /// start where the previous action left the cursor, like a real user.
+    /// (0, 0) means unset; the first action starts from a jittered point
+    /// inside the viewport.
+    mouse_pos: (f64, f64),
 }
 
 impl BrowserState {
@@ -112,6 +117,7 @@ impl BrowserState {
             console_messages: Vec::new(),
             interactive_refs: HashMap::new(),
             ref_generation: 0,
+            mouse_pos: (0.0, 0.0),
         }
     }
 
@@ -363,7 +369,7 @@ fn handle_tools_list(id: Value) -> RpcResponse {
                         "waitUntil": {
                             "type": "string",
                             "enum": ["load", "domcontentloaded", "networkidle0"],
-                            "description": "Navigation wait condition (default: load)"
+                            "description": "Navigation wait condition (default: domcontentloaded)"
                         }
                     },
                     "required": ["url"]
@@ -489,6 +495,14 @@ fn handle_tools_list(id: Value) -> RpcResponse {
             {
                 "name": "browser_console_messages",
                 "description": "Return the console messages logged by the current page",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {}
+                }
+            },
+            {
+                "name": "browser_challenge_status",
+                "description": "Classify whether the current page is a bot challenge (Cloudflare managed/Turnstile, hCaptcha, reCAPTCHA, DataDome, Akamai, PerimeterX, or a generic block). Returns JSON: {challenge, vendor, type, recommendedAction, signals, url, title}. recommendedAction is one of none, wait (auto-resolving JS challenge), solve_externally (interactive captcha needs a solver or human), rotate_session (hard block; change IP/session). Solving stays outside the browser.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {}
@@ -835,6 +849,7 @@ async fn handle_tool_call(id: Value, params: &Value, state: &mut BrowserState) -
         "browser_wait_for_function" => tool_wait_for_function(args, state).await,
         "browser_network_requests" => tool_network_requests(state),
         "browser_console_messages" => tool_console_messages(state),
+        "browser_challenge_status" => tool_challenge_status(state),
         "browser_close" => tool_close(state),
         // Tier 1 agent-UX additions
         "browser_markdown" => tool_markdown(args, state),
@@ -1020,7 +1035,7 @@ async fn tool_navigate(args: &Value, state: &mut BrowserState) -> Result<String,
     {
         return Err("file:// navigation is disabled for MCP".to_string());
     }
-    let wait_until = args.get("waitUntil").and_then(Value::as_str).unwrap_or("load");
+    let wait_until = args.get("waitUntil").and_then(Value::as_str).unwrap_or("domcontentloaded");
 
     let condition = obscura_browser::lifecycle::WaitUntil::from_str(wait_until);
     // A timed-out load can already have replaced the document's arena.
@@ -1083,26 +1098,578 @@ fn tool_snapshot(args: &Value, state: &mut BrowserState) -> Result<String, Strin
     Ok(format!("URL: {url}\nTitle: {title}\n\n{content}"))
 }
 
+/// Raw bot-challenge signals from the live page. Classification happens in
+/// Rust so the mapping is unit-testable without a page.
+const CHALLENGE_PROBE_JS: &str = "(function() {\
+    var signals = [];\
+    function has(sel) { try { return !!document.querySelector(sel); } catch(e) { return false; } }\
+    var title = (document.title || '').toLowerCase();\
+    var text = ((document.body && document.body.innerText) || '').slice(0, 4000).toLowerCase();\
+    var frames = Array.from(document.querySelectorAll('iframe')).map(function(f) { return (f.getAttribute('src') || '').toLowerCase(); });\
+    function frameHas(s) { return frames.some(function(src) { return src.indexOf(s) !== -1; }); }\
+    var cookies = document.cookie || '';\
+    if (title.indexOf('just a moment') !== -1 || title.indexOf('attention required') !== -1) signals.push('cf_title');\
+    if (has('#challenge-form') || has('#cf-challenge-running') || has('.cf-browser-verification') || has('#challenge-running')) signals.push('cf_challenge_form');\
+    if (window._cf_chl_opt) signals.push('cf_opt');\
+    if (text.indexOf('ray id') !== -1) signals.push('cf_ray');\
+    if (has('.cf-turnstile') || frameHas('challenges.cloudflare.com')) signals.push('cf_turnstile');\
+    if (has('.h-captcha') || frameHas('hcaptcha.com') || window.hcaptcha) signals.push('hcaptcha');\
+    if (has('.g-recaptcha') || frameHas('google.com/recaptcha') || frameHas('recaptcha.net') || window.grecaptcha) signals.push('recaptcha');\
+    if (cookies.indexOf('datadome=') !== -1 || frameHas('captcha-delivery.com') || window.dd || text.indexOf('please enable js and disable any ad blocker') !== -1) signals.push('datadome');\
+    if (cookies.indexOf('_abck=') !== -1 || cookies.indexOf('bm_sz=') !== -1 || (title.indexOf('access denied') !== -1 && (text.indexOf('reference #') !== -1 || text.indexOf('edgesuite') !== -1))) signals.push('akamai');\
+    if (window._px || has('.px-captcha') || cookies.indexOf('_px') !== -1) signals.push('perimeterx');\
+    if (text.indexOf('verify you are human') !== -1 || text.indexOf('are you a robot') !== -1 || text.indexOf('prove you are human') !== -1 || text.indexOf('complete the captcha') !== -1) signals.push('generic_captcha_text');\
+    if (text.indexOf('403 forbidden') !== -1 || text.indexOf('request blocked') !== -1 || text.indexOf('unusual traffic') !== -1 || title.indexOf('access denied') !== -1) signals.push('blocked_text');\
+    return JSON.stringify({signals: signals, url: location.href, title: document.title || ''});\
+})()";
+
+/// Map probe signals to (vendor, type, recommendedAction).
+fn classify_challenge(signals: &[String]) -> (bool, &'static str, &'static str, &'static str) {
+    let has = |s: &str| signals.iter().any(|x| x == s);
+    if has("cf_turnstile") {
+        return (true, "cloudflare", "interactive_captcha", "solve_externally");
+    }
+    if has("hcaptcha") {
+        return (true, "hcaptcha", "interactive_captcha", "solve_externally");
+    }
+    if has("recaptcha") {
+        return (true, "recaptcha", "interactive_captcha", "solve_externally");
+    }
+    if has("perimeterx") {
+        return (true, "perimeterx", "interactive_captcha", "solve_externally");
+    }
+    if has("cf_title") || has("cf_challenge_form") || has("cf_opt") || has("cf_ray") {
+        return (true, "cloudflare", "managed_challenge", "wait");
+    }
+    if has("datadome") {
+        return (true, "datadome", "bot_challenge", "solve_externally");
+    }
+    if has("akamai") {
+        return (true, "akamai", "access_denied", "rotate_session");
+    }
+    if has("generic_captcha_text") {
+        return (true, "unknown", "captcha", "solve_externally");
+    }
+    if has("blocked_text") {
+        return (true, "unknown", "blocked", "rotate_session");
+    }
+    (false, "none", "none", "none")
+}
+
+fn tool_challenge_status(state: &mut BrowserState) -> Result<String, String> {
+    let result = evaluate_tool_script(state.page_mut(), CHALLENGE_PROBE_JS)?;
+    let text = result.as_str().unwrap_or("{}");
+    let probe: Value = serde_json::from_str(text).unwrap_or_else(|_| json!({}));
+    let signals: Vec<String> = probe["signals"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    let (challenge, vendor, kind, action) = classify_challenge(&signals);
+    Ok(json!({
+        "challenge": challenge,
+        "vendor": vendor,
+        "type": kind,
+        "recommendedAction": action,
+        "signals": signals,
+        "url": probe["url"].as_str().unwrap_or(""),
+        "title": probe["title"].as_str().unwrap_or(""),
+    })
+    .to_string())
+}
+
+/// Small xorshift RNG for humanized-input jitter. Seeded from the clock so
+/// paths and timings differ per call without a rand dependency.
+struct HumanRng(u64);
+
+impl HumanRng {
+    fn new() -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9e3779b97f4a7c15);
+        HumanRng(nanos ^ 0x2545f4914f6cdd1d)
+    }
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545f4914f6cdd1d)
+    }
+    fn range_f64(&mut self, lo: f64, hi: f64) -> f64 {
+        lo + (hi - lo) * ((self.next_u64() >> 11) as f64 / (1u64 << 53) as f64)
+    }
+    fn range_ms(&mut self, lo: u64, hi: u64) -> u64 {
+        if hi <= lo {
+            return lo;
+        }
+        lo + self.next_u64() % (hi - lo)
+    }
+}
+
+fn human_input_enabled() -> bool {
+    !matches!(
+        std::env::var("OBSCURA_HUMAN_INPUT").ok().as_deref(),
+        Some("0") | Some("false") | Some("no")
+    )
+}
+
+async fn human_sleep(ms: u64) {
+    if ms > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+    }
+}
+
+fn mouse_move_js(x: f64, y: f64) -> String {
+    format!(
+        "(function() {{\
+            var target = (document.elementFromPoint && document.elementFromPoint({x},{y})) || document.body;\
+            if (!target) return;\
+            var old = globalThis.__obscura_hover_target || null;\
+            globalThis.__obscura_hover_target = target;\
+            globalThis.__obscura_mouse_over_target = target;\
+            globalThis.__obscura_setHovered(target);\
+            var init = {{bubbles:true,cancelable:true,view:globalThis,clientX:{x},clientY:{y},button:0,buttons:0,detail:0}};\
+            if (old !== target) {{\
+                if (old) globalThis.__obscura_dispatchDomEvent(old, globalThis.__obscura_markTrusted(new MouseEvent('mouseout', Object.assign({{}}, init, {{relatedTarget:target}}))));\
+                globalThis.__obscura_dispatchDomEvent(target, globalThis.__obscura_markTrusted(new MouseEvent('mouseover', Object.assign({{}}, init, {{relatedTarget:old}}))));\
+                globalThis.__obscura_dispatchDomEvent(target, globalThis.__obscura_markTrusted(new MouseEvent('mouseenter', Object.assign({{}}, init, {{bubbles:false,relatedTarget:old}}))));\
+            }}\
+            globalThis.__obscura_dispatchDomEvent(target, globalThis.__obscura_markTrusted(new PointerEvent('pointermove', Object.assign({{}}, init, {{pointerId:1,pointerType:'mouse',isPrimary:true,pressure:0}}))));\
+            globalThis.__obscura_dispatchDomEvent(target, globalThis.__obscura_markTrusted(new MouseEvent('mousemove', init)));\
+        }})()",
+        x = x,
+        y = y,
+    )
+}
+
+fn mouse_press_js(x: f64, y: f64) -> String {
+    format!(
+        "(function() {{\
+            var target = (document.elementFromPoint && document.elementFromPoint({x},{y})) || document.body;\
+            if (!target) return;\
+            globalThis.__obscura_click_target = target;\
+            globalThis.__obscura_mouse_down = {{target:target,button:0,clickCount:1}};\
+            globalThis.__obscura_dispatchDomEvent(target, globalThis.__obscura_markTrusted(new PointerEvent('pointerdown', {{bubbles:true,cancelable:true,composed:true,view:globalThis,clientX:{x},clientY:{y},button:0,buttons:1,detail:0,pointerId:1,pointerType:'mouse',isPrimary:true,pressure:0.5}})));\
+            var evt = globalThis.__obscura_markTrusted(new MouseEvent('mousedown', {{bubbles:true,cancelable:true,composed:true,view:globalThis,clientX:{x},clientY:{y},button:0,buttons:1,detail:1}}));\
+            globalThis.__obscura_dispatchDomEvent(target, evt);\
+            if (!evt.defaultPrevented) {{\
+                var focusTarget = globalThis.__obscura_interactiveHost(target) || (target.closest && target.closest('[tabindex]'));\
+                if (focusTarget && !globalThis.__obscura_isDisabled(focusTarget)) focusTarget.focus();\
+                else if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();\
+            }}\
+        }})()",
+        x = x,
+        y = y,
+    )
+}
+
+fn mouse_release_js(x: f64, y: f64) -> String {
+    format!(
+        "(function() {{\
+            var target = (document.elementFromPoint && document.elementFromPoint({x},{y})) || globalThis.__obscura_click_target || document.body;\
+            if (!target) return;\
+            var down = globalThis.__obscura_mouse_down;\
+            globalThis.__obscura_mouse_down = null;\
+            globalThis.__obscura_dispatchDomEvent(target, globalThis.__obscura_markTrusted(new PointerEvent('pointerup', {{bubbles:true,cancelable:true,composed:true,view:globalThis,clientX:{x},clientY:{y},button:0,buttons:0,detail:0,pointerId:1,pointerType:'mouse',isPrimary:true,pressure:0}})));\
+            globalThis.__obscura_dispatchDomEvent(target, globalThis.__obscura_markTrusted(new MouseEvent('mouseup', {{bubbles:true,cancelable:true,composed:true,view:globalThis,clientX:{x},clientY:{y},button:0,buttons:0,detail:1}})));\
+            if (!down || down.button !== 0) return;\
+            var clickTarget = down.target;\
+            while (clickTarget && clickTarget !== target && !(clickTarget.contains && clickTarget.contains(target))) clickTarget = clickTarget.parentElement;\
+            if (!clickTarget) return;\
+            var tag = clickTarget.tagName;\
+            var type = (clickTarget.getAttribute && clickTarget.getAttribute('type') || '').toLowerCase();\
+            if (globalThis.__obscura_isDisabled(clickTarget)) return;\
+            var checkable = tag === 'INPUT' && (type === 'checkbox' || type === 'radio');\
+            var oldChecked = checkable ? globalThis.__obscura_inputChecked(clickTarget) : false;\
+            var oldIndeterminate = checkable ? globalThis.__obscura_inputIndeterminate(clickTarget) : false;\
+            var radioStates = null;\
+            if (checkable && type === 'radio') {{\
+                var radioName = clickTarget.getAttribute('name') || '';\
+                if (radioName) {{\
+                    var candidates = document.querySelectorAll('input');\
+                    radioStates = [];\
+                    for (var ri = 0; ri < candidates.length; ri++) {{\
+                        var radio = candidates[ri];\
+                        if ((radio.getAttribute('type') || '').toLowerCase() !== 'radio' || (radio.getAttribute('name') || '') !== radioName || radio.form !== clickTarget.form) continue;\
+                        radioStates.push([radio, globalThis.__obscura_inputChecked(radio)]);\
+                        if (radio !== clickTarget) globalThis.__obscura_setInputChecked(radio, false);\
+                    }}\
+                }}\
+                globalThis.__obscura_setInputChecked(clickTarget, true);\
+            }} else if (checkable) {{\
+                globalThis.__obscura_setInputChecked(clickTarget, !oldChecked);\
+                globalThis.__obscura_setInputIndeterminate(clickTarget, false);\
+            }}\
+            var click = globalThis.__obscura_markTrusted(new MouseEvent('click', {{bubbles:true,cancelable:true,composed:true,view:globalThis,clientX:{x},clientY:{y},button:0,buttons:0,detail:1}}));\
+            var cancelled = !globalThis.__obscura_dispatchDomEvent(clickTarget, click);\
+            if (cancelled) {{\
+                if (radioStates) {{ for (var rr = 0; rr < radioStates.length; rr++) globalThis.__obscura_setInputChecked(radioStates[rr][0], radioStates[rr][1]); }}\
+                else if (checkable) {{ globalThis.__obscura_setInputChecked(clickTarget, oldChecked); globalThis.__obscura_setInputIndeterminate(clickTarget, oldIndeterminate); }}\
+                return;\
+            }}\
+            if (checkable && globalThis.__obscura_inputChecked(clickTarget) !== oldChecked) {{\
+                try {{ globalThis.__obscura_dispatchDomEvent(clickTarget, globalThis.__obscura_markTrusted(new Event('input', {{bubbles:true}}))); }} catch(e) {{}}\
+                try {{ globalThis.__obscura_dispatchDomEvent(clickTarget, globalThis.__obscura_markTrusted(new Event('change', {{bubbles:true}}))); }} catch(e) {{}}\
+                return;\
+            }}\
+            var labelHost = tag === 'LABEL' ? clickTarget : (clickTarget.closest ? clickTarget.closest('label') : null);\
+            var interactiveHost = globalThis.__obscura_interactiveHost(clickTarget);\
+            if (labelHost && !(interactiveHost && labelHost.contains(interactiveHost))) {{\
+                var ctl = globalThis.__obscura_labeledControl(labelHost);\
+                if (ctl && ctl !== clickTarget && globalThis.__obscura_activateLabel(labelHost, ctl, true)) return;\
+            }}\
+            if (globalThis.__obscura_activateSummary(clickTarget)) return;\
+            var link = clickTarget.closest ? clickTarget.closest('a[href]') : null;\
+            if (!link && tag === 'A' && clickTarget.getAttribute('href')) link = clickTarget;\
+            var submitButton = tag === 'BUTTON' ? clickTarget : (clickTarget.closest ? clickTarget.closest('button') : null);\
+            var submitButtonType = submitButton ? ((submitButton.getAttribute('type') || '').toLowerCase()) : '';\
+            if (link) {{\
+                var href = link.getAttribute('href');\
+                if (href && !href.startsWith('javascript:')) {{\
+                    if (href.startsWith('#')) history.pushState(null, '', href);\
+                    else location.assign(href);\
+                }}\
+            }} else if (submitButton && submitButtonType !== 'button' && submitButtonType !== 'reset' && !globalThis.__obscura_isDisabled(submitButton)) {{\
+                var form = submitButton.form;\
+                if (form) {{ try {{ if (typeof form.requestSubmit === 'function') form.requestSubmit(submitButton); else form.submit(submitButton); }} catch(e) {{}} }}\
+            }} else if (tag === 'INPUT' && (type === 'submit' || type === 'image')) {{\
+                var form2 = clickTarget.form;\
+                if (form2) {{ try {{ if (typeof form2.requestSubmit === 'function') form2.requestSubmit(clickTarget); else form2.submit(clickTarget); }} catch(e) {{}} }}\
+            }}\
+        }})()",
+        x = x,
+        y = y,
+    )
+}
+
+/// Move the cursor to `selector`'s element along a humanized path and
+/// click it with trusted pointer/mouse events. Falls back to el.click()
+/// for zero-size elements a real cursor could not hit.
+async fn humanized_click(state: &mut BrowserState, selector: &str) -> Result<(), String> {
+    let rect_js = format!(
+        "(function() {{\
+            var el = document.querySelector({sel});\
+            if (!el) return \"error:element not found\";\
+            if (el.scrollIntoView) el.scrollIntoView({{block:'center',inline:'center'}});\
+            var r = el.getBoundingClientRect();\
+            return JSON.stringify({{x:r.x,y:r.y,w:r.width,h:r.height,vw:innerWidth,vh:innerHeight}});\
+        }})()",
+        sel = serde_json::to_string(selector).unwrap()
+    );
+    let result = evaluate_tool_script(state.page_mut(), &rect_js)?;
+    let Some(text) = result.as_str() else {
+        return Err(format!("Element not found: {selector}"));
+    };
+    if text == "error:element not found" {
+        return Err(format!("Element not found: {selector}"));
+    }
+    let rect: Value = serde_json::from_str(text)
+        .map_err(|_| format!("Element not found: {selector}"))?;
+    let (rx, ry, rw, rh) = (
+        rect["x"].as_f64().unwrap_or(0.0),
+        rect["y"].as_f64().unwrap_or(0.0),
+        rect["w"].as_f64().unwrap_or(0.0),
+        rect["h"].as_f64().unwrap_or(0.0),
+    );
+    if rw <= 0.0 || rh <= 0.0 {
+        let js = format!(
+            "(function() {{ var el = document.querySelector({sel}); if (!el) return \"error:element not found\"; el.click(); return \"ok\"; }})()",
+            sel = serde_json::to_string(selector).unwrap()
+        );
+        let result = evaluate_tool_script(state.page_mut(), &js)?;
+        if result.as_str() == Some("error:element not found") {
+            return Err(format!("Element not found: {selector}"));
+        }
+        return Ok(());
+    }
+    let mut rng = HumanRng::new();
+    let human = human_input_enabled();
+    let tx = rx + rw / 2.0 + if human { rng.range_f64(-rw * 0.3, rw * 0.3) } else { 0.0 };
+    let ty = ry + rh / 2.0 + if human { rng.range_f64(-rh * 0.3, rh * 0.3) } else { 0.0 };
+    let (sx, sy) = if state.mouse_pos == (0.0, 0.0) {
+        let vw = rect["vw"].as_f64().unwrap_or(1280.0);
+        let vh = rect["vh"].as_f64().unwrap_or(720.0);
+        (vw * rng.range_f64(0.2, 0.5), vh * rng.range_f64(0.2, 0.5))
+    } else {
+        state.mouse_pos
+    };
+    let dist = ((tx - sx).powi(2) + (ty - sy).powi(2)).sqrt();
+    let steps = if human {
+        ((dist / 14.0) as usize).clamp(6, 36)
+    } else {
+        1
+    };
+    // Cubic bezier with perpendicular control-point offsets so the path
+    // curves like a hand movement instead of a straight line.
+    let (dx, dy) = (tx - sx, ty - sy);
+    let len = dist.max(1.0);
+    let (px, py) = (-dy / len, dx / len);
+    let bend1 = rng.range_f64(-0.18, 0.18) * dist;
+    let bend2 = rng.range_f64(-0.18, 0.18) * dist;
+    let c1 = (sx + dx * 0.3 + px * bend1, sy + dy * 0.3 + py * bend1);
+    let c2 = (sx + dx * 0.7 + px * bend2, sy + dy * 0.7 + py * bend2);
+    for i in 1..=steps {
+        let t = i as f64 / steps as f64;
+        let e = t * t * (3.0 - 2.0 * t);
+        let mt = 1.0 - e;
+        let x = mt * mt * mt * sx + 3.0 * mt * mt * e * c1.0 + 3.0 * mt * e * e * c2.0 + e * e * e * tx;
+        let y = mt * mt * mt * sy + 3.0 * mt * mt * e * c1.1 + 3.0 * mt * e * e * c2.1 + e * e * e * ty;
+        evaluate_tool_script(state.page_mut(), &mouse_move_js(x, y))?;
+        state.mouse_pos = (x, y);
+        if human && i < steps {
+            human_sleep(rng.range_ms(9, 27)).await;
+        }
+    }
+    evaluate_tool_script(state.page_mut(), &mouse_press_js(tx, ty))?;
+    if human {
+        human_sleep(rng.range_ms(50, 131)).await;
+    }
+    evaluate_tool_script(state.page_mut(), &mouse_release_js(tx, ty))?;
+    state.mouse_pos = (tx, ty);
+    Ok(())
+}
+
+/// (code, keyCode, shift) for a key name or single character.
+fn key_info(key: &str) -> (String, u64, bool) {
+    match key {
+        "Enter" => return ("Enter".into(), 13, false),
+        "Tab" => return ("Tab".into(), 9, false),
+        "Escape" => return ("Escape".into(), 27, false),
+        "Backspace" => return ("Backspace".into(), 8, false),
+        "Delete" => return ("Delete".into(), 46, false),
+        "ArrowLeft" => return ("ArrowLeft".into(), 37, false),
+        "ArrowUp" => return ("ArrowUp".into(), 38, false),
+        "ArrowRight" => return ("ArrowRight".into(), 39, false),
+        "ArrowDown" => return ("ArrowDown".into(), 40, false),
+        "Home" => return ("Home".into(), 36, false),
+        "End" => return ("End".into(), 35, false),
+        "PageUp" => return ("PageUp".into(), 33, false),
+        "PageDown" => return ("PageDown".into(), 34, false),
+        " " | "Space" => return ("Space".into(), 32, false),
+        "Shift" => return ("ShiftLeft".into(), 16, false),
+        "Control" => return ("ControlLeft".into(), 17, false),
+        "Alt" => return ("AltLeft".into(), 18, false),
+        "Meta" => return ("MetaLeft".into(), 91, false),
+        _ => {}
+    }
+    let mut chars = key.chars();
+    if let (Some(c), None) = (chars.next(), chars.next()) {
+        if c.is_ascii_alphabetic() {
+            return (format!("Key{}", c.to_ascii_uppercase()), c.to_ascii_uppercase() as u64, c.is_ascii_uppercase());
+        }
+        if c.is_ascii_digit() {
+            return (format!("Digit{c}"), 48 + (c as u64 - '0' as u64), false);
+        }
+        let (code, vk, shift) = match c {
+            '-' => ("Minus", 189, false),
+            '_' => ("Minus", 189, true),
+            '=' => ("Equal", 187, false),
+            '+' => ("Equal", 187, true),
+            '[' => ("BracketLeft", 219, false),
+            '{' => ("BracketLeft", 219, true),
+            ']' => ("BracketRight", 221, false),
+            '}' => ("BracketRight", 221, true),
+            '\\' => ("Backslash", 220, false),
+            '|' => ("Backslash", 220, true),
+            ';' => ("Semicolon", 186, false),
+            ':' => ("Semicolon", 186, true),
+            '\'' => ("Quote", 222, false),
+            '"' => ("Quote", 222, true),
+            ',' => ("Comma", 188, false),
+            '<' => ("Comma", 188, true),
+            '.' => ("Period", 190, false),
+            '>' => ("Period", 190, true),
+            '/' => ("Slash", 191, false),
+            '?' => ("Slash", 191, true),
+            '`' => ("Backquote", 192, false),
+            '~' => ("Backquote", 192, true),
+            '!' => ("Digit1", 49, true),
+            '@' => ("Digit2", 50, true),
+            '#' => ("Digit3", 51, true),
+            '$' => ("Digit4", 52, true),
+            '%' => ("Digit5", 53, true),
+            '^' => ("Digit6", 54, true),
+            '&' => ("Digit7", 55, true),
+            '*' => ("Digit8", 56, true),
+            '(' => ("Digit9", 57, true),
+            ')' => ("Digit0", 48, true),
+            _ => ("", 0, false),
+        };
+        return (code.into(), vk, shift);
+    }
+    (String::new(), 0, false)
+}
+
+fn key_event_js(kind: &str, key: &str, code: &str, vk: u64, shift: bool) -> String {
+    format!(
+        "(function() {{\
+            var target = document.activeElement || document.body;\
+            var evt = globalThis.__obscura_markTrusted(new KeyboardEvent({kind}, {{bubbles:true,cancelable:true,key:{key},code:{code},keyCode:{vk},which:{vk},shiftKey:{shift}}}));\
+            return globalThis.__obscura_dispatchDomEvent(target, evt);\
+        }})()",
+        kind = serde_json::to_string(kind).unwrap(),
+        key = serde_json::to_string(key).unwrap(),
+        code = serde_json::to_string(code).unwrap(),
+        vk = vk,
+        shift = shift,
+    )
+}
+
+fn insert_char_js(ch: char) -> String {
+    let literal = serde_json::to_string(&ch.to_string()).unwrap();
+    format!(
+        "(function() {{\
+            var t = document.activeElement;\
+            if (!t) return;\
+            var ins = {literal};\
+            if (t.isContentEditable) {{\
+                var before = globalThis.__obscura_markTrusted(new InputEvent('beforeinput', {{bubbles:true,composed:true,cancelable:true,data:ins,inputType:'insertText'}}));\
+                if (!globalThis.__obscura_dispatchDomEvent(t, before)) return;\
+                if (document.execCommand) document.execCommand('insertText', false, ins);\
+                else t.textContent = (t.textContent || '') + ins;\
+                globalThis.__obscura_dispatchDomEvent(t, globalThis.__obscura_markTrusted(new InputEvent('input', {{bubbles:true,composed:true,data:ins,inputType:'insertText'}})));\
+                return;\
+            }}\
+            if (t.localName !== 'input' && t.localName !== 'textarea') return;\
+            if (globalThis.__obscura_isDisabled(t) || t.hasAttribute('readonly')) return;\
+            var before = globalThis.__obscura_markTrusted(new InputEvent('beforeinput', {{bubbles:true,composed:true,cancelable:true,data:ins,inputType:'insertText'}}));\
+            if (!globalThis.__obscura_dispatchDomEvent(t, before)) return;\
+            var v = t.value || '';\
+            var s = t.selectionStart, e = t.selectionEnd;\
+            if (s == null) {{\
+                globalThis.__obscura_setFieldValue(t, 'value', v + ins);\
+            }} else {{\
+                s = Math.max(0, Math.min(s, v.length));\
+                e = (e == null) ? s : Math.max(0, Math.min(e, v.length));\
+                var lo = Math.min(s, e), hi = Math.max(s, e);\
+                globalThis.__obscura_setFieldValue(t, 'value', v.slice(0, lo) + ins + v.slice(hi));\
+                t.setSelectionRange(lo + ins.length, lo + ins.length);\
+            }}\
+            globalThis.__obscura_dispatchDomEvent(t, globalThis.__obscura_markTrusted(new InputEvent('input', {{bubbles:true,composed:true,data:ins,inputType:'insertText'}})));\
+        }})()"
+    )
+}
+
+const ENTER_ACTION_JS: &str = "(function() {\
+    var target = document.activeElement;\
+    if (!target) return;\
+    globalThis.__obscura_dispatchDomEvent(target, globalThis.__obscura_markTrusted(new KeyboardEvent('keypress', {bubbles:true,key:'Enter',code:'Enter',keyCode:13,which:13,charCode:13})));\
+    if (target.localName === 'textarea') {\
+        if (target.hasAttribute('readonly')) return;\
+        var value = target.value || '';\
+        var start = target.selectionStart, end = target.selectionEnd;\
+        start = start == null ? value.length : Math.max(0, Math.min(start, value.length));\
+        end = end == null ? start : Math.max(0, Math.min(end, value.length));\
+        var lower = Math.min(start, end), upper = Math.max(start, end);\
+        globalThis.__obscura_setFieldValue(target, 'value', value.slice(0, lower) + '\\n' + value.slice(upper));\
+        target.setSelectionRange(lower + 1, lower + 1);\
+        globalThis.__obscura_dispatchDomEvent(target, globalThis.__obscura_markTrusted(new Event('input', {bubbles:true})));\
+    } else {\
+        var form = target.form;\
+        if (form) { try { if (typeof form.requestSubmit === 'function') form.requestSubmit(); else form.submit(); } catch(e) {} }\
+    }\
+})()";
+
+const TAB_ACTION_JS: &str = "(function() {\
+    var els = Array.from(document.querySelectorAll('a[href],button:not([disabled]),input:not([disabled]):not([type=hidden]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex=\"-1\"])'));\
+    var visible = els.filter(function(el) { var r = el.getBoundingClientRect(); return r.width > 0 || r.height > 0 || el === document.activeElement; });\
+    if (!visible.length) return;\
+    var idx = visible.indexOf(document.activeElement);\
+    var next = visible[(idx + 1) % visible.length];\
+    next.focus();\
+})()";
+
+/// Press one key with trusted events and its default action.
+async fn press_key_humanized(state: &mut BrowserState, key: &str, rng: &mut HumanRng) -> Result<(), String> {
+    let (code, vk, shift) = key_info(key);
+    let down = evaluate_tool_script(state.page_mut(), &key_event_js("keydown", key, &code, vk, shift))?;
+    if down.as_bool() != Some(false) {
+        match key {
+            "Enter" => {
+                evaluate_tool_script(state.page_mut(), ENTER_ACTION_JS)?;
+            }
+            "Tab" => {
+                evaluate_tool_script(state.page_mut(), TAB_ACTION_JS)?;
+            }
+            "Backspace" => {
+                evaluate_tool_script(state.page_mut(), BACKSPACE_ACTION_JS)?;
+            }
+            "Delete" => {
+                evaluate_tool_script(state.page_mut(), DELETE_ACTION_JS)?;
+            }
+            _ => {
+                let mut chars = key.chars();
+                if let (Some(c), None) = (chars.next(), chars.next()) {
+                    if !c.is_control() {
+                        evaluate_tool_script(state.page_mut(), &insert_char_js(c))?;
+                    }
+                }
+            }
+        }
+    }
+    if human_input_enabled() {
+        human_sleep(rng.range_ms(30, 91)).await;
+    }
+    evaluate_tool_script(state.page_mut(), &key_event_js("keyup", key, &code, vk, shift))?;
+    Ok(())
+}
+
+const BACKSPACE_ACTION_JS: &str = "(function() {\
+    var t = document.activeElement;\
+    if (!t || (t.localName !== 'input' && t.localName !== 'textarea')) return;\
+    if (t.hasAttribute('readonly')) return;\
+    var v = t.value || '';\
+    var s = t.selectionStart, e = t.selectionEnd;\
+    function backCount(str, p) {\
+        if (p >= 2) {\
+            var low = str.charCodeAt(p - 1), high = str.charCodeAt(p - 2);\
+            if (low >= 0xDC00 && low <= 0xDFFF && high >= 0xD800 && high <= 0xDBFF) return 2;\
+        }\
+        return 1;\
+    }\
+    if (s == null) {\
+        var n = backCount(v, v.length);\
+        globalThis.__obscura_setFieldValue(t, 'value', v.slice(0, v.length - n));\
+    } else {\
+        s = Math.max(0, Math.min(s, v.length));\
+        e = (e == null) ? s : Math.max(0, Math.min(e, v.length));\
+        if (s !== e) {\
+            var lo = Math.min(s, e), hi = Math.max(s, e);\
+            globalThis.__obscura_setFieldValue(t, 'value', v.slice(0, lo) + v.slice(hi));\
+            t.setSelectionRange(lo, lo);\
+        } else if (s > 0) {\
+            var d = backCount(v, s);\
+            globalThis.__obscura_setFieldValue(t, 'value', v.slice(0, s - d) + v.slice(s));\
+            t.setSelectionRange(s - d, s - d);\
+        }\
+    }\
+    globalThis.__obscura_dispatchDomEvent(t, globalThis.__obscura_markTrusted(new Event('input', {bubbles:true})));\
+})()";
+
+const DELETE_ACTION_JS: &str = "(function() {\
+    var t = document.activeElement;\
+    if (!t || (t.localName !== 'input' && t.localName !== 'textarea')) return;\
+    if (t.hasAttribute('readonly')) return;\
+    var v = t.value || '';\
+    var s = t.selectionStart, e = t.selectionEnd;\
+    if (s == null) return;\
+    s = Math.max(0, Math.min(s, v.length));\
+    e = (e == null) ? s : Math.max(0, Math.min(e, v.length));\
+    var lo = Math.min(s, e), hi = Math.max(s, e);\
+    if (lo === hi) hi = Math.min(v.length, hi + 1);\
+    if (lo === hi) return;\
+    globalThis.__obscura_setFieldValue(t, 'value', v.slice(0, lo) + v.slice(hi));\
+    t.setSelectionRange(lo, lo);\
+    globalThis.__obscura_dispatchDomEvent(t, globalThis.__obscura_markTrusted(new Event('input', {bubbles:true})));\
+})()";
+
 async fn tool_click(args: &Value, state: &mut BrowserState) -> Result<String, String> {
     let selector = resolve_target(args, state)?;
-
-    let js = format!(
-        r#"(function(){{
-            var el = document.querySelector({sel});
-            if (!el) return "error:element not found";
-            el.click();
-            return "ok";
-        }})()"#,
-        sel = serde_json::to_string(&selector).unwrap()
-    );
-
-    let result = evaluate_tool_script(state.page_mut(), &js)?;
-    if result.as_str() == Some("error:element not found") {
-        Err(format!("Element not found: {selector}"))
-    } else {
-        state.settle_synthetic_navigation().await?;
-        Ok(format!("Clicked '{selector}'"))
-    }
+    humanized_click(state, &selector).await?;
+    state.settle_synthetic_navigation().await?;
+    Ok(format!("Clicked '{selector}'"))
 }
 
 async fn tool_fill(args: &Value, state: &mut BrowserState) -> Result<String, String> {
@@ -1135,55 +1702,80 @@ async fn tool_fill(args: &Value, state: &mut BrowserState) -> Result<String, Str
 async fn tool_type(args: &Value, state: &mut BrowserState) -> Result<String, String> {
     let selector = resolve_target(args, state)?;
     let text = args.get("text").and_then(Value::as_str)
-        .ok_or("Missing text parameter")?;
+        .ok_or("Missing text parameter")?
+        .to_string();
 
-    let js = format!(
-        r#"(function(){{
-            var el = document.querySelector({sel});
-            if (!el) return "error:element not found";
-            globalThis.__obscura_setFieldValue(el, "value", (el.value || "") + {txt});
-            globalThis.__obscura_dispatchDomEvent(el, globalThis.__obscura_markTrusted(new Event("input", {{bubbles:true}})));
-            return "ok";
-        }})()"#,
-        sel = serde_json::to_string(&selector).unwrap(),
-        txt = serde_json::to_string(text).unwrap()
+    // Focus the field the way a user would: move to it and click. If the
+    // click did not land focus on the element (overlay, zero-size
+    // fallback), focus it directly so typing still reaches it.
+    humanized_click(state, &selector).await?;
+    let focus_js = format!(
+        "(function() {{\
+            var el = document.querySelector({sel});\
+            if (!el) return \"error:element not found\";\
+            if (document.activeElement !== el && el.focus) el.focus();\
+            return \"ok\";\
+        }})()",
+        sel = serde_json::to_string(&selector).unwrap()
     );
-
-    let result = evaluate_tool_script(state.page_mut(), &js)?;
+    let result = evaluate_tool_script(state.page_mut(), &focus_js)?;
     if result.as_str() == Some("error:element not found") {
-        Err(format!("Element not found: {selector}"))
-    } else {
-        state.settle_synthetic_navigation().await?;
-        Ok(format!("Typed into '{selector}'"))
+        return Err(format!("Element not found: {selector}"));
     }
+
+    let mut rng = HumanRng::new();
+    let human = human_input_enabled();
+    let char_count = text.chars().count();
+    // Long pastes stay bounded: scale the per-key delay down so a big
+    // fill does not take minutes.
+    let (lo, hi) = if char_count > 120 { (6, 18) } else { (38, 112) };
+    let mut since_pause = 0u32;
+    for ch in text.chars() {
+        match ch {
+            '\n' => press_key_humanized(state, "Enter", &mut rng).await?,
+            '\t' => press_key_humanized(state, "Tab", &mut rng).await?,
+            _ => press_key_humanized(state, &ch.to_string(), &mut rng).await?,
+        }
+        if human {
+            let mut delay = rng.range_ms(lo, hi);
+            if ch == ' ' || ch == '.' || ch == ',' {
+                delay += rng.range_ms(20, 81);
+            }
+            since_pause += 1;
+            if since_pause >= 9 && rng.next_u64() % 3 == 0 {
+                delay += rng.range_ms(140, 301);
+                since_pause = 0;
+            }
+            human_sleep(delay).await;
+        }
+    }
+    state.settle_synthetic_navigation().await?;
+    Ok(format!("Typed into '{selector}'"))
 }
 
 async fn tool_press_key(args: &Value, state: &mut BrowserState) -> Result<String, String> {
     let key = args.get("key").and_then(Value::as_str)
-        .ok_or("Missing key parameter")?;
+        .ok_or("Missing key parameter")?
+        .to_string();
     let selector = args.get("selector").and_then(Value::as_str);
 
-    let target = match selector {
-        Some(sel) => format!("document.querySelector({})", serde_json::to_string(sel).unwrap()),
-        None => "document".to_string(),
-    };
-
-    let js = format!(
-        r#"(function(){{
-            var t = {target};
-            if (!t) return "error:element not found";
-            t.dispatchEvent(new KeyboardEvent("keydown", {{key:{key},bubbles:true}}));
-            t.dispatchEvent(new KeyboardEvent("keyup", {{key:{key},bubbles:true}}));
-            return "ok";
-        }})()"#,
-        target = target,
-        key = serde_json::to_string(key).unwrap()
-    );
-
-    let result = evaluate_tool_script(state.page_mut(), &js)?;
-    if result.as_str() == Some("error:element not found") {
-        return Err("Element not found for key press".into());
+    if let Some(sel) = selector {
+        let js = format!(
+            "(function() {{\
+                var t = document.querySelector({sel});\
+                if (!t) return \"error:element not found\";\
+                if (t.focus) t.focus();\
+                return \"ok\";\
+            }})()",
+            sel = serde_json::to_string(sel).unwrap()
+        );
+        let result = evaluate_tool_script(state.page_mut(), &js)?;
+        if result.as_str() == Some("error:element not found") {
+            return Err("Element not found for key press".into());
+        }
     }
+    let mut rng = HumanRng::new();
+    press_key_humanized(state, &key, &mut rng).await?;
     state.settle_synthetic_navigation().await?;
     Ok(format!("Pressed key '{key}'"))
 }
@@ -2643,10 +3235,10 @@ mod tests {
     async fn interaction_exceptions_are_mcp_tool_errors() {
         let mut results = Vec::new();
         for (tool, arguments, setup) in [
-            ("browser_click", json!({"selector":"#action"}), "document.getElementById('action').click = function(){throw new Error('action failed')};"),
+            ("browser_click", json!({"selector":"#action"}), "document.getElementById('action').getBoundingClientRect = function(){throw new Error('action failed')};"),
             ("browser_fill", json!({"selector":"#action", "value":"value"}), "globalThis.__obscura_setFieldValue = function(){throw new Error('action failed')};"),
             ("browser_select_option", json!({"selector":"#action", "value":"a"}), "Object.defineProperty(document.getElementById('action'), 'options', {get:function(){throw new Error('action failed')}});"),
-            ("browser_press_key", json!({"selector":"#action", "key":"Enter"}), "document.getElementById('action').dispatchEvent = function(){throw new Error('action failed')};"),
+            ("browser_press_key", json!({"selector":"#action", "key":"Enter"}), "globalThis.__obscura_dispatchDomEvent = function(){throw new Error('action failed')};"),
             ("browser_scroll", json!({"selector":"#action"}), "document.getElementById('action').scrollIntoView = function(){throw new Error('action failed')};"),
         ] {
             let mut state = BrowserState::new(None, None, false);
@@ -2658,6 +3250,57 @@ mod tests {
         for (tool, result) in results {
             assert_eq!(result["isError"], json!(true), "throwing action must not report success: {tool}: {result}");
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn humanized_input_produces_trusted_event_streams() {
+        let mut state = BrowserState::new(None, None, false);
+        state.page_mut().navigate("data:text/html,<button id=b style='position:absolute;left:200px;top:150px;width:120px;height:40px'>Go</button><input id=q style='position:absolute;left:200px;top:250px;width:200px;height:30px'><script>window.log=[];['mousemove','mousedown','mouseup','click','keydown','keyup','input'].forEach(function(t){document.addEventListener(t,function(e){window.log.push(t+':'+e.isTrusted);},true);});</script>").await.unwrap();
+        let response = dispatch("tools/call", json!(1), &json!({"name":"browser_click","arguments":{"selector":"#b"}}), &mut state).await;
+        assert_ne!(response.result.unwrap()["isError"], json!(true));
+        let log = state.page_mut().evaluate("window.log.join(',')").as_str().unwrap_or_default().to_string();
+        let moves = log.matches("mousemove:true").count();
+        assert!(moves >= 3, "click must move the cursor in steps, got log: {log}");
+        assert!(log.contains("mousedown:true"), "mousedown must be trusted: {log}");
+        assert!(log.contains("mouseup:true"), "mouseup must be trusted: {log}");
+        assert!(log.contains("click:true"), "click must be trusted: {log}");
+        state.page_mut().evaluate("window.log.length = 0");
+        let response = dispatch("tools/call", json!(2), &json!({"name":"browser_type","arguments":{"selector":"#q","text":"hi"}}), &mut state).await;
+        assert_ne!(response.result.unwrap()["isError"], json!(true));
+        assert_eq!(state.page_mut().evaluate("document.getElementById('q').value").as_str(), Some("hi"));
+        let log = state.page_mut().evaluate("window.log.join(',')").as_str().unwrap_or_default().to_string();
+        assert_eq!(log.matches("keydown:true").count(), 2, "one trusted keydown per character: {log}");
+        assert_eq!(log.matches("input:true").count(), 2, "one trusted input per character: {log}");
+    }
+
+    #[test]
+    fn challenge_classifier_maps_signals() {
+        let s = |items: &[&str]| items.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(classify_challenge(&s(&[])), (false, "none", "none", "none"));
+        assert_eq!(classify_challenge(&s(&["cf_title", "cf_ray"])), (true, "cloudflare", "managed_challenge", "wait"));
+        assert_eq!(classify_challenge(&s(&["cf_title", "cf_turnstile"])), (true, "cloudflare", "interactive_captcha", "solve_externally"));
+        assert_eq!(classify_challenge(&s(&["hcaptcha"])), (true, "hcaptcha", "interactive_captcha", "solve_externally"));
+        assert_eq!(classify_challenge(&s(&["akamai", "blocked_text"])), (true, "akamai", "access_denied", "rotate_session"));
+        assert_eq!(classify_challenge(&s(&["blocked_text"])), (true, "unknown", "blocked", "rotate_session"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn challenge_status_classifies_fixture_pages() {
+        let mut state = BrowserState::new(None, None, false);
+        state.page_mut().navigate("data:text/html,<title>Just a moment...</title><form id=challenge-form></form><p>Ray ID: 123</p>").await.unwrap();
+        let out: Value = serde_json::from_str(&tool_challenge_status(&mut state).unwrap()).unwrap();
+        assert_eq!(out["challenge"], json!(true));
+        assert_eq!(out["vendor"], json!("cloudflare"));
+        assert_eq!(out["type"], json!("managed_challenge"));
+        assert_eq!(out["recommendedAction"], json!("wait"));
+        state.page_mut().navigate("data:text/html,<div class=cf-turnstile></div>").await.unwrap();
+        let out: Value = serde_json::from_str(&tool_challenge_status(&mut state).unwrap()).unwrap();
+        assert_eq!(out["type"], json!("interactive_captcha"));
+        assert_eq!(out["recommendedAction"], json!("solve_externally"));
+        state.page_mut().navigate("data:text/html,<p>ordinary content</p>").await.unwrap();
+        let out: Value = serde_json::from_str(&tool_challenge_status(&mut state).unwrap()).unwrap();
+        assert_eq!(out["challenge"], json!(false));
+        assert_eq!(out["recommendedAction"], json!("none"));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -3645,9 +4288,11 @@ mod tests {
                 lastInputTrusted: window.__lastInputTrusted
             })"#,
         );
+        // browser_fill and browser_fill_form commit once each; browser_type
+        // now types per character, so "-typed" commits six times.
         assert_eq!(
             actual,
-            json!(r#"{"domValue":"form-filled","controlledState":"form-filled","controlledUpdates":3,"lastInputTarget":"field","lastInputTrusted":true}"#),
+            json!(r#"{"domValue":"form-filled","controlledState":"form-filled","controlledUpdates":8,"lastInputTarget":"field","lastInputTrusted":true}"#),
         );
     }
 

@@ -6,7 +6,7 @@ impl Context {
             0x1f00..=0x1f02 | 0x8b8c => (4u32, 0usize),
             0x0c22 | 0x8005 => (2, 4),
             0x846d | 0x846e | 0x0b70 => (2, 2),
-            0x0b21 | 0x0b73 | 0x8038 | 0x2a00 | 0x80aa => (2, 1),
+            0x0b21 | 0x0b73 | 0x8038 | 0x2a00 | 0x80aa | 0x84ff => (2, 1),
             0x0c23 => (3, 4),
             0x0be2 | 0x0b44 | 0x0b71 | 0x0c11 | 0x0b90 | 0x0bd0 | 0x8037 | 0x809e | 0x80a0
             | 0x0b72 | 0x8dfa | 0x80ab => (3, 1),
@@ -35,6 +35,36 @@ impl Context {
             | 0x883d
             | 0x0b91..=0x0b98
             | 0x8800..=0x8803
+            | 0x8824
+            | 0x8b8b
+            | 0x8cdf
+            | 0x8073
+            | 0x88ff
+            | 0x8d6b
+            | 0x9125
+            | 0x8a2d
+            | 0x8905
+            | 0x8904
+            | 0x8d57
+            | 0x9111
+            | 0x84fd
+            | 0x8c8a
+            | 0x8c8b
+            | 0x8c80
+            | 0x8a2f
+            | 0x8a30
+            | 0x8b4b
+            | 0x9122
+            | 0x8a2b
+            | 0x8b4a
+            | 0x8b49
+            | 0x8a34
+            | 0x8a2e
+            | 0x8a31
+            | 0x8a33
+            | 0x0c02
+            | 0x80e8
+            | 0x80e9
             | 0x8ca3..=0x8ca5 => (1, 1),
             _ => return Err(GlError(0x0500).into()),
         };
@@ -50,11 +80,6 @@ impl Context {
                 self.check_error()?;
                 if pname == 0x0d55 && !self.alpha && self.current_framebuffer == 0 {
                     values[0] = 0;
-                }
-                if matches!(pname, 0x0d33 | 0x851c | 0x84e8 | 0x0d3a) {
-                    for value in &mut values[..count] {
-                        *value = (*value).min(4096);
-                    }
                 }
                 for (i, value) in values[..count].iter().enumerate() {
                     reply[8 + i * 4..12 + i * 4].copy_from_slice(&value.to_le_bytes());
@@ -122,7 +147,10 @@ impl Context {
         Ok(result)
     }
     pub(crate) fn program_parameter(&self, id: u32, pname: u32) -> Result<i32> {
-        if !matches!(pname, 0x8b80 | 0x8b82..=0x8b8a) {
+        if !matches!(pname, 0x8b80 | 0x8b82..=0x8b8a)
+            && !(self.webgl_version == 2
+                && matches!(pname, 0x8a35 | 0x8a36 | 0x8c7f | 0x8c76 | 0x8c83))
+        {
             return Err(GlError(0x0500).into());
         }
         let native = self

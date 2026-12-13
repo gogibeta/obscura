@@ -339,6 +339,7 @@ const __obscuraCreateWebGL = (() => {
     UNMASKED_RENDERER_WEBGL: { value: 0x9246, enumerable: true },
     [Symbol.toStringTag]: { value: 'WebGLDebugRendererInfo', configurable: true }
   });
+  function canvasNid(canvas) { return canvas?._nid ?? canvas?._backingCanvas?._nid; }
   function context(gl) {
     let s = getContextRecord(gl);
     if (!s) {
@@ -363,13 +364,13 @@ const __obscuraCreateWebGL = (() => {
     s.lost = true;
     s.errors.clear();
     s.lossError = true;
-    try { ops.op_native_webgl_destroy(s.canvas._nid, s.frameId); } catch (_) {}
+    try { ops.op_native_webgl_destroy(canvasNid(s.canvas), s.frameId); } catch (_) {}
     s.owner.lost(s);
   }
   function alive(s) {
     if (s.lost) return false;
     try {
-      if (!ops.op_native_webgl_status(s.canvas._nid, s.frameId)) lose(s);
+      if (!ops.op_native_webgl_status(canvasNid(s.canvas), s.frameId)) lose(s);
     } catch (_) { lose(s); }
     return !s.lost;
   }
@@ -409,7 +410,7 @@ const __obscuraCreateWebGL = (() => {
     try {
       const parts = [header];
       for (let i = 0; i < commands.length; i++) parts[i + 1] = commands[i];
-      const result = ops.op_native_webgl_execute(s.canvas._nid, s.frameId, append(parts));
+      const result = ops.op_native_webgl_execute(canvasNid(s.canvas), s.frameId, append(parts));
       const buffer = byteBuffer(result), start = byteOffset(result), size = byteLength(result);
       const data = new BufferView(buffer, start, size);
       let offset = 0;
@@ -436,18 +437,27 @@ const __obscuraCreateWebGL = (() => {
   }
   function present(s) {
     if (!alive(s)) return false;
-    try { if (!ops.op_native_webgl_present(s.canvas._nid, s.frameId)) lose(s); }
+    try { if (!ops.op_native_webgl_present(canvasNid(s.canvas), s.frameId)) lose(s); }
     catch (_) { lose(s); }
     return !s.lost;
   }
   function damage(s) {
     if (s.framebuffer || s.lost) return;
     try {
-      if (!ops.op_native_webgl_mark_dirty(s.canvas._nid, s.frameId)) { lose(s); return; }
+      if (!ops.op_native_webgl_mark_dirty(canvasNid(s.canvas), s.frameId)) { lose(s); return; }
     } catch (_) { lose(s); return; }
     if (s.presentQueued) return;
     s.presentQueued = true;
     s.owner.present(s);
+  }
+  function bufferForTarget(s, target) {
+    if (target === 0x8892) return s.arrayBuffer;
+    if (target === 0x8893) return s.elementBuffer;
+    return s.bufferBindings.get(target) || null;
+  }
+  function bufferTargetValid(s, target) {
+    return target === 0x8892 || target === 0x8893
+      || (s.version === 2 && [0x8a11, 0x8c8e, 0x8f36, 0x8f37, 0x88eb, 0x88ec].includes(target));
   }
   function resource(s, object, kind, nullable = false, deleted = false) {
     if (object == null && nullable) return null;
@@ -526,7 +536,7 @@ const __obscuraCreateWebGL = (() => {
     return null;
   }
   const classes = {};
-  for (const kind of ['Buffer', 'Framebuffer', 'Program', 'Renderbuffer', 'Shader', 'Texture', 'UniformLocation']) {
+  for (const kind of ['Buffer', 'Framebuffer', 'Program', 'Query', 'Renderbuffer', 'Sampler', 'Shader', 'Sync', 'Texture', 'TransformFeedback', 'UniformLocation', 'VertexArrayObject']) {
     const cls = class {
       constructor(key, state) {
         if (key !== token) throw new TypeError('Illegal constructor');
@@ -644,6 +654,166 @@ const __obscuraCreateWebGL = (() => {
     if (values.length % (dimension * dimension) || values.length > 4096) { error(s, INVALID_VALUE); return; }
     invoke(s, named(34, objectData(target.program).id, target.name, [words([dimension, 0, values.length]), words(values, true)]));
   }
+  const COMPRESSED_FORMATS = {
+    WEBGL_compressed_texture_s3tc: [0x83f0, 0x83f1, 0x83f2, 0x83f3],
+    WEBGL_compressed_texture_s3tc_srgb: [0x8c4c, 0x8c4d, 0x8c4e, 0x8c4f],
+    WEBGL_compressed_texture_etc1: [0x8d64],
+    WEBGL_compressed_texture_astc: [0x93b0, 0x93b1, 0x93b2, 0x93b3, 0x93b4, 0x93b5, 0x93b6, 0x93b7, 0x93b8, 0x93b9, 0x93ba, 0x93bb, 0x93bc, 0x93bd],
+  };
+  function extensionEnabled(s, name) { return !!s.extensions?.[name]; }
+  const GL_EXTENSION_CODES = {
+    OES_vertex_array_object: 0, ANGLE_instanced_arrays: 1, OES_standard_derivatives: 2,
+    EXT_texture_filter_anisotropic: 3, WEBGL_compressed_texture_s3tc: 4,
+    WEBGL_compressed_texture_s3tc_srgb: 5, WEBGL_compressed_texture_etc1: 6,
+    WEBGL_compressed_texture_astc: 7, WEBGL_draw_buffers: 8, OES_texture_float: 9,
+    OES_texture_float_linear: 10, OES_texture_half_float: 11, OES_texture_half_float_linear: 12,
+    EXT_frag_depth: 13, EXT_shader_texture_lod: 14, WEBGL_depth_texture: 15, EXT_blend_minmax: 16,
+    EXT_color_buffer_half_float: 17, WEBGL_color_buffer_float: 18, EXT_sRGB: 19,
+    OES_element_index_uint: 20, OES_fbo_render_mipmap: 21,
+    EXT_color_buffer_float: 18, EXT_texture_compression_rgtc: 22, EXT_texture_compression_bptc: 23,
+  };
+  const V2_ONLY_EXTENSIONS = ['EXT_color_buffer_float', 'EXT_texture_compression_rgtc', 'EXT_texture_compression_bptc'];
+  const V2_EXTENSION_NAMES = [
+    'EXT_color_buffer_float', 'EXT_texture_compression_bptc', 'EXT_texture_compression_rgtc',
+    'EXT_texture_filter_anisotropic', 'OES_texture_float_linear',
+    'WEBGL_compressed_texture_astc', 'WEBGL_compressed_texture_etc1',
+    'WEBGL_compressed_texture_s3tc_srgb', 'WEBGL_debug_renderer_info',
+    'WEBGL_debug_shaders', 'WEBGL_lose_context',
+  ];
+  function extensionGranted(s, name) {
+    const code = GL_EXTENSION_CODES[name];
+    if (code === undefined) return true;
+    s.granted ||= { __proto__: recordPrototype };
+    if (!(name in s.granted)) s.granted[name] = !!intReply(s, command(101, [code]));
+    return s.granted[name];
+  }
+  const EXTENSION_FACTORIES = {
+    ANGLE_instanced_arrays(gl, s) {
+      return {
+        VERTEX_ATTRIB_ARRAY_DIVISOR_ANGLE: 0x88fe,
+        drawArraysInstancedANGLE(mode, first, count, instances) {
+          if (!alive(s)) return;
+          mode >>>= 0; first |= 0; count |= 0; instances |= 0;
+          if (mode > 6) { error(s, INVALID_ENUM); return; }
+          if (first < 0 || count < 0 || instances < 0) { error(s, INVALID_VALUE); return; }
+          if (!s.program) { error(s, INVALID_OPERATION); return; }
+          if (invoke(s, command(91, [mode, first, count, instances]))?.ok) damage(s);
+        },
+        drawElementsInstancedANGLE(mode, count, type, offset, instances) {
+          if (!alive(s)) return;
+          mode >>>= 0; count |= 0; type >>>= 0; instances |= 0;
+          offset = Math.trunc(Number(offset)); if (!Number.isFinite(offset)) offset = 0;
+          const uint = extensionEnabled(s, 'OES_element_index_uint');
+          if (mode > 6 || (type !== 0x1401 && type !== 0x1403 && !(uint && type === 0x1405))) { error(s, INVALID_ENUM); return; }
+          if (count < 0 || offset < 0 || instances < 0) { error(s, INVALID_VALUE); return; }
+          const b = resource(s, s.elementBuffer, 'Buffer'); if (!b || !s.program) { error(s, INVALID_OPERATION); return; }
+          const size = type === 0x1401 ? 1 : type === 0x1403 ? 2 : 4;
+          if (offset % size) { error(s, INVALID_OPERATION); return; }
+          if (count && offset + count * size > (b.size || 0)) { error(s, INVALID_OPERATION); return; }
+          if (invoke(s, command(92, [b.id, mode, count, type, offset, instances]))?.ok) damage(s);
+        },
+        vertexAttribDivisorANGLE(index, divisor) {
+          if (!alive(s)) return;
+          index >>>= 0; divisor >>>= 0;
+          if (!indexValid(s, index)) return;
+          invoke(s, command(93, [index, divisor]));
+        },
+      };
+    },
+    EXT_blend_minmax() { return { MIN_EXT: 0x8007, MAX_EXT: 0x8008 }; },
+    EXT_color_buffer_half_float() {
+      return { RGBA16F_EXT: 0x881a, RGB16F_EXT: 0x881b, FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE_EXT: 0x8211, UNSIGNED_NORMALIZED_EXT: 0x8c17 };
+    },
+    EXT_frag_depth() { return {}; },
+    EXT_shader_texture_lod() { return {}; },
+    EXT_texture_filter_anisotropic() { return { TEXTURE_MAX_ANISOTROPY_EXT: 0x84fe, MAX_TEXTURE_MAX_ANISOTROPY_EXT: 0x84ff }; },
+    EXT_sRGB() {
+      return { SRGB_EXT: 0x8c40, SRGB_ALPHA_EXT: 0x8c42, SRGB8_ALPHA8_EXT: 0x8c43, FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING_EXT: 0x8210 };
+    },
+    OES_element_index_uint() { return {}; },
+    OES_fbo_render_mipmap() { return {}; },
+    OES_standard_derivatives() { return { FRAGMENT_SHADER_DERIVATIVE_HINT_OES: 0x8b8b }; },
+    OES_texture_float() { return {}; },
+    OES_texture_float_linear() { return {}; },
+    OES_texture_half_float() { return { HALF_FLOAT_OES: 0x8d61 }; },
+    OES_texture_half_float_linear() { return {}; },
+    OES_vertex_array_object(gl, s) {
+      return {
+        VERTEX_ARRAY_BINDING_OES: 0x85b5,
+        createVertexArrayOES() { return create(gl, 'VertexArrayObject', 94); },
+        bindVertexArrayOES(vao) {
+          if (!alive(s)) return;
+          const d = resource(s, vao, 'VertexArrayObject', true); if (d === undefined) return;
+          if (invoke(s, command(95, [d?.id || 0]))?.ok) s.vertexArray = vao;
+        },
+        deleteVertexArrayOES(vao) {
+          if (remove(gl, vao, 'VertexArrayObject', 96) && s.vertexArray === vao) s.vertexArray = null;
+        },
+        isVertexArrayOES(vao) {
+          if (!alive(s)) return false;
+          const d = resource(s, vao, 'VertexArrayObject', false, true);
+          if (!d || d.deleted) return false;
+          return !!intReply(s, command(97, [d.id]));
+        },
+      };
+    },
+    WEBGL_color_buffer_float() {
+      return { RGBA32F_EXT: 0x8814, FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE_EXT: 0x8211, UNSIGNED_NORMALIZED_EXT: 0x8c17 };
+    },
+    EXT_color_buffer_float() {
+      return { RGBA32F_EXT: 0x8814, RGB32F_EXT: 0x8815, RGBA16F_EXT: 0x881a, RGB16F_EXT: 0x881b, R11F_G11F_B10F_EXT: 0x8c3a, FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE_EXT: 0x8211, UNSIGNED_NORMALIZED_EXT: 0x8c17 };
+    },
+    EXT_texture_compression_rgtc() {
+      return { COMPRESSED_RED_RGTC1_EXT: 0x8dbb, COMPRESSED_SIGNED_RED_RGTC1_EXT: 0x8dbc, COMPRESSED_RG_RGTC2_EXT: 0x8dbd, COMPRESSED_SIGNED_RG_RGTC2_EXT: 0x8dbe };
+    },
+    EXT_texture_compression_bptc() {
+      return { COMPRESSED_RGBA_BPTC_UNORM_EXT: 0x8e8c, COMPRESSED_SRGB_ALPHA_BPTC_UNORM_EXT: 0x8e8d, COMPRESSED_RGB_BPTC_SIGNED_FLOAT_EXT: 0x8e8e, COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT_EXT: 0x8e8f };
+    },
+    WEBGL_compressed_texture_astc() {
+      const names = ['4x4', '5x4', '5x5', '6x5', '6x6', '8x5', '8x6', '8x8', '10x5', '10x6', '10x8', '10x10', '12x10', '12x12'];
+      const ext = {};
+      names.forEach((name, i) => { ext['COMPRESSED_RGBA_ASTC_' + name + '_KHR'] = 0x93b0 + i; });
+      return ext;
+    },
+    WEBGL_compressed_texture_etc1() { return { COMPRESSED_RGB_ETC1_WEBGL: 0x8d64 }; },
+    WEBGL_compressed_texture_s3tc() {
+      return { COMPRESSED_RGB_S3TC_DXT1_EXT: 0x83f0, COMPRESSED_RGBA_S3TC_DXT1_EXT: 0x83f1, COMPRESSED_RGBA_S3TC_DXT3_EXT: 0x83f2, COMPRESSED_RGBA_S3TC_DXT5_EXT: 0x83f3 };
+    },
+    WEBGL_compressed_texture_s3tc_srgb() {
+      return { COMPRESSED_SRGB_S3TC_DXT1_EXT: 0x8c4c, COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT: 0x8c4d, COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT: 0x8c4e, COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT: 0x8c4f };
+    },
+    WEBGL_debug_renderer_info(gl, s) { return s.debugRendererInfo ||= s.owner.debugRendererInfo(); },
+    WEBGL_debug_shaders(gl, s) {
+      return {
+        getTranslatedShaderSource(shader) {
+          if (!alive(s)) return null;
+          const d = resource(s, shader, 'Shader', false, true); if (!d) return null;
+          return d.source ?? '';
+        },
+      };
+    },
+    WEBGL_depth_texture() { return { UNSIGNED_INT_24_8_WEBGL: 0x84fa }; },
+    WEBGL_draw_buffers(gl, s) {
+      const ext = { MAX_COLOR_ATTACHMENTS_WEBGL: 0x8cdf, MAX_DRAW_BUFFERS_WEBGL: 0x8824 };
+      for (let i = 0; i < 16; i++) {
+        ext['COLOR_ATTACHMENT' + i + '_WEBGL'] = 0x8ce0 + i;
+        ext['DRAW_BUFFER' + i + '_WEBGL'] = 0x8825 + i;
+      }
+      ext.drawBuffersWEBGL = buffers => {
+        if (!alive(s)) return;
+        const values = Array.from(buffers, value => value >>> 0);
+        if (!values.length || values.length > 16 || values.some(value => !(value === 0 || value === 0x0404 || value === 0x0405 || (value >= 0x8ce0 && value <= 0x8cef)))) { error(s, INVALID_ENUM); return; }
+        if (invoke(s, command(98, [values.length, ...values]))?.ok) s.drawBuffers = values;
+      };
+      return ext;
+    },
+    WEBGL_lose_context(gl, s) {
+      return {
+        loseContext() { lose(s); },
+        restoreContext() {},
+      };
+    },
+  };
   class WebGLRenderingContext {
     constructor(key, state) {
       if (key !== token) throw new TypeError('Illegal constructor');
@@ -655,13 +825,24 @@ const __obscuraCreateWebGL = (() => {
     get drawingBufferHeight() { const s = context(this); return alive(s) ? Math.max(1, s.canvas.height) : 0; }
     getContextAttributes() { const s = context(this); return alive(s) ? { ...s.attributes } : null; }
     isContextLost() { return !alive(context(this)); }
-    getSupportedExtensions() { const s = context(this); return alive(s) ? s.owner.array(['WEBGL_debug_renderer_info']) : null; }
+    getSupportedExtensions() {
+      const s = context(this);
+      if (!alive(s)) return null;
+      const names = s.version === 2 ? V2_EXTENSION_NAMES
+        : Object.keys(EXTENSION_FACTORIES).filter(name => !V2_ONLY_EXTENSIONS.includes(name));
+      return s.owner.array(names.filter(name => extensionGranted(s, name)));
+    }
     getExtension(name) {
       const s = context(this);
       if (arguments.length === 0) throw new TypeError('getExtension requires an extension name');
       name = `${name}`.replace(/[A-Z]/g, letter => String.fromCharCode(letter.charCodeAt(0) + 32));
-      if (!alive(s) || name !== 'webgl_debug_renderer_info') return null;
-      return s.debugRendererInfo ||= s.owner.debugRendererInfo();
+      if (!alive(s)) return null;
+      const names = s.version === 2 ? V2_EXTENSION_NAMES
+        : Object.keys(EXTENSION_FACTORIES).filter(key => !V2_ONLY_EXTENSIONS.includes(key));
+      const canonical = names.find(key => key.replace(/[A-Z]/g, letter => String.fromCharCode(letter.charCodeAt(0) + 32)) === name);
+      if (!canonical || !extensionGranted(s, canonical)) return null;
+      s.extensions ||= { __proto__: recordPrototype };
+      return s.extensions[canonical] ||= EXTENSION_FACTORIES[canonical](this, s);
     }
     getError() {
       const s = context(this);
@@ -681,14 +862,66 @@ const __obscuraCreateWebGL = (() => {
       if (!alive(s)) return null;
       if (pname === 0x9245 || pname === 0x9246) {
         if (!s.debugRendererInfo) { error(s, INVALID_ENUM); return null; }
-        return parameter(s, pname === 0x9245 ? 0x1f00 : 0x1f01);
+        // The identity's recorded GPU, not the helper's software renderer:
+        // a SwiftShader string under a Windows/macOS identity is a tell.
+        const identity = typeof _identityValue === 'function'
+          ? _identityValue(pname === 0x9245 ? 'gpuVendor' : 'gpuRenderer')
+          : null;
+        return identity || parameter(s, pname === 0x9245 ? 0x1f00 : 0x1f01);
       }
+      if (pname === 0x1f00) return 'WebKit';
+      if (pname === 0x1f01) return 'WebKit WebGL';
       const bindings = { 0x8894: s.arrayBuffer, 0x8895: s.elementBuffer, 0x8b8d: s.program,
         0x8ca6: s.framebuffer, 0x8ca7: s.renderbuffer, 0x8069: s.textures.get(s.activeTexture) || null };
+      if (s.version === 2) {
+        bindings[0x8caa] = s.readFramebuffer || null;
+        bindings[0x806a] = s.textures3d.get(s.activeTexture) || null;
+        bindings[0x8c1d] = s.texturesArray.get(s.activeTexture) || null;
+        bindings[0x8919] = s.samplers.get(s.activeTexture) || null;
+        bindings[0x8e25] = s.transformFeedback || null;
+        bindings[0x8a28] = s.bufferBindings.get(0x8a11) || null;
+        bindings[0x8c8f] = s.bufferBindings.get(0x8c8e) || null;
+        bindings[0x8f36] = s.bufferBindings.get(0x8f36) || null;
+        bindings[0x8f37] = s.bufferBindings.get(0x8f37) || null;
+        bindings[0x88ed] = s.bufferBindings.get(0x88eb) || null;
+        bindings[0x88ec] = s.bufferBindings.get(0x88ec) || null;
+        if (pname === 0x0c02) return s.readBuffer ?? (s.readFramebuffer ? 0x8ce0 : 0x0405);
+        if (pname === 0x8c89) return false;
+        if (pname === 0x8e23) return s.tfPaused;
+        if (pname === 0x8e24) return s.tfActive;
+      }
       if (Object.hasOwn(bindings, pname)) return bindings[pname];
       if (pname === 0x84e0) return 0x84c0 + s.activeTexture;
-      if (pname === 0x86a3) return s.owner.uintArray(0);
-      if (pname === 0x851c) return 0;
+      if (pname === 0x86a3) {
+        const formats = [];
+        for (const name of Object.keys(COMPRESSED_FORMATS)) {
+          if (extensionEnabled(s, name)) formats.push(...COMPRESSED_FORMATS[name]);
+        }
+        return s.owner.uintArray(formats);
+      }
+      if (pname === 0x84ff) {
+        if (!extensionEnabled(s, 'EXT_texture_filter_anisotropic')) { error(s, INVALID_ENUM); return null; }
+        return parameter(s, pname);
+      }
+      if (pname === 0x8b8b) {
+        if (s.version !== 2 && !extensionEnabled(s, 'OES_standard_derivatives')) { error(s, INVALID_ENUM); return null; }
+        return parameter(s, pname);
+      }
+      if (pname === 0x85b5) {
+        if (s.version !== 2 && !extensionEnabled(s, 'OES_vertex_array_object')) { error(s, INVALID_ENUM); return null; }
+        return s.vertexArray || null;
+      }
+      if (pname === 0x8824 || pname === 0x8cdf) {
+        if (s.version !== 2 && !extensionEnabled(s, 'WEBGL_draw_buffers')) { error(s, INVALID_ENUM); return null; }
+        return parameter(s, pname);
+      }
+      if (pname >= 0x8825 && pname <= 0x8834) {
+        if (s.version !== 2 && !extensionEnabled(s, 'WEBGL_draw_buffers')) { error(s, INVALID_ENUM); return null; }
+        const index = pname - 0x8825;
+        if (s.drawBuffers) return s.drawBuffers[index] ?? 0;
+        return index === 0 ? (s.framebuffer ? 0x8ce0 : 0x0405) : 0;
+      }
+      if (pname === 0x9247 && s.version === 2) return 0;
       if (pname === 0x9240) return s.unpackFlip;
       if (pname === 0x9241) return s.unpackPremultiply;
       if (pname === 0x9243) return s.unpackColorSpace;
@@ -697,8 +930,8 @@ const __obscuraCreateWebGL = (() => {
       if (pname === 0x1f03) { error(s, INVALID_ENUM); return null; }
       const value = parameter(s, pname);
       if ([0x0b93, 0x0b98, 0x8ca4, 0x8ca5].includes(pname) && value !== null) return value >>> 0;
-      if (pname === 0x1f02 && typeof value === 'string') return 'WebGL 1.0 (Obscura; ' + value + ')';
-      if (pname === 0x8b8c && typeof value === 'string') return 'WebGL GLSL ES 1.0 (' + value + ')';
+      if (pname === 0x1f02 && typeof value === 'string') return s.version === 2 ? 'WebGL 2.0 (OpenGL ES 3.0 Chromium)' : 'WebGL 1.0 (OpenGL ES 2.0 Chromium)';
+      if (pname === 0x8b8c && typeof value === 'string') return s.version === 2 ? 'WebGL GLSL ES 3.00 (OpenGL ES GLSL ES 3.0 Chromium)' : 'WebGL GLSL ES 1.0 (OpenGL ES GLSL ES 1.0 Chromium)';
       return value;
     }
     createShader(type) {
@@ -756,7 +989,8 @@ const __obscuraCreateWebGL = (() => {
       const s = context(this); if (!alive(s)) return null;
       const p = resource(s, program, 'Program', false, true); if (!p) return null;
       if (pname === 0x8b80) return p.deleted;
-      if (![0x8b82, 0x8b83, 0x8b85, 0x8b86, 0x8b89].includes(pname)) { error(s, INVALID_ENUM); return null; }
+      if (![0x8b82, 0x8b83, 0x8b85, 0x8b86, 0x8b89].includes(pname)
+        && !(s.version === 2 && [0x8a35, 0x8a36, 0x8c7f, 0x8c76, 0x8c83].includes(pname))) { error(s, INVALID_ENUM); return null; }
       const value = intReply(s, command(64, [p.id, pname]));
       return pname === 0x8b82 || pname === 0x8b83 ? !!value : value;
     }
@@ -813,11 +1047,16 @@ const __obscuraCreateWebGL = (() => {
     createBuffer() { return create(this, 'Buffer', 18); }
     bindBuffer(target, buffer) {
       const s = context(this); if (!alive(s)) return;
-      if (target !== 0x8892 && target !== 0x8893) { error(s, INVALID_ENUM); return; }
+      target >>>= 0;
+      const extra = s.version === 2 ? [0x8a11, 0x8c8e, 0x8f36, 0x8f37, 0x88eb, 0x88ec] : [];
+      if (target !== 0x8892 && target !== 0x8893 && !extra.includes(target)) { error(s, INVALID_ENUM); return; }
       const b = resource(s, buffer, 'Buffer', true); if (b === undefined) return;
       if (b && b.target && b.target !== target) { error(s, INVALID_OPERATION); return; }
       if (b) { b.target = target; b.bound = true; }
-      s[target === 0x8892 ? 'arrayBuffer' : 'elementBuffer'] = buffer;
+      if (target === 0x8892) s.arrayBuffer = buffer;
+      else if (target === 0x8893) s.elementBuffer = buffer;
+      else if (buffer) s.bufferBindings.set(target, buffer);
+      else s.bufferBindings.delete(target);
     }
     bufferData(target, input, usage) {
       const s = context(this);
@@ -832,13 +1071,19 @@ const __obscuraCreateWebGL = (() => {
         usage >>>= 0;
         if (!alive(s)) return;
         if (input == null) { error(s, INVALID_VALUE); return; }
-        if (target !== 0x8892 && target !== 0x8893 || ![0x88e0, 0x88e4, 0x88e8].includes(usage)) { error(s, INVALID_ENUM); return; }
-        const b = resource(s, s[target === 0x8892 ? 'arrayBuffer' : 'elementBuffer'], 'Buffer'); if (!b) return;
+        const usages = s.version === 2
+          ? [0x88e0, 0x88e1, 0x88e2, 0x88e4, 0x88e5, 0x88e6, 0x88e8, 0x88e9, 0x88ea]
+          : [0x88e0, 0x88e4, 0x88e8];
+        if (!bufferTargetValid(s, target) || !usages.includes(usage)) { error(s, INVALID_ENUM); return; }
+        const b = resource(s, bufferForTarget(s, target), 'Buffer'); if (!b) return;
         if (source) size = byteLength(source);
         if (size < 0) { error(s, INVALID_VALUE); return; }
         if (size > 131072) { error(s, OUT_OF_MEMORY); return; }
         const data = source || bytes(size);
-        if (invoke(s, append([command(target === 0x8892 ? 19 : 31, [b.id, size]), data]))?.ok) assignRecord(b, { size, usage });
+        const payload = target === 0x8892 ? command(19, [b.id, size])
+          : target === 0x8893 ? command(31, [b.id, size])
+          : command(125, [b.id, target, size]);
+        if (invoke(s, append([payload, data]))?.ok) assignRecord(b, { size, usage });
       } finally {
         if (pin && source) ops.op_native_webgl_release_buffer(source);
       }
@@ -851,8 +1096,8 @@ const __obscuraCreateWebGL = (() => {
       const data = bufferSourceBytes(input);
       if (!data) throw new TypeError('Expected a BufferSource');
       if (!alive(s)) return;
-      if (target !== 0x8892 && target !== 0x8893) { error(s, INVALID_ENUM); return; }
-      const b = resource(s, s[target === 0x8892 ? 'arrayBuffer' : 'elementBuffer'], 'Buffer'); if (!b) return;
+      if (!bufferTargetValid(s, target)) { error(s, INVALID_ENUM); return; }
+      const b = resource(s, bufferForTarget(s, target), 'Buffer'); if (!b) return;
       if (offset > 0x7fffffff) { error(s, INVALID_OPERATION); return; }
       const size = b.size || 0, length = byteLength(data);
       if (offset < 0 || offset > size || length > size - offset) { error(s, INVALID_VALUE); return; }
@@ -860,15 +1105,21 @@ const __obscuraCreateWebGL = (() => {
     }
     getBufferParameter(target, pname) {
       const s = context(this); if (!alive(s)) return null;
-      if (target !== 0x8892 && target !== 0x8893) { error(s, INVALID_ENUM); return null; }
-      const b = resource(s, s[target === 0x8892 ? 'arrayBuffer' : 'elementBuffer'], 'Buffer'); if (!b) return null;
+      target >>>= 0;
+      if (!bufferTargetValid(s, target)) { error(s, INVALID_ENUM); return null; }
+      const b = resource(s, bufferForTarget(s, target), 'Buffer'); if (!b) return null;
       if (pname === 0x8764) return b.size || 0;
       if (pname === 0x8765) return b.usage || 0x88e4;
       error(s, INVALID_ENUM); return null;
     }
     deleteBuffer(buffer) {
       const s = context(this); remove(this, buffer, 'Buffer', 20);
-      if (objectData(buffer)?.deleted) { if (s.arrayBuffer === buffer) s.arrayBuffer = null; if (s.elementBuffer === buffer) s.elementBuffer = null; }
+      if (objectData(buffer)?.deleted) {
+        if (s.arrayBuffer === buffer) s.arrayBuffer = null;
+        if (s.elementBuffer === buffer) s.elementBuffer = null;
+        for (const [target, bound] of s.bufferBindings) if (bound === buffer) s.bufferBindings.delete(target);
+        for (const [key, entry] of s.indexedBindings) if (entry.buffer === buffer) s.indexedBindings.delete(key);
+      }
     }
     isBuffer(buffer) { return isResource(this, buffer, 'Buffer'); }
     vertexAttrib1f(index, x) { attributeValue(this, index, 1, [x], arguments.length, false); }
@@ -932,11 +1183,11 @@ const __obscuraCreateWebGL = (() => {
       mode >>>= 0; count |= 0; type >>>= 0;
       offset = Math.trunc(Number(offset));
       if (!Number.isFinite(offset)) offset = 0;
-      if (mode < 0 || mode > 6 || type !== 0x1401 && type !== 0x1403) { error(s, INVALID_ENUM); return; }
+      if (mode < 0 || mode > 6 || (type !== 0x1401 && type !== 0x1403 && !(type === 0x1405 && (s.version === 2 || extensionEnabled(s, 'OES_element_index_uint'))))) { error(s, INVALID_ENUM); return; }
       if (count < 0 || offset < 0) { error(s, INVALID_VALUE); return; }
-      if (type === 0x1403 && offset % 2) { error(s, INVALID_OPERATION); return; }
+      if ((type === 0x1403 && offset % 2) || (type === 0x1405 && offset % 4)) { error(s, INVALID_OPERATION); return; }
       const b = resource(s, s.elementBuffer, 'Buffer'); if (!b || !s.program) { error(s, INVALID_OPERATION); return; }
-      if (count && offset + count * (type === 0x1403 ? 2 : 1) > (b.size || 0)) { error(s, INVALID_OPERATION); return; }
+      if (count && offset + count * (type === 0x1401 ? 1 : type === 0x1403 ? 2 : 4) > (b.size || 0)) { error(s, INVALID_OPERATION); return; }
       if (invoke(s, command(32, [b.id, mode, count, type, offset]))?.ok) damage(s);
     }
     clearColor(r, g, b, a) { invoke(context(this), command(69, [r, g, b, a].map(value => Math.min(1, Math.max(0, Number(value) || 0))), true)); }
@@ -1041,21 +1292,43 @@ const __obscuraCreateWebGL = (() => {
     }
     texParameteri(target, pname, value) {
       const s = context(this); if (!alive(s)) return;
-      if (target !== 0x0de1 || ![0x2800, 0x2801, 0x2802, 0x2803].includes(pname)) { error(s, INVALID_ENUM); return; }
+      if (target !== 0x0de1 || (![0x2800, 0x2801, 0x2802, 0x2803].includes(pname) && !(pname === 0x84fe && extensionEnabled(s, 'EXT_texture_filter_anisotropic')))) { error(s, INVALID_ENUM); return; }
       const t = resource(s, s.textures.get(s.activeTexture), 'Texture'); if (!t) return;
       if (invoke(s, command(27, [s.activeTexture, pname, value]))?.ok) (t.parameters ||= new Map()).set(pname, value);
     }
     texParameterf(target, pname, value) { this.texParameteri(target, pname, value | 0); }
     getTexParameter(target, pname) {
       const s = context(this); if (!alive(s)) return null;
-      if (target !== 0x0de1 || ![0x2800, 0x2801, 0x2802, 0x2803].includes(pname)) { error(s, INVALID_ENUM); return null; }
+      if (target !== 0x0de1 || (![0x2800, 0x2801, 0x2802, 0x2803].includes(pname) && !(pname === 0x84fe && extensionEnabled(s, 'EXT_texture_filter_anisotropic')))) { error(s, INVALID_ENUM); return null; }
       const t = resource(s, s.textures.get(s.activeTexture), 'Texture'); if (!t) return null;
-      return t.parameters?.get(pname) ?? ({ 0x2800: 0x2601, 0x2801: 0x2702, 0x2802: 0x2901, 0x2803: 0x2901 })[pname];
+      return t.parameters?.get(pname) ?? ({ 0x2800: 0x2601, 0x2801: 0x2702, 0x2802: 0x2901, 0x2803: 0x2901, 0x84fe: 1 })[pname];
     }
     texImage2D(target, level, internalFormat, format, type, source) {
       textureUpload(this, false, Array.from(arguments));
     }
     texSubImage2D(target, level, x, y, format, type, source) { textureUpload(this, true, Array.from(arguments)); }
+    compressedTexImage2D(target, level, internalformat, width, height, border, data) {
+      const s = context(this); if (!alive(s)) return;
+      target >>>= 0; level |= 0; internalformat >>>= 0; width |= 0; height |= 0;
+      const formats = Object.keys(COMPRESSED_FORMATS).filter(name => extensionEnabled(s, name)).flatMap(name => COMPRESSED_FORMATS[name]);
+      if (target !== 0x0de1 || !formats.includes(internalformat)) { error(s, INVALID_ENUM); return; }
+      if (level < 0 || level > 16 || (border | 0) !== 0 || width < 0 || height < 0 || width > 4096 || height > 4096) { error(s, INVALID_VALUE); return; }
+      const t = resource(s, s.textures.get(s.activeTexture), 'Texture'); if (!t) return;
+      const bytesData = viewBytes(data); if (!bytesData) throw new TypeError('Expected an ArrayBufferView');
+      if (bytesData.length > 131072) { error(s, OUT_OF_MEMORY); return; }
+      if (invoke(s, append([command(99, [s.activeTexture, level, internalformat, width, height, bytesData.length]), bytesData]))?.ok && level === 0) assignRecord(t, { width, height });
+    }
+    compressedTexSubImage2D(target, level, x, y, width, height, format, data) {
+      const s = context(this); if (!alive(s)) return;
+      target >>>= 0; level |= 0; x |= 0; y |= 0; width |= 0; height |= 0; format >>>= 0;
+      const formats = Object.keys(COMPRESSED_FORMATS).filter(name => extensionEnabled(s, name)).flatMap(name => COMPRESSED_FORMATS[name]);
+      if (target !== 0x0de1 || !formats.includes(format)) { error(s, INVALID_ENUM); return; }
+      if (level < 0 || level > 16 || x < 0 || y < 0 || width < 0 || height < 0) { error(s, INVALID_VALUE); return; }
+      const t = resource(s, s.textures.get(s.activeTexture), 'Texture'); if (!t) return;
+      const bytesData = viewBytes(data); if (!bytesData) throw new TypeError('Expected an ArrayBufferView');
+      if (bytesData.length > 131072) { error(s, OUT_OF_MEMORY); return; }
+      invoke(s, append([command(100, [s.activeTexture, level, x, y, width, height, format, bytesData.length]), bytesData]));
+    }
     generateMipmap(target) {
       const s = context(this); if (!alive(s)) return;
       target >>>= 0;
@@ -1108,6 +1381,7 @@ const __obscuraCreateWebGL = (() => {
       if (!remove(this, framebuffer, 'Framebuffer', 39)) return;
       const data = objectData(framebuffer);
       data.colorAttachment = null; data.depthAttachment = null;
+      for (let i = 1; i < 8; i++) data['colorAttachment' + i] = null;
       data.stencilAttachment = null; data.depthStencilAttachment = null;
       if (s.framebuffer === framebuffer) s.framebuffer = null;
     }
@@ -1135,7 +1409,8 @@ const __obscuraCreateWebGL = (() => {
       if (arguments.length < 4) throw new TypeError('Missing renderbuffer storage arguments');
       target >>>= 0; format >>>= 0; width |= 0; height |= 0;
       if (!alive(s)) return;
-      if (target !== 0x8d41 || ![0x81a5, 0x8056, 0x8d62, 0x8057, 0x8d48, 0x84f9].includes(format)) { error(s, INVALID_ENUM); return; }
+      if (target !== 0x8d41 || ![0x81a5, 0x8056, 0x8d62, 0x8057, 0x8d48, 0x84f9].includes(format)
+        && !(s.version === 2 && [0x8058, 0x8051, 0x8229, 0x822b, 0x8c43, 0x881a, 0x8814, 0x822d, 0x822f, 0x822e, 0x8230, 0x81a6, 0x8cac, 0x88f0, 0x8cad].includes(format))) { error(s, INVALID_ENUM); return; }
       if (width < 0 || height < 0 || width > 4096 || height > 4096) { error(s, INVALID_VALUE); return; }
       if (width * height * 4 > 8388608) { error(s, OUT_OF_MEMORY); return; }
       const r = resource(s, s.renderbuffer, 'Renderbuffer'); if (!r) return;
@@ -1190,7 +1465,7 @@ const __obscuraCreateWebGL = (() => {
     finish() { const s = context(this); if (alive(s)) query(s, command(59)); }
     _resizeFromCanvas() {
       const s = context(this); if (s.lost) return;
-      try { if (!ops.op_native_webgl_resize(s.canvas._nid, s.frameId)) lose(s); } catch (_) { lose(s); }
+      try { if (!ops.op_native_webgl_resize(canvasNid(s.canvas), s.frameId)) lose(s); } catch (_) { lose(s); }
       damage(s);
     }
     _snapshotForCanvas() {
@@ -1257,8 +1532,9 @@ const __obscuraCreateWebGL = (() => {
     invoke(s, command(86, [capability, +enabled]));
   }
   function attachmentProperty(attachment) {
+    if (attachment >= 0x8ce0 && attachment <= 0x8ce7)
+      return attachment === 0x8ce0 ? 'colorAttachment' : 'colorAttachment' + (attachment - 0x8ce0);
     switch (attachment) {
-      case 0x8ce0: return 'colorAttachment';
       case 0x8d00: return 'depthAttachment';
       case 0x8d20: return 'stencilAttachment';
       case 0x821a: return 'depthStencilAttachment';
@@ -1283,6 +1559,671 @@ const __obscuraCreateWebGL = (() => {
     }
     return { width, height, data: result.subarray(8) };
   }
+  class WebGL2RenderingContext extends WebGLRenderingContext {
+    createVertexArray() { return create(this, 'VertexArrayObject', 94); }
+    bindVertexArray(vao) {
+      const s = context(this); if (!alive(s)) return;
+      const d = resource(s, vao, 'VertexArrayObject', true); if (d === undefined) return;
+      if (invoke(s, command(95, [d?.id || 0]))?.ok) s.vertexArray = vao;
+    }
+    deleteVertexArray(vao) {
+      const s = context(this);
+      if (remove(this, vao, 'VertexArrayObject', 96) && s.vertexArray === vao) s.vertexArray = null;
+    }
+    isVertexArray(vao) {
+      const s = context(this); if (!alive(s)) return false;
+      const d = resource(s, vao, 'VertexArrayObject', false, true);
+      if (!d || d.deleted) return false;
+      return !!intReply(s, command(97, [d.id]));
+    }
+    drawArraysInstanced(mode, first, count, instances) {
+      const s = context(this); if (!alive(s)) return;
+      mode >>>= 0; first |= 0; count |= 0; instances |= 0;
+      if (mode > 6) { error(s, INVALID_ENUM); return; }
+      if (first < 0 || count < 0 || instances < 0) { error(s, INVALID_VALUE); return; }
+      if (!s.program) { error(s, INVALID_OPERATION); return; }
+      if (invoke(s, command(91, [mode, first, count, instances]))?.ok) damage(s);
+    }
+    drawElementsInstanced(mode, count, type, offset, instances) {
+      const s = context(this); if (!alive(s)) return;
+      mode >>>= 0; count |= 0; type >>>= 0; instances |= 0;
+      offset = Math.trunc(Number(offset)); if (!Number.isFinite(offset)) offset = 0;
+      if (mode > 6 || (type !== 0x1401 && type !== 0x1403 && type !== 0x1405)) { error(s, INVALID_ENUM); return; }
+      if (count < 0 || offset < 0 || instances < 0) { error(s, INVALID_VALUE); return; }
+      const b = resource(s, s.elementBuffer, 'Buffer'); if (!b || !s.program) { error(s, INVALID_OPERATION); return; }
+      const size = type === 0x1401 ? 1 : type === 0x1403 ? 2 : 4;
+      if (offset % size) { error(s, INVALID_OPERATION); return; }
+      if (count && offset + count * size > (b.size || 0)) { error(s, INVALID_OPERATION); return; }
+      if (invoke(s, command(92, [b.id, mode, count, type, offset, instances]))?.ok) damage(s);
+    }
+    vertexAttribDivisor(index, divisor) {
+      const s = context(this); if (!alive(s)) return;
+      index >>>= 0; divisor >>>= 0;
+      if (!indexValid(s, index)) return;
+      if (invoke(s, command(93, [index, divisor]))?.ok) {
+        const state = s.attributesState.get(index) || {};
+        state.divisor = divisor;
+        s.attributesState.set(index, state);
+      }
+    }
+    vertexAttribIPointer(index, size, type, stride, offset) {
+      const s = context(this);
+      if (arguments.length < 5) throw new TypeError('Missing vertex attribute pointer arguments');
+      index >>>= 0; size |= 0; type >>>= 0; stride |= 0;
+      offset = Math.trunc(Number(offset)); if (!Number.isFinite(offset)) offset = 0;
+      if (!alive(s) || !indexValid(s, index)) return;
+      const elementSize = type === 0x1404 || type === 0x1405 ? 4 : type === 0x1402 || type === 0x1403 ? 2
+        : type === 0x1400 || type === 0x1401 ? 1 : 0;
+      if (!elementSize) { error(s, INVALID_ENUM); return; }
+      if (size < 1 || size > 4 || stride < 0 || stride > 255 || offset < 0) { error(s, INVALID_VALUE); return; }
+      if (offset > 0x7fffffff || !s.arrayBuffer && offset !== 0) { error(s, INVALID_OPERATION); return; }
+      if (stride % elementSize || offset % elementSize) { error(s, INVALID_OPERATION); return; }
+      const b = resource(s, s.arrayBuffer, 'Buffer', true); if (b === undefined) return;
+      if (invoke(s, command(104, [index, b?.id || 0, size, type, stride, offset]))?.ok)
+        s.attributesState.set(index, { buffer: s.arrayBuffer || null, size, type, normalized: false, stride, offset, integer: true });
+    }
+    getVertexAttrib(index, pname) {
+      const s = context(this);
+      index >>>= 0; pname >>>= 0;
+      if (pname === 0x88fd || pname === 0x88fe) {
+        if (!alive(s) || !indexValid(s, index)) return null;
+        const state = s.attributesState.get(index);
+        return pname === 0x88fd ? !!state?.integer : (state?.divisor || 0);
+      }
+      return super.getVertexAttrib(index, pname);
+    }
+    drawBuffers(buffers) {
+      const s = context(this); if (!alive(s)) return;
+      const values = Array.from(buffers, value => value >>> 0);
+      if (!values.length || values.length > 16 || values.some(value => !(value === 0 || value === 0x0404 || value === 0x0405 || (value >= 0x8ce0 && value <= 0x8cef)))) { error(s, INVALID_ENUM); return; }
+      if (invoke(s, command(98, [values.length, ...values]))?.ok) s.drawBuffers = values;
+    }
+    readBuffer(src) {
+      const s = context(this); if (!alive(s)) return;
+      src >>>= 0;
+      if (!(src === 0 || src === 0x0404 || src === 0x0405 || (src >= 0x8ce0 && src <= 0x8cef))) { error(s, INVALID_ENUM); return; }
+      if (invoke(s, command(105, [src]))?.ok) s.readBuffer = src;
+    }
+    blitFramebuffer(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter) {
+      const s = context(this); if (!alive(s)) return;
+      mask >>>= 0; filter >>>= 0;
+      if (mask & ~0x4500 || (filter !== 0x2600 && filter !== 0x2601)) { error(s, INVALID_ENUM); return; }
+      const words = [srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1].map(value => Math.trunc(Number(value)) || 0);
+      if (invoke(s, command(102, [...words, mask, filter]))?.ok) damage(s);
+    }
+    bindFramebuffer(target, framebuffer) {
+      const s = context(this); if (!alive(s)) return;
+      target >>>= 0;
+      if (target === 0x8d40) {
+        super.bindFramebuffer(target, framebuffer);
+        s.readFramebuffer = framebuffer;
+        return;
+      }
+      if (target !== 0x8ca8 && target !== 0x8ca9) { error(s, INVALID_ENUM); return; }
+      const f = resource(s, framebuffer, 'Framebuffer', true); if (f === undefined) return;
+      if (invoke(s, command(106, [target, f?.id || 0]))?.ok) {
+        if (target === 0x8ca8) s.readFramebuffer = framebuffer;
+        else s.framebuffer = framebuffer;
+        if (f) f.bound = true;
+      }
+    }
+    _withReadFramebufferAsDraw(fn) {
+      const s = context(this);
+      const readId = objectData(s.readFramebuffer)?.id || 0;
+      const drawId = objectData(s.framebuffer)?.id || 0;
+      if (readId === drawId) return fn();
+      invoke(s, command(106, [0x8ca9, readId]));
+      try { return fn(); } finally { invoke(s, command(106, [0x8ca9, drawId])); }
+    }
+    framebufferTexture2D(target, attachment, textarget, texture, level) {
+      const s = context(this); if (!alive(s)) return;
+      target >>>= 0; attachment >>>= 0; textarget >>>= 0; level |= 0;
+      const maxAttachments = parameter(s, 0x8cdf) || 1;
+      if (attachment < 0x8ce0 || attachment >= 0x8ce0 + maxAttachments
+        || (textarget !== 0x0de1 && (textarget < 0x8515 || textarget > 0x851a))) { error(s, INVALID_ENUM); return; }
+      if (level < 0) { error(s, INVALID_VALUE); return; }
+      const t = resource(s, texture, 'Texture', true); if (t === undefined) return;
+      const attach = () => {
+        if (invoke(s, command(144, [attachment, textarget, t?.id || 0, level]))?.ok)
+          objectData(target === 0x8ca8 ? s.readFramebuffer : s.framebuffer)[attachmentProperty(attachment)] = texture;
+      };
+      if (target === 0x8d40 || target === 0x8ca9) {
+        if (!s.framebuffer) { error(s, INVALID_OPERATION); return; }
+        attach();
+      } else if (target === 0x8ca8) {
+        if (!s.readFramebuffer) { error(s, INVALID_OPERATION); return; }
+        this._withReadFramebufferAsDraw(attach);
+      } else error(s, INVALID_ENUM);
+    }
+    framebufferTextureLayer(target, attachment, texture, level, layer) {
+      const s = context(this); if (!alive(s)) return;
+      target >>>= 0; attachment >>>= 0; level |= 0; layer |= 0;
+      const maxAttachments = parameter(s, 0x8cdf) || 1;
+      if (attachment < 0x8ce0 || attachment >= 0x8ce0 + maxAttachments) { error(s, INVALID_ENUM); return; }
+      if (level < 0 || layer < 0) { error(s, INVALID_VALUE); return; }
+      const t = resource(s, texture, 'Texture', true); if (t === undefined) return;
+      const attach = () => {
+        if (invoke(s, command(145, [attachment, t?.id || 0, level, layer]))?.ok)
+          objectData(target === 0x8ca8 ? s.readFramebuffer : s.framebuffer)[attachmentProperty(attachment)] = texture;
+      };
+      if (target === 0x8d40 || target === 0x8ca9) {
+        if (!s.framebuffer) { error(s, INVALID_OPERATION); return; }
+        attach();
+      } else if (target === 0x8ca8) {
+        if (!s.readFramebuffer) { error(s, INVALID_OPERATION); return; }
+        this._withReadFramebufferAsDraw(attach);
+      } else error(s, INVALID_ENUM);
+    }
+    framebufferRenderbuffer(target, attachment, renderbufferTarget, renderbuffer) {
+      const s = context(this); if (!alive(s)) return;
+      target >>>= 0;
+      if (target === 0x8d40 || target === 0x8ca9) { super.framebufferRenderbuffer(0x8d40, attachment, renderbufferTarget, renderbuffer); return; }
+      if (target !== 0x8ca8) { error(s, INVALID_ENUM); return; }
+      attachment >>>= 0; renderbufferTarget >>>= 0;
+      const property = attachmentProperty(attachment);
+      if (!property || renderbufferTarget !== 0x8d41) { error(s, INVALID_ENUM); return; }
+      if (!s.readFramebuffer) { error(s, INVALID_OPERATION); return; }
+      const r = resource(s, renderbuffer, 'Renderbuffer', true); if (r === undefined) return;
+      this._withReadFramebufferAsDraw(() => {
+        if (invoke(s, command(85, [attachment, r?.id || 0]))?.ok)
+          objectData(s.readFramebuffer)[property] = renderbuffer ?? null;
+      });
+    }
+    checkFramebufferStatus(target) {
+      const s = context(this); target >>>= 0;
+      if (target === 0x8d40 || target === 0x8ca9) return super.checkFramebufferStatus(0x8d40);
+      if (target !== 0x8ca8) { error(s, INVALID_ENUM); return 0; }
+      return this._withReadFramebufferAsDraw(() => intReply(s, command(38)));
+    }
+    getFramebufferAttachmentParameter(target, attachment, pname) {
+      const s = context(this); target >>>= 0;
+      if (target === 0x8d40 || target === 0x8ca9) return super.getFramebufferAttachmentParameter(0x8d40, attachment, pname);
+      if (target !== 0x8ca8) { error(s, INVALID_ENUM); return null; }
+      attachment >>>= 0; pname >>>= 0;
+      if (!alive(s)) return null;
+      return this._withReadFramebufferAsDraw(() => {
+        const response = invoke(s, command(80, [attachment, pname]));
+        const reply = response?.replies[0];
+        if (!response?.ok || reply?.length !== 4) return null;
+        const value = new DataView(reply.buffer, reply.byteOffset, 4).getUint32(0, true);
+        if (pname !== 0x8cd1) return value;
+        if (!value) return null;
+        const object = objectData(s.readFramebuffer)?.[attachmentProperty(attachment)];
+        return objectData(object)?.id === value ? object : null;
+      });
+    }
+    renderbufferStorageMultisample(target, samples, internalformat, width, height) {
+      const s = context(this); if (!alive(s)) return;
+      target >>>= 0; samples |= 0; internalformat >>>= 0; width |= 0; height |= 0;
+      const formats = [0x81a5, 0x8056, 0x8d62, 0x8057, 0x8d48, 0x8058, 0x8051, 0x8229, 0x822b, 0x8c43, 0x881a, 0x8814, 0x822d, 0x822f, 0x822e, 0x8230, 0x81a6, 0x8cac, 0x88f0, 0x8cad];
+      if (target !== 0x8d41 || !formats.includes(internalformat)) { error(s, INVALID_ENUM); return; }
+      if (samples < 0 || width < 0 || height < 0 || width > 4096 || height > 4096) { error(s, INVALID_VALUE); return; }
+      const r = resource(s, s.renderbuffer, 'Renderbuffer'); if (!r) return;
+      if (invoke(s, command(103, [r.id, samples, internalformat, width, height]))?.ok)
+        assignRecord(r, { width, height, format: internalformat, samples });
+    }
+    texStorage2D(target, levels, internalformat, width, height) {
+      const s = context(this); if (!alive(s)) return;
+      target >>>= 0; levels |= 0; internalformat >>>= 0; width |= 0; height |= 0;
+      const formats = [0x8058, 0x8051, 0x8229, 0x822b, 0x8c43, 0x8c41, 0x881a, 0x8814, 0x881b, 0x8815, 0x822d, 0x822e, 0x822f, 0x8230, 0x81a6, 0x8cac, 0x88f0, 0x8cad];
+      if (target !== 0x0de1 || !formats.includes(internalformat)) { error(s, INVALID_ENUM); return; }
+      const maxLevels = Math.floor(Math.log2(Math.max(width, height))) + 1;
+      if (levels < 1 || levels > maxLevels || width < 1 || height < 1 || width > 4096 || height > 4096) { error(s, INVALID_VALUE); return; }
+      const t = resource(s, s.textures.get(s.activeTexture), 'Texture'); if (!t) return;
+      if (t.immutable) { error(s, INVALID_OPERATION); return; }
+      if (invoke(s, command(147, [s.activeTexture, levels, internalformat, width, height]))?.ok)
+        assignRecord(t, { width, height, immutable: true });
+    }
+    _textureForTarget(target) {
+      const s = context(this);
+      if (target === 0x806f) return s.textures3d.get(s.activeTexture);
+      if (target === 0x8c1a) return s.texturesArray.get(s.activeTexture);
+      return s.textures.get(s.activeTexture);
+    }
+    bindTexture(target, texture) {
+      const s = context(this); if (!alive(s)) return;
+      target >>>= 0;
+      if (target === 0x0de1) { super.bindTexture(target, texture); return; }
+      if (target !== 0x806f && target !== 0x8c1a) { error(s, INVALID_ENUM); return; }
+      const t = resource(s, texture, 'Texture', true); if (t === undefined) return;
+      if (t && t.target && t.target !== target) { error(s, INVALID_OPERATION); return; }
+      if (invoke(s, command(146, [s.activeTexture, target, t?.id || 0]))?.ok) {
+        const map = target === 0x806f ? s.textures3d : s.texturesArray;
+        if (texture) map.set(s.activeTexture, texture); else map.delete(s.activeTexture);
+        if (t) { t.bound = true; t.target = target; }
+      }
+    }
+    texStorage3D(target, levels, internalformat, width, height, depth) {
+      const s = context(this); if (!alive(s)) return;
+      target >>>= 0; levels |= 0; internalformat >>>= 0; width |= 0; height |= 0; depth |= 0;
+      const formats = [0x8058, 0x8051, 0x8229, 0x822b, 0x8c43, 0x8c41, 0x881a, 0x8814, 0x881b, 0x8815, 0x822d, 0x822e, 0x822f, 0x8230, 0x81a6, 0x8cac, 0x88f0, 0x8cad];
+      if ((target !== 0x806f && target !== 0x8c1a) || !formats.includes(internalformat)) { error(s, INVALID_ENUM); return; }
+      const maxLevels = Math.floor(Math.log2(Math.max(width, height, target === 0x806f ? depth : 1))) + 1;
+      if (levels < 1 || levels > maxLevels || width < 1 || height < 1 || depth < 1 || width > 4096 || height > 4096 || depth > 2048) { error(s, INVALID_VALUE); return; }
+      const t = resource(s, this._textureForTarget(target), 'Texture'); if (!t) return;
+      if (t.immutable) { error(s, INVALID_OPERATION); return; }
+      if (invoke(s, command(148, [s.activeTexture, target, levels, internalformat, width, height, depth]))?.ok)
+        assignRecord(t, { width, height, depth, immutable: true });
+    }
+    _texImage3D(sub, args) {
+      const s = context(this); if (!alive(s)) return;
+      const target = args[0] >>> 0, level = args[1] | 0;
+      let internalformat, width, height, depth, format, type, source, x = 0, y = 0, z = 0;
+      if (sub) {
+        x = args[2] | 0; y = args[3] | 0; z = args[4] | 0;
+        width = args[5] | 0; height = args[6] | 0; depth = args[7] | 0;
+        format = args[8] >>> 0; type = args[9] >>> 0; source = args[10];
+      } else {
+        internalformat = args[2] >>> 0; width = args[3] | 0; height = args[4] | 0; depth = args[5] | 0;
+        format = args[7] >>> 0; type = args[8] >>> 0; source = args[9];
+      }
+      if (target !== 0x806f && target !== 0x8c1a) { error(s, INVALID_ENUM); return; }
+      const combos = { 0x1908: [0x1401, 0x1406, 0x140b], 0x1907: [0x1401], 0x1903: [0x1401, 0x1406], 0x8227: [0x1401, 0x1406], 0x1902: [0x1405, 0x1406], 0x84f9: [0x84fa] };
+      if (!combos[format]?.includes(type)) { error(s, INVALID_ENUM); return; }
+      if (!sub && ![0x8058, 0x8051, 0x8229, 0x822b, 0x8c43, 0x8c41, 0x881a, 0x8814, 0x881b, 0x8815, 0x822d, 0x822e, 0x822f, 0x8230, 0x81a6, 0x8cac, 0x88f0, 0x8cad, 0x1908, 0x1907, 0x1903, 0x8227].includes(internalformat)) { error(s, INVALID_ENUM); return; }
+      if (level < 0 || level > 16 || width < 0 || height < 0 || depth < 0 || width > 4096 || height > 4096 || depth > 2048 || x < 0 || y < 0 || z < 0) { error(s, INVALID_VALUE); return; }
+      const t = resource(s, this._textureForTarget(target), 'Texture'); if (!t) return;
+      if (!sub && t.immutable) { error(s, INVALID_OPERATION); return; }
+      const components = { 0x1908: 4, 0x1907: 3, 0x1903: 1, 0x8227: 2, 0x1902: 1, 0x84f9: 1 }[format];
+      const typeSize = { 0x1401: 1, 0x140b: 2, 0x1406: 4, 0x1405: 4, 0x84fa: 4 }[type];
+      const expected = width * height * depth * components * typeSize;
+      let data = bytes(0);
+      if (source != null) {
+        const view = viewBytes(source);
+        if (!view) throw new TypeError('Expected an ArrayBufferView or null');
+        if (view.length !== expected) { error(s, INVALID_VALUE); return; }
+        data = view;
+      } else if (sub) { error(s, INVALID_VALUE); return; }
+      if (data.length > 131072) { error(s, OUT_OF_MEMORY); return; }
+      const payload = sub
+        ? command(150, [s.activeTexture, target, level, x, y, z, width, height, depth, format, type, data.length])
+        : command(149, [s.activeTexture, target, level, internalformat, width, height, depth, format, type, data.length]);
+      if (invoke(s, append([payload, data]))?.ok && !sub && level === 0)
+        assignRecord(t, { width, height, depth });
+    }
+    texImage3D(...args) { this._texImage3D(false, args); }
+    texSubImage3D(...args) { this._texImage3D(true, args); }
+    texParameteri(target, pname, value) {
+      const s = context(this); if (!alive(s)) return;
+      target >>>= 0; pname >>>= 0;
+      const v2Pnames = [0x8072, 0x813a, 0x813b, 0x813c, 0x813d, 0x884c, 0x884d];
+      if (target === 0x0de1 && !v2Pnames.includes(pname)) { super.texParameteri(target, pname, value); return; }
+      if (target !== 0x0de1 && target !== 0x806f && target !== 0x8c1a) { error(s, INVALID_ENUM); return; }
+      if (![0x2800, 0x2801, 0x2802, 0x2803, 0x8072, 0x813a, 0x813b, 0x813c, 0x813d, 0x884c, 0x884d, 0x84fe].includes(pname)) { error(s, INVALID_ENUM); return; }
+      const t = resource(s, this._textureForTarget(target), 'Texture'); if (!t) return;
+      const word = pname === 0x813a || pname === 0x813b || pname === 0x84fe
+        ? (() => { const view = new DataView(new ArrayBuffer(4)); view.setFloat32(0, Number(value), true); return view.getUint32(0, true); })()
+        : value >>> 0;
+      if (invoke(s, command(151, [s.activeTexture, target, pname, word]))?.ok)
+        (t.parameters ||= new Map()).set(pname, value);
+    }
+    texParameterf(target, pname, value) {
+      const s = context(this); if (!alive(s)) return;
+      if ((target >>> 0) === 0x0de1) { super.texParameterf(target, pname, value); return; }
+      this.texParameteri(target, pname, value);
+    }
+    getTexParameter(target, pname) {
+      const s = context(this); if (!alive(s)) return null;
+      target >>>= 0; pname >>>= 0;
+      if (target === 0x0de1 && pname !== 0x912f && pname !== 0x82df
+        && ![0x8072, 0x813a, 0x813b, 0x813c, 0x813d, 0x884c, 0x884d].includes(pname))
+        return super.getTexParameter(target, pname);
+      if (target !== 0x0de1 && target !== 0x806f && target !== 0x8c1a) { error(s, INVALID_ENUM); return null; }
+      if (![0x2800, 0x2801, 0x2802, 0x2803, 0x8072, 0x813a, 0x813b, 0x813c, 0x813d, 0x884c, 0x884d, 0x84fe, 0x912f, 0x82df].includes(pname)) { error(s, INVALID_ENUM); return null; }
+      const t = resource(s, this._textureForTarget(target), 'Texture'); if (!t) return null;
+      if (pname === 0x912f) return !!t.immutable;
+      if (pname === 0x82df) return t.immutable ? 1 : 0;
+      return t.parameters?.get(pname) ?? ({ 0x2800: 0x2601, 0x2801: 0x2702, 0x2802: 0x2901, 0x2803: 0x2901, 0x8072: 0x2901, 0x813a: -1000, 0x813b: 1000, 0x813c: 0, 0x813d: 1000, 0x884c: 0, 0x884d: 0x0201, 0x84fe: 1 })[pname];
+    }
+    generateMipmap(target) {
+      const s = context(this); if (!alive(s)) return;
+      target >>>= 0;
+      if (target === 0x0de1) { super.generateMipmap(target); return; }
+      if (target !== 0x806f && target !== 0x8c1a) { error(s, INVALID_ENUM); return; }
+      if (!resource(s, this._textureForTarget(target), 'Texture')) return;
+      invoke(s, command(152, [s.activeTexture, target]));
+    }
+    deleteFramebuffer(framebuffer) {
+      const s = context(this);
+      super.deleteFramebuffer(framebuffer);
+      if (s.readFramebuffer === framebuffer) s.readFramebuffer = null;
+    }
+    createQuery() { return create(this, 'Query', 107); }
+    deleteQuery(query) {
+      const s = context(this);
+      if (remove(this, query, 'Query', 108)) {
+        for (const [target, active] of s.activeQueries) if (active === query) s.activeQueries.delete(target);
+      }
+    }
+    isQuery(query) {
+      const s = context(this); if (!alive(s)) return false;
+      if (objectData(query)?.deleted) return false;
+      const d = resource(s, query, 'Query', false, true);
+      if (!d || d.deleted) return false;
+      return !!intReply(s, command(109, [d.id]));
+    }
+    beginQuery(target, query) {
+      const s = context(this); if (!alive(s)) return;
+      target >>>= 0;
+      if (![0x8c2f, 0x8d6a, 0x8c88].includes(target)) { error(s, INVALID_ENUM); return; }
+      const d = resource(s, query, 'Query'); if (!d) return;
+      if (s.activeQueries.has(target) || [...s.activeQueries.values()].includes(query)) { error(s, INVALID_OPERATION); return; }
+      if (invoke(s, command(110, [target, d.id]))?.ok) s.activeQueries.set(target, query);
+    }
+    endQuery(target) {
+      const s = context(this); if (!alive(s)) return;
+      target >>>= 0;
+      if (![0x8c2f, 0x8d6a, 0x8c88].includes(target)) { error(s, INVALID_ENUM); return; }
+      if (!s.activeQueries.has(target)) { error(s, INVALID_OPERATION); return; }
+      if (invoke(s, command(111, [target]))?.ok) s.activeQueries.delete(target);
+    }
+    getQuery(target, pname) {
+      const s = context(this); if (!alive(s)) return null;
+      target >>>= 0; pname >>>= 0;
+      if (![0x8c2f, 0x8d6a, 0x8c88].includes(target) || pname !== 0x8865) { error(s, INVALID_ENUM); return null; }
+      return s.activeQueries.get(target) || null;
+    }
+    getQueryParameter(query, pname) {
+      const s = context(this); if (!alive(s)) return null;
+      pname >>>= 0;
+      if (pname !== 0x8866 && pname !== 0x8867) { error(s, INVALID_ENUM); return null; }
+      const d = resource(s, query, 'Query'); if (!d) return null;
+      if ([...s.activeQueries.values()].includes(query)) { error(s, INVALID_OPERATION); return null; }
+      const reply = invoke(s, command(112, [d.id, pname]))?.replies[0];
+      if (!reply || reply.length !== 4) return null;
+      const value = new DataView(reply.buffer, reply.byteOffset, 4).getUint32(0, true);
+      return pname === 0x8867 ? !!value : value;
+    }
+    createSampler() { return create(this, 'Sampler', 113); }
+    deleteSampler(sampler) {
+      const s = context(this);
+      if (remove(this, sampler, 'Sampler', 114)) {
+        for (const [unit, bound] of s.samplers) if (bound === sampler) s.samplers.delete(unit);
+      }
+    }
+    isSampler(sampler) {
+      const s = context(this); if (!alive(s)) return false;
+      if (objectData(sampler)?.deleted) return false;
+      const d = resource(s, sampler, 'Sampler', false, true);
+      if (!d || d.deleted) return false;
+      return !!intReply(s, command(115, [d.id]));
+    }
+    bindSampler(unit, sampler) {
+      const s = context(this); if (!alive(s)) return;
+      unit >>>= 0;
+      if (unit >= s.maxTextureUnits) { error(s, INVALID_VALUE); return; }
+      const d = resource(s, sampler, 'Sampler', true); if (d === undefined) return;
+      if (invoke(s, command(116, [unit, d?.id || 0]))?.ok) {
+        if (sampler) s.samplers.set(unit, sampler); else s.samplers.delete(unit);
+      }
+    }
+    _samplerParameter(sampler, pname, value, isFloat) {
+      const s = context(this); if (!alive(s)) return;
+      pname >>>= 0;
+      if (![0x2800, 0x2801, 0x2802, 0x2803, 0x8072, 0x813a, 0x813b, 0x884c, 0x884d].includes(pname)) { error(s, INVALID_ENUM); return; }
+      const d = resource(s, sampler, 'Sampler'); if (!d) return;
+      let word;
+      if (isFloat) {
+        const view = new DataView(new ArrayBuffer(4));
+        view.setFloat32(0, Number(value), true);
+        word = view.getUint32(0, true);
+      } else word = value >>> 0;
+      invoke(s, command(117, [d.id, pname, word, isFloat ? 1 : 0]));
+    }
+    samplerParameteri(sampler, pname, param) { this._samplerParameter(sampler, pname, param, false); }
+    samplerParameterf(sampler, pname, param) { this._samplerParameter(sampler, pname, param, true); }
+    getSamplerParameter(sampler, pname) {
+      const s = context(this); if (!alive(s)) return null;
+      pname >>>= 0;
+      if (![0x2800, 0x2801, 0x2802, 0x2803, 0x8072, 0x813a, 0x813b, 0x884c, 0x884d].includes(pname)) { error(s, INVALID_ENUM); return null; }
+      const d = resource(s, sampler, 'Sampler'); if (!d) return null;
+      const reply = query(s, command(118, [d.id, pname]));
+      if (!reply || reply.length !== 4) return null;
+      const view = new DataView(reply.buffer, reply.byteOffset, 4);
+      return pname === 0x813a || pname === 0x813b ? view.getFloat32(0, true) : view.getInt32(0, true);
+    }
+    fenceSync(condition, flags) {
+      const s = context(this); if (!alive(s)) return null;
+      condition >>>= 0; flags >>>= 0;
+      if (condition !== 0x9117) { error(s, INVALID_ENUM); return null; }
+      if (flags !== 0) { error(s, INVALID_VALUE); return null; }
+      return create(this, 'Sync', 119);
+    }
+    deleteSync(sync) { remove(this, sync, 'Sync', 120); }
+    isSync(sync) {
+      const s = context(this); if (!alive(s)) return false;
+      if (objectData(sync)?.deleted) return false;
+      const d = resource(s, sync, 'Sync', false, true);
+      if (!d || d.deleted) return false;
+      return !!intReply(s, command(121, [d.id]));
+    }
+    clientWaitSync(sync, flags, timeout) {
+      const s = context(this); if (!alive(s)) return 0x911d;
+      flags >>>= 0;
+      if (flags & ~1) { error(s, INVALID_VALUE); return 0x911d; }
+      const d = resource(s, sync, 'Sync'); if (!d) return 0x911d;
+      let value = Number(timeout);
+      if (!Number.isFinite(value) || value < 0) value = 0;
+      const lo = value >= 18446744073709551616 ? 0xffffffff : Math.floor(value % 4294967296);
+      const hi = value >= 18446744073709551616 ? 0xffffffff : Math.floor(value / 4294967296);
+      const reply = query(s, command(122, [d.id, flags, lo, hi]));
+      if (!reply || reply.length !== 4) return 0x911d;
+      return new DataView(reply.buffer, reply.byteOffset, 4).getUint32(0, true);
+    }
+    waitSync(sync, flags, timeout) {
+      const s = context(this); if (!alive(s)) return;
+      flags >>>= 0;
+      if (flags !== 0) { error(s, INVALID_VALUE); return; }
+      if (Number(timeout) < 18446744073709551616 && Number(timeout) !== 0xffffffffffffffff) { error(s, INVALID_VALUE); return; }
+      const d = resource(s, sync, 'Sync'); if (!d) return;
+      invoke(s, command(124, [d.id]));
+    }
+    getSyncParameter(sync, pname) {
+      const s = context(this); if (!alive(s)) return null;
+      pname >>>= 0;
+      if (![0x9112, 0x9113, 0x9114, 0x9115].includes(pname)) { error(s, INVALID_ENUM); return null; }
+      const d = resource(s, sync, 'Sync'); if (!d) return null;
+      return intReply(s, command(123, [d.id, pname]));
+    }
+    _indexedBinding(target, index, buffer, offset, size, ranged) {
+      const s = context(this); if (!alive(s)) return;
+      target >>>= 0; index >>>= 0;
+      if (target !== 0x8a11 && target !== 0x8c8e) { error(s, INVALID_ENUM); return; }
+      const max = target === 0x8a11 ? parameter(s, 0x8a2f) : parameter(s, 0x8c8b);
+      if (max !== null && index >= max) { error(s, INVALID_VALUE); return; }
+      const b = resource(s, buffer, 'Buffer', true); if (b === undefined) return;
+      if (b && b.target && b.target !== target) { error(s, INVALID_OPERATION); return; }
+      offset = signedOffset(offset); size = signedOffset(size);
+      if (ranged && buffer) {
+        if (offset < 0 || size <= 0) { error(s, INVALID_VALUE); return; }
+        const alignment = target === 0x8a11 ? (parameter(s, 0x8a34) || 1) : 4;
+        if (offset % alignment) { error(s, INVALID_VALUE); return; }
+      }
+      const payload = ranged
+        ? command(127, [target, index, b?.id || 0, offset, size])
+        : command(126, [target, index, b?.id || 0]);
+      if (invoke(s, payload)?.ok) {
+        if (b) { b.target = target; b.bound = true; }
+        if (buffer) {
+          s.bufferBindings.set(target, buffer);
+          s.indexedBindings.set(target + ':' + index, { buffer, offset: ranged ? offset : 0, size: ranged ? size : 0 });
+        } else {
+          s.bufferBindings.delete(target);
+          s.indexedBindings.delete(target + ':' + index);
+        }
+      }
+    }
+    bindBufferBase(target, index, buffer) { this._indexedBinding(target, index, buffer, 0, 0, false); }
+    bindBufferRange(target, index, buffer, offset, size) { this._indexedBinding(target, index, buffer, offset, size, true); }
+    getIndexedParameter(target, index) {
+      const s = context(this); if (!alive(s)) return null;
+      target >>>= 0; index >>>= 0;
+      const kinds = { 0x8a28: [0x8a11, 'buffer'], 0x8a29: [0x8a11, 'offset'], 0x8a2a: [0x8a11, 'size'],
+        0x8c8f: [0x8c8e, 'buffer'], 0x8c84: [0x8c8e, 'offset'], 0x8c85: [0x8c8e, 'size'] };
+      const kind = kinds[target];
+      if (!kind) { error(s, INVALID_ENUM); return null; }
+      const max = kind[0] === 0x8a11 ? parameter(s, 0x8a2f) : parameter(s, 0x8c8b);
+      if (max !== null && index >= max) { error(s, INVALID_VALUE); return null; }
+      const entry = s.indexedBindings.get(kind[0] + ':' + index);
+      if (kind[1] === 'buffer') return entry?.buffer || null;
+      return entry ? entry[kind[1]] : 0;
+    }
+    getUniformBlockIndex(program, uniformBlockName) {
+      const s = context(this); if (!alive(s)) return 4294967295;
+      const p = resource(s, program, 'Program'); if (!p) return 4294967295;
+      const name = String(uniformBlockName);
+      if (!nameValid(s, name)) return 4294967295;
+      const reply = invoke(s, named(128, p.id, name))?.replies[0];
+      return reply?.length === 4 ? new DataView(reply.buffer, reply.byteOffset, 4).getUint32(0, true) : 4294967295;
+    }
+    uniformBlockBinding(program, uniformBlockIndex, uniformBlockBinding) {
+      const s = context(this); if (!alive(s)) return;
+      const p = resource(s, program, 'Program'); if (!p) return;
+      uniformBlockIndex >>>= 0; uniformBlockBinding >>>= 0;
+      const blocks = intReply(s, command(64, [p.id, 0x8a36]));
+      if (uniformBlockIndex >= blocks) { error(s, INVALID_VALUE); return; }
+      const max = parameter(s, 0x8a2f);
+      if (max !== null && uniformBlockBinding >= max) { error(s, INVALID_VALUE); return; }
+      invoke(s, command(129, [p.id, uniformBlockIndex, uniformBlockBinding]));
+    }
+    _blockReply(s, payload) {
+      const reply = invoke(s, payload)?.replies[0];
+      if (!reply || reply.length !== 264) return null;
+      const view = new DataView(reply.buffer, reply.byteOffset, 264);
+      const count = view.getUint32(0, true);
+      const values = [];
+      for (let i = 0; i < count; i++) values.push(view.getInt32(4 + i * 4, true));
+      return values;
+    }
+    getActiveUniformBlockParameter(program, uniformBlockIndex, pname) {
+      const s = context(this); if (!alive(s)) return null;
+      pname >>>= 0;
+      if (![0x8a3f, 0x8a40, 0x8a41, 0x8a42, 0x8a43, 0x8a44, 0x8a46].includes(pname)) { error(s, INVALID_ENUM); return null; }
+      const p = resource(s, program, 'Program'); if (!p) return null;
+      uniformBlockIndex >>>= 0;
+      const blocks = intReply(s, command(64, [p.id, 0x8a36]));
+      if (uniformBlockIndex >= blocks) { error(s, INVALID_VALUE); return null; }
+      const values = this._blockReply(s, command(130, [p.id, uniformBlockIndex, pname]));
+      if (!values) return null;
+      if (pname === 0x8a43) return s.owner.uintArray(values.map(value => value >>> 0));
+      if (pname === 0x8a44 || pname === 0x8a46) return !!values[0];
+      return values[0] ?? 0;
+    }
+    getActiveUniformBlockName(program, uniformBlockIndex) {
+      const s = context(this); if (!alive(s)) return null;
+      const p = resource(s, program, 'Program'); if (!p) return null;
+      uniformBlockIndex >>>= 0;
+      const blocks = intReply(s, command(64, [p.id, 0x8a36]));
+      if (uniformBlockIndex >= blocks) { error(s, INVALID_VALUE); return null; }
+      const reply = invoke(s, command(143, [p.id, uniformBlockIndex]))?.replies[0];
+      if (!reply || reply.length !== 264) return null;
+      const length = new DataView(reply.buffer, reply.byteOffset, 4).getUint32(0, true);
+      return decoder.decode(reply.subarray(4, 4 + length));
+    }
+    getUniformIndices(program, uniformNames) {
+      const s = context(this); if (!alive(s)) return null;
+      const p = resource(s, program, 'Program'); if (!p) return null;
+      const names = Array.from(uniformNames, String);
+      if (!names.length || names.length > 64 || names.some(name => !nameValid(s, name))) return null;
+      const parts = [command(131, [p.id, names.length])];
+      for (const name of names) {
+        const text = encoder.encode(name);
+        parts.push(command(0, [text.length]).subarray(1), text);
+      }
+      const values = this._blockReply(s, append(parts));
+      return values ? s.owner.array(values.map(value => value >>> 0)) : null;
+    }
+    getActiveUniforms(program, uniformIndices, pname) {
+      const s = context(this); if (!alive(s)) return null;
+      pname >>>= 0;
+      if (![0x8a37, 0x8a38, 0x8a3a, 0x8a3b, 0x8a3c, 0x8a3d, 0x8a3e].includes(pname)) { error(s, INVALID_ENUM); return null; }
+      const p = resource(s, program, 'Program'); if (!p) return null;
+      const indices = Array.from(uniformIndices, value => value >>> 0);
+      if (!indices.length || indices.length > 64) { error(s, INVALID_VALUE); return null; }
+      const values = this._blockReply(s, command(132, [p.id, pname, indices.length, ...indices]));
+      if (!values) return null;
+      return s.owner.array(pname === 0x8a3e ? values.map(Boolean) : values);
+    }
+    createTransformFeedback() { return create(this, 'TransformFeedback', 133); }
+    deleteTransformFeedback(transformFeedback) {
+      const s = context(this);
+      if (remove(this, transformFeedback, 'TransformFeedback', 134) && s.transformFeedback === transformFeedback)
+        s.transformFeedback = null;
+    }
+    isTransformFeedback(transformFeedback) {
+      const s = context(this); if (!alive(s)) return false;
+      if (objectData(transformFeedback)?.deleted) return false;
+      const d = resource(s, transformFeedback, 'TransformFeedback', false, true);
+      if (!d || d.deleted) return false;
+      return !!intReply(s, command(135, [d.id]));
+    }
+    bindTransformFeedback(target, transformFeedback) {
+      const s = context(this); if (!alive(s)) return;
+      target >>>= 0;
+      if (target !== 0x8e22) { error(s, INVALID_ENUM); return; }
+      if (s.tfActive && !s.tfPaused) { error(s, INVALID_OPERATION); return; }
+      const d = resource(s, transformFeedback, 'TransformFeedback', true); if (d === undefined) return;
+      if (invoke(s, command(136, [d?.id || 0]))?.ok) s.transformFeedback = transformFeedback;
+    }
+    beginTransformFeedback(primitiveMode) {
+      const s = context(this); if (!alive(s)) return;
+      primitiveMode >>>= 0;
+      if (![0, 1, 4].includes(primitiveMode)) { error(s, INVALID_ENUM); return; }
+      if (s.tfActive) { error(s, INVALID_OPERATION); return; }
+      if (invoke(s, command(137, [primitiveMode]))?.ok) { s.tfActive = true; s.tfPaused = false; }
+    }
+    endTransformFeedback() {
+      const s = context(this); if (!alive(s)) return;
+      if (!s.tfActive) { error(s, INVALID_OPERATION); return; }
+      if (invoke(s, command(138))?.ok) { s.tfActive = false; s.tfPaused = false; }
+    }
+    pauseTransformFeedback() {
+      const s = context(this); if (!alive(s)) return;
+      if (!s.tfActive || s.tfPaused) { error(s, INVALID_OPERATION); return; }
+      if (invoke(s, command(139))?.ok) s.tfPaused = true;
+    }
+    resumeTransformFeedback() {
+      const s = context(this); if (!alive(s)) return;
+      if (!s.tfActive || !s.tfPaused) { error(s, INVALID_OPERATION); return; }
+      if (invoke(s, command(140))?.ok) s.tfPaused = false;
+    }
+    transformFeedbackVaryings(program, varyings, bufferMode) {
+      const s = context(this); if (!alive(s)) return;
+      bufferMode >>>= 0;
+      if (bufferMode !== 0x8c8c && bufferMode !== 0x8c8d) { error(s, INVALID_ENUM); return; }
+      const p = resource(s, program, 'Program'); if (!p) return;
+      const names = Array.from(varyings, String);
+      if (names.length > 64 || names.some(name => !nameValid(s, name))) return;
+      const parts = [command(141, [p.id, bufferMode, names.length])];
+      for (const name of names) {
+        const text = encoder.encode(name);
+        parts.push(command(0, [text.length]).subarray(1), text);
+      }
+      invoke(s, append(parts));
+    }
+    getTransformFeedbackVarying(program, index) {
+      const s = context(this); if (!alive(s)) return null;
+      const p = resource(s, program, 'Program'); if (!p) return null;
+      index >>>= 0;
+      const count = intReply(s, command(64, [p.id, 0x8c83]));
+      if (index >= count) { error(s, INVALID_VALUE); return null; }
+      const reply = invoke(s, command(142, [p.id, index]))?.replies[0];
+      if (!reply || reply.length !== 268) return null;
+      const view = new DataView(reply.buffer, reply.byteOffset, 268);
+      const length = view.getUint32(8, true);
+      return s.owner.activeInfo(view.getInt32(0, true), view.getUint32(4, true), decoder.decode(reply.subarray(12, 12 + length)));
+    }
+    getInternalformatParameter(target, internalformat, pname) {
+      const s = context(this); if (!alive(s)) return null;
+      target >>>= 0; pname >>>= 0;
+      if (target !== 0x8d41 || pname !== 0x80a9) { error(s, INVALID_ENUM); return null; }
+      const max = parameter(s, 0x8d57) || 0;
+      const values = [];
+      for (let v = max; v >= 1; v = Math.floor(v / 2)) values.push(v);
+      values.push(0);
+      return s.owner.intArray(values);
+    }
+  }
   function textureUpload(gl, sub, args) {
     const s = context(gl); if (!alive(s)) return;
     const imageOverload = args.length === (sub ? 7 : 6);
@@ -1294,7 +2235,7 @@ const __obscuraCreateWebGL = (() => {
     } else if (sub) [target, level, x, y, width, height, format, type, pixels] = args;
     else [target, level, internalFormat, width, height, border, format, type, pixels] = args;
     target >>>= 0; level |= 0; format >>>= 0; type >>>= 0; x |= 0; y |= 0;
-    if (target !== 0x0de1 || format !== 0x1908 || type !== 0x1401 || !sub && (internalFormat >>> 0) !== format) { error(s, INVALID_ENUM); return; }
+    if (target !== 0x0de1 || format !== 0x1908 || type !== 0x1401 || !sub && (internalFormat >>> 0) !== format && !(s.version === 2 && (internalFormat >>> 0) === 0x8058)) { error(s, INVALID_ENUM); return; }
     if (level !== 0 || !sub && (border | 0) !== 0) { error(s, INVALID_VALUE); return; }
     const t = resource(s, s.textures.get(s.activeTexture), 'Texture'); if (!t) return;
     let image;
@@ -1356,6 +2297,97 @@ const __obscuraCreateWebGL = (() => {
     Object.defineProperty(WebGLRenderingContext.prototype, name, { value, enumerable: true });
   }
   Object.defineProperty(WebGLRenderingContext.prototype, Symbol.toStringTag, { value: 'WebGLRenderingContext', configurable: true });
+  const constants2 = {
+    READ_BUFFER: 0x0c02, UNPACK_ROW_LENGTH: 0x0cf2, UNPACK_SKIP_ROWS: 0x0cf3, UNPACK_SKIP_PIXELS: 0x0cf4,
+    PACK_ROW_LENGTH: 0x0d02, PACK_SKIP_ROWS: 0x0d03, PACK_SKIP_PIXELS: 0x0d04,
+    COLOR: 0x1800, DEPTH: 0x1801, STENCIL: 0x1802, RED: 0x1903,
+    RGB8: 0x8051, RGBA8: 0x8058, RGB10_A2: 0x8059, TEXTURE_BINDING_3D: 0x806a,
+    UNPACK_SKIP_IMAGES: 0x806d, UNPACK_IMAGE_HEIGHT: 0x806e, TEXTURE_3D: 0x806f,
+    TEXTURE_WRAP_R: 0x8072, MAX_3D_TEXTURE_SIZE: 0x8073, UNSIGNED_INT_2_10_10_10_REV: 0x8368,
+    MAX_ELEMENTS_VERTICES: 0x80e8, MAX_ELEMENTS_INDICES: 0x80e9,
+    TEXTURE_MIN_LOD: 0x813a, TEXTURE_MAX_LOD: 0x813b, TEXTURE_BASE_LEVEL: 0x813c, TEXTURE_MAX_LEVEL: 0x813d,
+    MIN: 0x8007, MAX: 0x8008, DEPTH_COMPONENT24: 0x81a6, MAX_TEXTURE_LOD_BIAS: 0x84fd,
+    TEXTURE_COMPARE_MODE: 0x884c, TEXTURE_COMPARE_FUNC: 0x884d, COMPARE_REF_TO_TEXTURE: 0x884e,
+    CURRENT_QUERY: 0x8865, QUERY_RESULT: 0x8866, QUERY_RESULT_AVAILABLE: 0x8867,
+    STREAM_READ: 0x88e1, STREAM_COPY: 0x88e2, STATIC_READ: 0x88e5, STATIC_COPY: 0x88e6,
+    DYNAMIC_READ: 0x88e9, DYNAMIC_COPY: 0x88ea, MAX_DRAW_BUFFERS: 0x8824,
+    MAX_FRAGMENT_UNIFORM_COMPONENTS: 0x8b49, MAX_VERTEX_UNIFORM_COMPONENTS: 0x8b4a,
+    MAX_VARYING_COMPONENTS: 0x8b4b, UNIFORM_BUFFER: 0x8a11, UNIFORM_BUFFER_BINDING: 0x8a28,
+    UNIFORM_BUFFER_START: 0x8a29, UNIFORM_BUFFER_SIZE: 0x8a2a, MAX_VERTEX_UNIFORM_BLOCKS: 0x8a2b,
+    MAX_FRAGMENT_UNIFORM_BLOCKS: 0x8a2d, MAX_COMBINED_UNIFORM_BLOCKS: 0x8a2e,
+    MAX_UNIFORM_BUFFER_BINDINGS: 0x8a2f, MAX_UNIFORM_BLOCK_SIZE: 0x8a30,
+    MAX_COMBINED_VERTEX_UNIFORM_COMPONENTS: 0x8a31, MAX_COMBINED_FRAGMENT_UNIFORM_COMPONENTS: 0x8a33,
+    UNIFORM_BUFFER_OFFSET_ALIGNMENT: 0x8a34, ACTIVE_UNIFORM_BLOCK_MAX_NAME_LENGTH: 0x8a35,
+    ACTIVE_UNIFORM_BLOCKS: 0x8a36, UNIFORM_BLOCK_BINDING: 0x8a3f, UNIFORM_BLOCK_DATA_SIZE: 0x8a40,
+    UNIFORM_TYPE: 0x8a37, UNIFORM_SIZE: 0x8a38, UNIFORM_BLOCK_INDEX: 0x8a3a,
+    UNIFORM_OFFSET: 0x8a3b, UNIFORM_ARRAY_STRIDE: 0x8a3c, UNIFORM_MATRIX_STRIDE: 0x8a3d,
+    UNIFORM_IS_ROW_MAJOR: 0x8a3e,
+    UNIFORM_BLOCK_ACTIVE_UNIFORMS: 0x8a42, UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES: 0x8a43,
+    UNIFORM_BLOCK_REFERENCED_BY_VERTEX_SHADER: 0x8a44, UNIFORM_BLOCK_REFERENCED_BY_FRAGMENT_SHADER: 0x8a46,
+    OBJECT_TYPE: 0x9112, SYNC_CONDITION: 0x9113, SYNC_STATUS: 0x9114, SYNC_FLAGS: 0x9115,
+    SYNC_FENCE: 0x9116, SYNC_GPU_COMMANDS_COMPLETE: 0x9117, UNSIGNALED: 0x9118, SIGNALED: 0x9119,
+    ALREADY_SIGNALED: 0x911a, TIMEOUT_EXPIRED: 0x911b, CONDITION_SATISFIED: 0x911c, WAIT_FAILED: 0x911d,
+    SYNC_FLUSH_COMMANDS_BIT: 1, MAX_SERVER_WAIT_TIMEOUT: 0x9111, TIMEOUT_IGNORED: 0xFFFFFFFFFFFFFFFF,
+    MAX_CLIENT_WAIT_TIMEOUT_WEBGL: 0x9247,
+    VERTEX_ATTRIB_ARRAY_INTEGER: 0x88fd, VERTEX_ATTRIB_ARRAY_DIVISOR: 0x88fe,
+    ANY_SAMPLES_PASSED: 0x8c2f, ANY_SAMPLES_PASSED_CONSERVATIVE: 0x8d6a, SAMPLER_BINDING: 0x8919,
+    RGB10_A2UI: 0x906f, TEXTURE_IMMUTABLE_FORMAT: 0x912f, MAX_ELEMENT_INDEX: 0x8d6b,
+    TEXTURE_IMMUTABLE_LEVELS: 0x82df, MAX_SAMPLES: 0x8d57,
+    HALF_FLOAT: 0x140b, RG: 0x8227, RG_INTEGER: 0x8228, R8: 0x8229, RG8: 0x822b,
+    R16F: 0x822d, R32F: 0x822e, RG16F: 0x822f, RG32F: 0x8230, R8I: 0x8231, R8UI: 0x8232,
+    R16I: 0x8233, R16UI: 0x8234, R32I: 0x8235, R32UI: 0x8236, RG8I: 0x8237, RG8UI: 0x8238,
+    RG16I: 0x8239, RG16UI: 0x823a, RG32I: 0x823b, RG32UI: 0x823c,
+    RGBA32F: 0x8814, RGB32F: 0x8815, RGBA16F: 0x881a, RGB16F: 0x881b,
+    R11F_G11F_B10F: 0x8c3a, RGB9_E5: 0x8c3d, SRGB8: 0x8c41, SRGB8_ALPHA8: 0x8c43,
+    TEXTURE_2D_ARRAY: 0x8c1a, TEXTURE_BINDING_2D_ARRAY: 0x8c1d, MAX_ARRAY_TEXTURE_LAYERS: 0x88ff,
+    TRANSFORM_FEEDBACK_BUFFER_MODE: 0x8c7f, MAX_TRANSFORM_FEEDBACK_SEPARATE_COMPONENTS: 0x8c80,
+    TRANSFORM_FEEDBACK_VARYINGS: 0x8c83, TRANSFORM_FEEDBACK_BUFFER_START: 0x8c84,
+    TRANSFORM_FEEDBACK_BUFFER_SIZE: 0x8c85, TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN: 0x8c88,
+    RASTERIZER_DISCARD: 0x8c89, MAX_TRANSFORM_FEEDBACK_INTERLEAVED_COMPONENTS: 0x8c8a,
+    MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS: 0x8c8b, INTERLEAVED_ATTRIBS: 0x8c8c,
+    SEPARATE_ATTRIBS: 0x8c8d, TRANSFORM_FEEDBACK_BUFFER: 0x8c8e,
+    TRANSFORM_FEEDBACK_BUFFER_BINDING: 0x8c8f, TRANSFORM_FEEDBACK: 0x8e22,
+    TRANSFORM_FEEDBACK_PAUSED: 0x8e23, TRANSFORM_FEEDBACK_ACTIVE: 0x8e24,
+    TRANSFORM_FEEDBACK_BINDING: 0x8e25,
+    COPY_READ_BUFFER: 0x8f36, COPY_WRITE_BUFFER: 0x8f37, COPY_READ_BUFFER_BINDING: 0x8f36,
+    COPY_WRITE_BUFFER_BINDING: 0x8f37, PIXEL_PACK_BUFFER: 0x88eb, PIXEL_UNPACK_BUFFER: 0x88ec,
+    PIXEL_PACK_BUFFER_BINDING: 0x88ed, PIXEL_UNPACK_BUFFER_BINDING: 0x88ec,
+    FRAMEBUFFER_ATTACHMENT_TEXTURE_LAYER: 0x8cd4, FRAMEBUFFER_INCOMPLETE_MULTISAMPLE: 0x8d56,
+    MAX_COLOR_ATTACHMENTS: 0x8cdf, DEPTH_STENCIL_ATTACHMENT: 0x821a,
+    DEPTH24_STENCIL8: 0x88f0, UNSIGNED_INT_24_8: 0x84fa, DEPTH_COMPONENT32F: 0x8cac,
+    DEPTH32F_STENCIL8: 0x8cad, FLOAT_32_UNSIGNED_INT_24_8_REV: 0x8dad,
+    FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING: 0x8210, FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE: 0x8211,
+    FRAMEBUFFER_ATTACHMENT_RED_SIZE: 0x8212, FRAMEBUFFER_ATTACHMENT_GREEN_SIZE: 0x8213,
+    FRAMEBUFFER_ATTACHMENT_BLUE_SIZE: 0x8214, FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE: 0x8215,
+    FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE: 0x8216, FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE: 0x8217,
+    UNSIGNED_NORMALIZED: 0x8c17, DRAW_FRAMEBUFFER_BINDING: 0x8ca6, READ_FRAMEBUFFER: 0x8ca8,
+    DRAW_FRAMEBUFFER: 0x8ca9, READ_FRAMEBUFFER_BINDING: 0x8caa, RENDERBUFFER_SAMPLES: 0x8cab,
+    SAMPLER_3D: 0x8b5f, SAMPLER_2D_SHADOW: 0x8b62, SAMPLER_2D_ARRAY: 0x8dc1,
+    SAMPLER_2D_ARRAY_SHADOW: 0x8dc4, SAMPLER_CUBE_SHADOW: 0x8dc5, INT_SAMPLER_2D: 0x8dca,
+    INT_SAMPLER_3D: 0x8dcb, INT_SAMPLER_CUBE: 0x8dcc, INT_SAMPLER_2D_ARRAY: 0x8dcf,
+    UNSIGNED_INT_SAMPLER_2D: 0x8dd2, UNSIGNED_INT_SAMPLER_3D: 0x8dd3,
+    UNSIGNED_INT_SAMPLER_CUBE: 0x8dd4, UNSIGNED_INT_SAMPLER_2D_ARRAY: 0x8dd7,
+    FLOAT_MAT2x3: 0x8b65, FLOAT_MAT2x4: 0x8b66, FLOAT_MAT3x2: 0x8b67, FLOAT_MAT3x4: 0x8b68,
+    FLOAT_MAT4x2: 0x8b69, FLOAT_MAT4x3: 0x8b6a, UNSIGNED_INT_VEC2: 0x8dc6,
+    UNSIGNED_INT_VEC3: 0x8dc7, UNSIGNED_INT_VEC4: 0x8dc8,
+    MAX_PROGRAM_TEXEL_OFFSET: 0x8905, MIN_PROGRAM_TEXEL_OFFSET: 0x8904,
+    MAX_FRAGMENT_INPUT_COMPONENTS: 0x9125, MAX_VERTEX_OUTPUT_COMPONENTS: 0x9122,
+    VERTEX_ARRAY_BINDING: 0x85b5, INVALID_INDEX: 4294967295,
+  };
+  for (let i = 0; i < 16; i++) {
+    constants2['DRAW_BUFFER' + i] = 0x8825 + i;
+    constants2['COLOR_ATTACHMENT' + i] = 0x8ce0 + i;
+  }
+  for (const [name, value] of Object.entries(constants)) {
+    Object.defineProperty(WebGL2RenderingContext, name, { value, enumerable: true });
+    Object.defineProperty(WebGL2RenderingContext.prototype, name, { value, enumerable: true });
+  }
+  for (const [name, value] of Object.entries(constants2)) {
+    Object.defineProperty(WebGL2RenderingContext, name, { value, enumerable: true });
+    Object.defineProperty(WebGL2RenderingContext.prototype, name, { value, enumerable: true });
+  }
+  Object.defineProperty(WebGL2RenderingContext.prototype, Symbol.toStringTag, { value: 'WebGL2RenderingContext', configurable: true });
+  globalThis.WebGL2RenderingContext = WebGL2RenderingContext;
   Object.defineProperty(WebGLActiveInfo.prototype, Symbol.toStringTag, { value: 'WebGLActiveInfo', configurable: true });
   Object.defineProperty(WebGLShaderPrecisionFormat.prototype, Symbol.toStringTag, { value: 'WebGLShaderPrecisionFormat', configurable: true });
   globalThis.WebGLContextEvent = WebGLContextEvent;
@@ -1384,6 +2416,9 @@ const __obscuraCreateWebGL = (() => {
     install(WebGLRenderingContext.prototype,
       Object.getOwnPropertyNames(WebGLRenderingContext.prototype).filter(name => name !== 'constructor' && !name.startsWith('_')),
       { texImage2D: 6, texSubImage2D: 7 });
+    install(WebGL2RenderingContext.prototype,
+      Object.getOwnPropertyNames(WebGL2RenderingContext.prototype).filter(name => name !== 'constructor' && !name.startsWith('_')),
+      {});
     install(HTMLCanvasElement.prototype, ['getContext', 'toDataURL', 'toBlob', 'width', 'height'],
       { getContext: 1, toDataURL: 0, toBlob: 1 });
   };
@@ -1405,10 +2440,15 @@ const __obscuraCreateWebGL = (() => {
       });
     }
   };
-  return function __obscuraCreateWebGL(canvas, options) {
+  return function __obscuraCreateWebGL(canvas, options, version) {
     if (typeof ops.op_native_webgl_create !== 'function') return null;
+    version = version === 2 ? 2 : 1;
+    if (version === 2 && typeof _identityValue === 'function' && _identityValue('webgl2') === false) {
+      const event = new WebGLContextEvent('webglcontextcreationerror', { statusMessage: 'WebGL 2 is not available' });
+      canvas.dispatchEvent(event); return null;
+    }
     if (options != null && typeof options !== 'object' && typeof options !== 'function') throw new TypeError('WebGL context attributes must be an object');
-    const attributes = {};
+    const attributes = { version };
     for (const name of ['alpha', 'depth', 'stencil', 'antialias', 'premultipliedAlpha', 'preserveDrawingBuffer', 'failIfMajorPerformanceCaveat', 'desynchronized']) {
       const value = options?.[name];
       if (value !== undefined) attributes[name] = !!value;
@@ -1416,20 +2456,23 @@ const __obscuraCreateWebGL = (() => {
     const powerPreference = options?.powerPreference;
     if (powerPreference !== undefined) attributes.powerPreference = String(powerPreference);
     let created;
-    try { created = ops.op_native_webgl_create(canvas._nid, _realmFrameId, JSON.stringify(attributes)); }
+    try { created = ops.op_native_webgl_create(canvasNid(canvas), _realmFrameId, JSON.stringify(attributes)); }
     catch (_) { return null; }
     if (!created?.ok) {
       const event = new WebGLContextEvent('webglcontextcreationerror', { statusMessage: created?.message || 'Native graphics unavailable' });
       canvas.dispatchEvent(event); return null;
     }
-    const state = { __proto__: recordPrototype, canvas, frameId: _realmFrameId, owner, attributes: created.attributes, lost: false, lossError: false, errors: new Set(), next: { __proto__: recordPrototype },
-      arrayBuffer: null, elementBuffer: null, program: null, framebuffer: null, renderbuffer: null,
+    const state = { __proto__: recordPrototype, canvas, frameId: _realmFrameId, owner, attributes: created.attributes, version, lost: false, lossError: false, errors: new Set(), next: { __proto__: recordPrototype },
+      arrayBuffer: null, elementBuffer: null, program: null, framebuffer: null, readFramebuffer: null, readBuffer: null, renderbuffer: null,
       textures: new Map(), activeTexture: 0, attributesState: new Map(), enabledAttributes: new Set(),
+      samplers: new Map(), activeQueries: new Map(), bufferBindings: new Map(), indexedBindings: new Map(),
+      textures3d: new Map(), texturesArray: new Map(),
+      transformFeedback: null, tfActive: false, tfPaused: false,
       unpackFlip: false, unpackPremultiply: false, unpackColorSpace: 0x9244, packAlignment: 4, unpackAlignment: 4,
-      presentQueued: false, debugRendererInfo: null };
+      presentQueued: false, debugRendererInfo: null, extensions: null, vertexArray: null, drawBuffers: null };
     state.maxAttributes = parameter(state, 0x8869);
     state.maxTextureUnits = parameter(state, 0x8b4d);
     if (!state.maxAttributes || !state.maxTextureUnits || state.lost) { lose(state); return null; }
-    return new WebGLRenderingContext(token, state);
+    return version === 2 ? new WebGL2RenderingContext(token, state) : new WebGLRenderingContext(token, state);
   };
 })();

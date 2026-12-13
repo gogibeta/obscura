@@ -73,6 +73,7 @@ pub(crate) struct Context {
     pub(crate) get_proc: unsafe extern "C" fn(*const c_char) -> *const c_void,
     pub(crate) version: String,
     pub(crate) renderer: String,
+    pub(crate) webgl_version: u32,
     config: Handle,
     create_surface: unsafe extern "C" fn(Handle, Handle, *const i32) -> Handle,
     query_api: QueryApi,
@@ -95,6 +96,12 @@ pub(crate) struct Context {
     program_api: ProgramApi,
     current_program: u32,
     buffers: HashMap<u32, Buffer>,
+    vertex_arrays: HashMap<u32, u32>,
+    queries: HashMap<u32, u32>,
+    samplers: HashMap<u32, u32>,
+    syncs: HashMap<u32, usize>,
+    transform_feedbacks: HashMap<u32, u32>,
+    object_api: ObjectApi,
     buffer_bytes: usize,
     last_buffer_id: u32,
     vertex_api: VertexApi,
@@ -102,6 +109,8 @@ pub(crate) struct Context {
     texture_bytes: usize,
     last_texture_id: u32,
     texture_units: Vec<u32>,
+    texture_units_3d: Vec<u32>,
+    texture_units_array: Vec<u32>,
     texture_api: TextureApi,
     framebuffers: HashMap<u32, Framebuffer>,
     current_framebuffer: u32,
@@ -130,6 +139,8 @@ struct ImageStorage {
     attachments: usize,
     deleted: bool,
     extent: [u32; 2],
+    depth: u32,
+    target: u32,
     format: u32,
     mip_levels: Option<Box<[u32; 12]>>,
 }
@@ -141,7 +152,7 @@ enum ColorAttachment {
 }
 struct Framebuffer {
     native: u32,
-    color: ColorAttachment,
+    colors: [ColorAttachment; 8],
     depth: u32,
     stencil: u32,
     depth_stencil: u32,
@@ -153,6 +164,7 @@ struct DepthApi {
     delete: unsafe extern "C" fn(i32, *const u32),
     bind: unsafe extern "C" fn(u32, u32),
     storage: unsafe extern "C" fn(u32, u32, i32, i32),
+    storage_multisample: Option<unsafe extern "C" fn(u32, i32, u32, i32, i32)>,
     function: unsafe extern "C" fn(u32),
     mask: unsafe extern "C" fn(u8),
     clear: unsafe extern "C" fn(f32),
@@ -176,6 +188,7 @@ struct FramebufferApi {
     texture: unsafe extern "C" fn(u32, u32, u32, u32, i32),
     status: unsafe extern "C" fn(u32) -> u32,
     renderbuffer: unsafe extern "C" fn(u32, u32, u32, u32),
+    texture_layer: Option<unsafe extern "C" fn(u32, u32, u32, i32, i32)>,
 }
 
 struct TextureApi {
@@ -186,7 +199,16 @@ struct TextureApi {
     image: unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void),
     sub_image: unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void),
     parameter: unsafe extern "C" fn(u32, u32, i32),
+    parameterf: unsafe extern "C" fn(u32, u32, f32),
     generate_mipmap: unsafe extern "C" fn(u32),
+    compressed_image: unsafe extern "C" fn(u32, i32, u32, i32, i32, i32, i32, *const c_void),
+    compressed_sub_image:
+        unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, u32, i32, *const c_void),
+    image_3d: Option<unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, i32, u32, u32, *const c_void)>,
+    sub_image_3d:
+        Option<unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, i32, i32, u32, u32, *const c_void)>,
+    storage_2d: Option<unsafe extern "C" fn(u32, i32, u32, i32, i32)>,
+    storage_3d: Option<unsafe extern "C" fn(u32, i32, u32, i32, i32, i32)>,
 }
 
 struct Shader {
@@ -218,7 +240,59 @@ struct VertexApi {
     disable: unsafe extern "C" fn(u32),
     draw: unsafe extern "C" fn(u32, i32, i32),
     draw_elements: unsafe extern "C" fn(u32, i32, u32, *const c_void),
+    draw_instanced: unsafe extern "C" fn(u32, i32, i32, i32),
+    draw_elements_instanced: unsafe extern "C" fn(u32, i32, u32, *const c_void, i32),
+    divisor: unsafe extern "C" fn(u32, u32),
+    create_vao: unsafe extern "C" fn(i32, *mut u32),
+    delete_vao: unsafe extern "C" fn(i32, *const u32),
+    bind_vao: unsafe extern "C" fn(u32),
+    is_vao: unsafe extern "C" fn(u32) -> u8,
+    draw_buffers: unsafe extern "C" fn(i32, *const u32),
     viewport: unsafe extern "C" fn(i32, i32, i32, i32),
+    i_pointer: Option<unsafe extern "C" fn(u32, i32, u32, i32, *const c_void)>,
+    blit: Option<unsafe extern "C" fn(i32, i32, i32, i32, i32, i32, i32, i32, u32, u32)>,
+    read_buffer: Option<unsafe extern "C" fn(u32)>,
+}
+struct ObjectApi {
+    gen_queries: Option<unsafe extern "C" fn(i32, *mut u32)>,
+    delete_queries: Option<unsafe extern "C" fn(i32, *const u32)>,
+    is_query: Option<unsafe extern "C" fn(u32) -> u8>,
+    begin_query: Option<unsafe extern "C" fn(u32, u32)>,
+    end_query: Option<unsafe extern "C" fn(u32)>,
+    query_object: Option<unsafe extern "C" fn(u32, u32, *mut u32)>,
+    gen_samplers: Option<unsafe extern "C" fn(i32, *mut u32)>,
+    delete_samplers: Option<unsafe extern "C" fn(i32, *const u32)>,
+    is_sampler: Option<unsafe extern "C" fn(u32) -> u8>,
+    bind_sampler: Option<unsafe extern "C" fn(u32, u32)>,
+    sampler_parameteri: Option<unsafe extern "C" fn(u32, u32, i32)>,
+    sampler_parameterf: Option<unsafe extern "C" fn(u32, u32, f32)>,
+    sampler_parameteriv: Option<unsafe extern "C" fn(u32, u32, *mut i32)>,
+    sampler_parameterfv: Option<unsafe extern "C" fn(u32, u32, *mut f32)>,
+    fence_sync: Option<unsafe extern "C" fn(u32, u32) -> *mut c_void>,
+    delete_sync: Option<unsafe extern "C" fn(*mut c_void)>,
+    is_sync: Option<unsafe extern "C" fn(*mut c_void) -> u8>,
+    client_wait_sync: Option<unsafe extern "C" fn(*mut c_void, u32, u64) -> u32>,
+    wait_sync: Option<unsafe extern "C" fn(*mut c_void, u32, u64)>,
+    synciv: Option<unsafe extern "C" fn(*mut c_void, u32, i32, *mut i32, *mut i32)>,
+    bind_buffer_base: Option<unsafe extern "C" fn(u32, u32, u32)>,
+    bind_buffer_range: Option<unsafe extern "C" fn(u32, u32, u32, isize, isize)>,
+    uniform_block_index: Option<unsafe extern "C" fn(u32, *const c_char) -> u32>,
+    uniform_block_binding: Option<unsafe extern "C" fn(u32, u32, u32)>,
+    active_uniform_blockiv: Option<unsafe extern "C" fn(u32, u32, u32, *mut i32)>,
+    uniform_indices: Option<unsafe extern "C" fn(u32, i32, *const *const c_char, *mut u32)>,
+    active_uniformsiv: Option<unsafe extern "C" fn(u32, i32, *const u32, u32, *mut i32)>,
+    gen_transform_feedbacks: Option<unsafe extern "C" fn(i32, *mut u32)>,
+    delete_transform_feedbacks: Option<unsafe extern "C" fn(i32, *const u32)>,
+    is_transform_feedback: Option<unsafe extern "C" fn(u32) -> u8>,
+    bind_transform_feedback: Option<unsafe extern "C" fn(u32, u32)>,
+    begin_transform_feedback: Option<unsafe extern "C" fn(u32)>,
+    end_transform_feedback: Option<unsafe extern "C" fn()>,
+    pause_transform_feedback: Option<unsafe extern "C" fn()>,
+    resume_transform_feedback: Option<unsafe extern "C" fn()>,
+    transform_feedback_varyings: Option<unsafe extern "C" fn(u32, i32, *const *const c_char, u32)>,
+    transform_feedback_varying:
+        Option<unsafe extern "C" fn(u32, u32, i32, *mut i32, *mut i32, *mut u32, *mut c_char)>,
+    uniform_block_name: Option<unsafe extern "C" fn(u32, u32, i32, *mut i32, *mut c_char)>,
 }
 struct ProgramApi {
     create: unsafe extern "C" fn() -> u32,
@@ -251,6 +325,7 @@ struct QueryApi {
     stencil_mask: unsafe extern "C" fn(u32, u32),
     stencil_func: unsafe extern "C" fn(u32, u32, i32, u32),
     stencil_op: unsafe extern "C" fn(u32, u32, u32, u32),
+    request_extension: unsafe extern "C" fn(*const c_char),
 }
 
 struct ShaderApi {
@@ -273,10 +348,11 @@ impl Context {
         alpha: bool,
         depth: bool,
     ) -> Result<Self> {
-        Self::new_with_stencil(directory, width, height, alpha, depth, false)
+        Self::new_with_stencil(directory, width, height, alpha, depth, false, 1)
     }
     pub(crate) fn new_with_stencil(
         directory: &Path, width: u32, height: u32, alpha: bool, depth: bool, stencil: bool,
+        version: u32,
     ) -> Result<Self> {
         ensure!(
             width > 0 && height > 0 && width <= 4096 && height <= 4096,
@@ -323,7 +399,7 @@ impl Context {
         std::env::remove_var("VK_INSTANCE_LAYERS");
         std::env::set_var("VK_LOADER_LAYERS_DISABLE", "~all~");
 
-        unsafe { Self::initialize(&directory, width, height, byte_len, lease, obscura_webgl::WebGlAttributes { alpha, depth, stencil }) }
+        unsafe { Self::initialize(&directory, width, height, byte_len, lease, obscura_webgl::WebGlAttributes { alpha, depth, stencil, version }) }
     }
 
     unsafe fn initialize(
@@ -334,7 +410,7 @@ impl Context {
         lease: Lease,
         attributes: obscura_webgl::WebGlAttributes,
     ) -> Result<Self> {
-        let obscura_webgl::WebGlAttributes { alpha, depth, stencil } = attributes;
+        let obscura_webgl::WebGlAttributes { alpha, depth, stencil, version: webgl_version } = attributes;
         let stencil_only = stencil && !depth;
         let surface_stencil = stencil && depth;
         let _vulkan =
@@ -432,7 +508,7 @@ impl Context {
             0x3033,
             1,
             0x3040,
-            4,
+            if webgl_version == 2 { 0x40 } else { 4 },
             0x3021,
             8,
             0x3024,
@@ -512,10 +588,10 @@ impl Context {
             "eglCreateContext",
             unsafe extern "C" fn(Handle, Handle, Handle, *const i32) -> Handle
         );
-        // ES2, WebGL validation, initialized resources, no client arrays or version upgrade, robust access.
+        // ES2 or ES3, WebGL validation, initialized resources, no client arrays or version upgrade, robust access.
         let context_attributes = [
             0x3098,
-            2,
+            if webgl_version == 2 { 3 } else { 2 },
             0x33ac,
             1,
             ROBUST_INIT,
@@ -595,7 +671,7 @@ impl Context {
         let version = CStr::from_ptr(version).to_str()?;
         let renderer = CStr::from_ptr(renderer).to_str()?;
         ensure!(
-            version.starts_with("OpenGL ES 2.0 "),
+            version.starts_with(if webgl_version == 2 { "OpenGL ES 3.0 " } else { "OpenGL ES 2.0 " }),
             "unexpected GL version: {version}"
         );
         ensure!(
@@ -676,7 +752,105 @@ impl Context {
                 "glDrawElements",
                 unsafe extern "C" fn(u32, i32, u32, *const c_void)
             ),
+            draw_instanced: if webgl_version == 2 {
+                proc!("glDrawArraysInstanced", unsafe extern "C" fn(u32, i32, i32, i32))
+            } else {
+                proc!("glDrawArraysInstancedANGLE", unsafe extern "C" fn(u32, i32, i32, i32))
+            },
+            draw_elements_instanced: if webgl_version == 2 {
+                proc!("glDrawElementsInstanced", unsafe extern "C" fn(u32, i32, u32, *const c_void, i32))
+            } else {
+                proc!("glDrawElementsInstancedANGLE", unsafe extern "C" fn(u32, i32, u32, *const c_void, i32))
+            },
+            divisor: if webgl_version == 2 {
+                proc!("glVertexAttribDivisor", unsafe extern "C" fn(u32, u32))
+            } else {
+                proc!("glVertexAttribDivisorANGLE", unsafe extern "C" fn(u32, u32))
+            },
+            create_vao: if webgl_version == 2 {
+                proc!("glGenVertexArrays", unsafe extern "C" fn(i32, *mut u32))
+            } else {
+                proc!("glGenVertexArraysOES", unsafe extern "C" fn(i32, *mut u32))
+            },
+            delete_vao: if webgl_version == 2 {
+                proc!("glDeleteVertexArrays", unsafe extern "C" fn(i32, *const u32))
+            } else {
+                proc!("glDeleteVertexArraysOES", unsafe extern "C" fn(i32, *const u32))
+            },
+            bind_vao: if webgl_version == 2 {
+                proc!("glBindVertexArray", unsafe extern "C" fn(u32))
+            } else {
+                proc!("glBindVertexArrayOES", unsafe extern "C" fn(u32))
+            },
+            is_vao: if webgl_version == 2 {
+                proc!("glIsVertexArray", unsafe extern "C" fn(u32) -> u8)
+            } else {
+                proc!("glIsVertexArrayOES", unsafe extern "C" fn(u32) -> u8)
+            },
+            draw_buffers: if webgl_version == 2 {
+                proc!("glDrawBuffers", unsafe extern "C" fn(i32, *const u32))
+            } else {
+                proc!("glDrawBuffersEXT", unsafe extern "C" fn(i32, *const u32))
+            },
             viewport: proc!("glViewport", unsafe extern "C" fn(i32, i32, i32, i32)),
+            i_pointer: {
+                let address = get_proc(b"glVertexAttribIPointer\0".as_ptr().cast());
+                if address.is_null() { None } else { Some(std::mem::transmute::<*const c_void, unsafe extern "C" fn(u32, i32, u32, i32, *const c_void)>(address)) }
+            },
+            blit: {
+                let address = get_proc(b"glBlitFramebuffer\0".as_ptr().cast());
+                if address.is_null() { None } else { Some(std::mem::transmute::<*const c_void, unsafe extern "C" fn(i32, i32, i32, i32, i32, i32, i32, i32, u32, u32)>(address)) }
+            },
+            read_buffer: {
+                let address = get_proc(b"glReadBuffer\0".as_ptr().cast());
+                if address.is_null() { None } else { Some(std::mem::transmute::<*const c_void, unsafe extern "C" fn(u32)>(address)) }
+            },
+        };
+        macro_rules! optional_proc {
+            ($name:literal, $kind:ty) => {{
+                let address = get_proc(concat!($name, "\0").as_ptr().cast());
+                if address.is_null() { None } else { Some(std::mem::transmute::<*const c_void, $kind>(address)) }
+            }};
+        }
+        let object_api = ObjectApi {
+            gen_queries: optional_proc!("glGenQueries", unsafe extern "C" fn(i32, *mut u32)),
+            delete_queries: optional_proc!("glDeleteQueries", unsafe extern "C" fn(i32, *const u32)),
+            is_query: optional_proc!("glIsQuery", unsafe extern "C" fn(u32) -> u8),
+            begin_query: optional_proc!("glBeginQuery", unsafe extern "C" fn(u32, u32)),
+            end_query: optional_proc!("glEndQuery", unsafe extern "C" fn(u32)),
+            query_object: optional_proc!("glGetQueryObjectuiv", unsafe extern "C" fn(u32, u32, *mut u32)),
+            gen_samplers: optional_proc!("glGenSamplers", unsafe extern "C" fn(i32, *mut u32)),
+            delete_samplers: optional_proc!("glDeleteSamplers", unsafe extern "C" fn(i32, *const u32)),
+            is_sampler: optional_proc!("glIsSampler", unsafe extern "C" fn(u32) -> u8),
+            bind_sampler: optional_proc!("glBindSampler", unsafe extern "C" fn(u32, u32)),
+            sampler_parameteri: optional_proc!("glSamplerParameteri", unsafe extern "C" fn(u32, u32, i32)),
+            sampler_parameterf: optional_proc!("glSamplerParameterf", unsafe extern "C" fn(u32, u32, f32)),
+            sampler_parameteriv: optional_proc!("glGetSamplerParameteriv", unsafe extern "C" fn(u32, u32, *mut i32)),
+            sampler_parameterfv: optional_proc!("glGetSamplerParameterfv", unsafe extern "C" fn(u32, u32, *mut f32)),
+            fence_sync: optional_proc!("glFenceSync", unsafe extern "C" fn(u32, u32) -> *mut c_void),
+            delete_sync: optional_proc!("glDeleteSync", unsafe extern "C" fn(*mut c_void)),
+            is_sync: optional_proc!("glIsSync", unsafe extern "C" fn(*mut c_void) -> u8),
+            client_wait_sync: optional_proc!("glClientWaitSync", unsafe extern "C" fn(*mut c_void, u32, u64) -> u32),
+            wait_sync: optional_proc!("glWaitSync", unsafe extern "C" fn(*mut c_void, u32, u64)),
+            synciv: optional_proc!("glGetSynciv", unsafe extern "C" fn(*mut c_void, u32, i32, *mut i32, *mut i32)),
+            bind_buffer_base: optional_proc!("glBindBufferBase", unsafe extern "C" fn(u32, u32, u32)),
+            bind_buffer_range: optional_proc!("glBindBufferRange", unsafe extern "C" fn(u32, u32, u32, isize, isize)),
+            uniform_block_index: optional_proc!("glGetUniformBlockIndex", unsafe extern "C" fn(u32, *const c_char) -> u32),
+            uniform_block_binding: optional_proc!("glUniformBlockBinding", unsafe extern "C" fn(u32, u32, u32)),
+            active_uniform_blockiv: optional_proc!("glGetActiveUniformBlockiv", unsafe extern "C" fn(u32, u32, u32, *mut i32)),
+            uniform_indices: optional_proc!("glGetUniformIndices", unsafe extern "C" fn(u32, i32, *const *const c_char, *mut u32)),
+            active_uniformsiv: optional_proc!("glGetActiveUniformsiv", unsafe extern "C" fn(u32, i32, *const u32, u32, *mut i32)),
+            gen_transform_feedbacks: optional_proc!("glGenTransformFeedbacks", unsafe extern "C" fn(i32, *mut u32)),
+            delete_transform_feedbacks: optional_proc!("glDeleteTransformFeedbacks", unsafe extern "C" fn(i32, *const u32)),
+            is_transform_feedback: optional_proc!("glIsTransformFeedback", unsafe extern "C" fn(u32) -> u8),
+            bind_transform_feedback: optional_proc!("glBindTransformFeedback", unsafe extern "C" fn(u32, u32)),
+            begin_transform_feedback: optional_proc!("glBeginTransformFeedback", unsafe extern "C" fn(u32)),
+            end_transform_feedback: optional_proc!("glEndTransformFeedback", unsafe extern "C" fn()),
+            pause_transform_feedback: optional_proc!("glPauseTransformFeedback", unsafe extern "C" fn()),
+            resume_transform_feedback: optional_proc!("glResumeTransformFeedback", unsafe extern "C" fn()),
+            transform_feedback_varyings: optional_proc!("glTransformFeedbackVaryings", unsafe extern "C" fn(u32, i32, *const *const c_char, u32)),
+            transform_feedback_varying: optional_proc!("glGetTransformFeedbackVarying", unsafe extern "C" fn(u32, u32, i32, *mut i32, *mut i32, *mut u32, *mut c_char)),
+            uniform_block_name: optional_proc!("glGetActiveUniformBlockName", unsafe extern "C" fn(u32, u32, i32, *mut i32, *mut c_char)),
         };
         let texture_api = TextureApi {
             create: proc!("glGenTextures", unsafe extern "C" fn(i32, *mut u32)),
@@ -692,7 +866,32 @@ impl Context {
                 unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void)
             ),
             parameter: proc!("glTexParameteri", unsafe extern "C" fn(u32, u32, i32)),
+            parameterf: proc!("glTexParameterf", unsafe extern "C" fn(u32, u32, f32)),
             generate_mipmap: proc!("glGenerateMipmap", unsafe extern "C" fn(u32)),
+            compressed_image: proc!(
+                "glCompressedTexImage2D",
+                unsafe extern "C" fn(u32, i32, u32, i32, i32, i32, i32, *const c_void)
+            ),
+            compressed_sub_image: proc!(
+                "glCompressedTexSubImage2D",
+                unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, u32, i32, *const c_void)
+            ),
+            image_3d: {
+                let address = get_proc(b"glTexImage3D\0".as_ptr().cast());
+                if address.is_null() { None } else { Some(std::mem::transmute::<*const c_void, unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, i32, u32, u32, *const c_void)>(address)) }
+            },
+            sub_image_3d: {
+                let address = get_proc(b"glTexSubImage3D\0".as_ptr().cast());
+                if address.is_null() { None } else { Some(std::mem::transmute::<*const c_void, unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, i32, i32, u32, u32, *const c_void)>(address)) }
+            },
+            storage_2d: {
+                let address = get_proc(b"glTexStorage2D\0".as_ptr().cast());
+                if address.is_null() { None } else { Some(std::mem::transmute::<*const c_void, unsafe extern "C" fn(u32, i32, u32, i32, i32)>(address)) }
+            },
+            storage_3d: {
+                let address = get_proc(b"glTexStorage3D\0".as_ptr().cast());
+                if address.is_null() { None } else { Some(std::mem::transmute::<*const c_void, unsafe extern "C" fn(u32, i32, u32, i32, i32, i32)>(address)) }
+            },
         };
         let framebuffer_api = FramebufferApi {
             attachment_parameter: proc!(
@@ -714,6 +913,10 @@ impl Context {
                 "glFramebufferRenderbuffer",
                 unsafe extern "C" fn(u32, u32, u32, u32)
             ),
+            texture_layer: {
+                let address = get_proc(b"glFramebufferTextureLayer\0".as_ptr().cast());
+                if address.is_null() { None } else { Some(std::mem::transmute::<*const c_void, unsafe extern "C" fn(u32, u32, u32, i32, i32)>(address)) }
+            },
         };
         let depth_api = DepthApi {
             parameter: proc!("glGetRenderbufferParameteriv", unsafe extern "C" fn(u32, u32, *mut i32)),
@@ -727,6 +930,10 @@ impl Context {
                 "glRenderbufferStorage",
                 unsafe extern "C" fn(u32, u32, i32, i32)
             ),
+            storage_multisample: {
+                let address = get_proc(b"glRenderbufferStorageMultisample\0".as_ptr().cast());
+                if address.is_null() { None } else { Some(std::mem::transmute::<*const c_void, unsafe extern "C" fn(u32, i32, u32, i32, i32)>(address)) }
+            },
             function: proc!("glDepthFunc", unsafe extern "C" fn(u32)),
             mask: proc!("glDepthMask", unsafe extern "C" fn(u8)),
             clear: proc!("glClearDepthf", unsafe extern "C" fn(f32)),
@@ -757,6 +964,7 @@ impl Context {
             get_proc,
             version: version.to_owned(),
             renderer: renderer.to_owned(),
+            webgl_version,
             width,
             height,
             byte_len,
@@ -773,6 +981,12 @@ impl Context {
             program_api,
             current_program: 0,
             buffers: HashMap::new(),
+            vertex_arrays: HashMap::new(),
+            queries: HashMap::new(),
+            samplers: HashMap::new(),
+            syncs: HashMap::new(),
+            transform_feedbacks: HashMap::new(),
+            object_api,
             buffer_bytes: 0,
             last_buffer_id: 0,
             vertex_api,
@@ -780,6 +994,8 @@ impl Context {
             texture_bytes: 0,
             last_texture_id: 0,
             texture_units: vec![0; units as usize],
+            texture_units_3d: vec![0; units as usize],
+            texture_units_array: vec![0; units as usize],
             texture_api,
             framebuffers: HashMap::new(),
             current_framebuffer: 0,
@@ -836,6 +1052,10 @@ impl Context {
                     proc!("glUniform4iv", unsafe extern "C" fn(i32, i32, *const i32)),
                 ],
                 clear_stencil: proc!("glClearStencil", unsafe extern "C" fn(i32)),
+                request_extension: proc!(
+                    "glRequestExtensionANGLE",
+                    unsafe extern "C" fn(*const c_char)
+                ),
                 stencil_mask: proc!("glStencilMaskSeparate", unsafe extern "C" fn(u32, u32)),
                 stencil_func: proc!("glStencilFuncSeparate", unsafe extern "C" fn(u32, u32, i32, u32)),
                 stencil_op: proc!("glStencilOpSeparate", unsafe extern "C" fn(u32, u32, u32, u32)),
@@ -1316,7 +1536,7 @@ impl Context {
 
     pub(crate) fn buffer_sub_data(&mut self, id: u32, target: u32, offset: u32, data: &[u8]) -> Result<()> {
         ensure!(data.len() <= obscura_webgl::protocol::MAX_BUFFER_BYTES, "buffer upload too large");
-        if !matches!(target, 0x8892 | 0x8893) {
+        if !matches!(target, 0x8892 | 0x8893 | 0x8a11 | 0x8c8e | 0x8f36 | 0x8f37 | 0x88eb | 0x88ec) {
             return Err(GlError(0x0500).into());
         }
         let buffer = self.buffers.get(&id).context("unknown buffer handle")?;
@@ -1387,6 +1607,39 @@ impl Context {
         self.check_error()
     }
 
+    pub(crate) fn vertex_attrib_i_pointer(
+        &mut self, index: u32, buffer: u32, size: u32, kind: u32, stride: u32, offset: u32,
+    ) -> Result<()> {
+        if self.webgl_version != 2 {
+            return Err(GlError(0x0502).into());
+        }
+        let component_bytes = match kind {
+            0x1400 | 0x1401 => 1,
+            0x1402 | 0x1403 => 2,
+            0x1404 | 0x1405 => 4,
+            _ => return Err(GlError(0x0500).into()),
+        };
+        if !(1..=4).contains(&size) || stride > 255 {
+            return Err(GlError(0x0501).into());
+        }
+        if offset > i32::MAX as u32 || !stride.is_multiple_of(component_bytes)
+            || !offset.is_multiple_of(component_bytes) || (buffer == 0 && offset != 0)
+        {
+            return Err(GlError(0x0502).into());
+        }
+        let i_pointer = self.vertex_api.i_pointer.ok_or(GlError(0x0502))?;
+        if buffer == 0 {
+            unsafe { (self.vertex_api.bind)(0x8892, 0); }
+            self.check_error()?;
+        } else {
+            self.bind_buffer(buffer, 0x8892)?;
+        }
+        unsafe {
+            i_pointer(index, size as i32, kind, stride as i32, offset as usize as *const c_void);
+        }
+        self.check_error()
+    }
+
     pub(crate) fn vertex_attrib_value(&self, index: u32, value: [f32; 4]) -> Result<()> {
         unsafe {
             (self.vertex_api.value)(index, value.as_ptr());
@@ -1438,10 +1691,14 @@ impl Context {
         offset: u32,
     ) -> Result<()> {
         ensure!(
-            mode <= 6 && count <= i32::MAX as u32 && matches!(kind, 0x1401 | 0x1403),
+            mode <= 6 && count <= i32::MAX as u32 && matches!(kind, 0x1401 | 0x1403 | 0x1405),
             "invalid indexed draw"
         );
-        let index_bytes = if kind == 0x1401 { 1u64 } else { 2 };
+        let index_bytes = match kind {
+            0x1401 => 1u64,
+            0x1403 => 2,
+            _ => 4,
+        };
         ensure!(
             u64::from(offset).is_multiple_of(index_bytes),
             "unaligned index offset"
@@ -1464,6 +1721,823 @@ impl Context {
                 count as i32,
                 kind,
                 offset as usize as *const c_void,
+            );
+        }
+        self.check_error()
+    }
+
+    pub(crate) fn draw_arrays_instanced(
+        &mut self,
+        mode: u32,
+        first: u32,
+        count: u32,
+        instances: u32,
+    ) -> Result<()> {
+        ensure!(
+            mode <= 6
+                && first <= i32::MAX as u32
+                && count <= i32::MAX as u32
+                && instances <= i32::MAX as u32,
+            "invalid instanced draw range or mode"
+        );
+        if self.current_program == 0 {
+            return Err(GlError(0x0502).into());
+        }
+        self.validate_framebuffer_access()?;
+        unsafe {
+            (self.vertex_api.draw_instanced)(mode, first as i32, count as i32, instances as i32);
+        }
+        self.check_error()
+    }
+
+    pub(crate) fn draw_elements_instanced(
+        &mut self,
+        id: u32,
+        mode: u32,
+        count: u32,
+        kind: u32,
+        offset: u32,
+        instances: u32,
+    ) -> Result<()> {
+        ensure!(
+            mode <= 6
+                && count <= i32::MAX as u32
+                && instances <= i32::MAX as u32
+                && matches!(kind, 0x1401 | 0x1403 | 0x1405),
+            "invalid instanced indexed draw"
+        );
+        let index_bytes = match kind {
+            0x1401 => 1u64,
+            0x1403 => 2,
+            _ => 4,
+        };
+        ensure!(
+            u64::from(offset).is_multiple_of(index_bytes),
+            "unaligned index offset"
+        );
+        if self.current_program == 0 {
+            return Err(GlError(0x0502).into());
+        }
+        self.validate_framebuffer_access()?;
+        let buffer = self.buffers.get(&id).context("unknown buffer handle")?;
+        let end = u64::from(offset) + u64::from(count) * index_bytes;
+        ensure!(
+            count == 0 || end <= buffer.bytes as u64,
+            "index range exceeds buffer"
+        );
+        self.bind_buffer(id, 0x8893)?;
+        unsafe {
+            (self.vertex_api.draw_elements_instanced)(
+                mode,
+                count as i32,
+                kind,
+                offset as usize as *const c_void,
+                instances as i32,
+            );
+        }
+        self.check_error()
+    }
+
+    pub(crate) fn vertex_attrib_divisor(&mut self, index: u32, divisor: u32) -> Result<()> {
+        ensure!(index < 16, "invalid attribute index");
+        unsafe {
+            (self.vertex_api.divisor)(index, divisor);
+        }
+        self.check_error()
+    }
+
+    pub(crate) fn create_vertex_array(&mut self, id: u32) -> Result<()> {
+        ensure!(
+            id != 0 && !self.vertex_arrays.contains_key(&id),
+            "invalid vertex array handle"
+        );
+        let mut native = 0;
+        unsafe {
+            (self.vertex_api.create_vao)(1, &mut native);
+        }
+        self.check_error()?;
+        ensure!(native != 0, "vertex array creation failed");
+        self.vertex_arrays.insert(id, native);
+        Ok(())
+    }
+
+    pub(crate) fn bind_vertex_array(&mut self, id: u32) -> Result<()> {
+        let native = if id == 0 {
+            0
+        } else {
+            *self
+                .vertex_arrays
+                .get(&id)
+                .context("unknown vertex array handle")?
+        };
+        unsafe {
+            (self.vertex_api.bind_vao)(native);
+        }
+        self.check_error()
+    }
+
+    pub(crate) fn delete_vertex_array(&mut self, id: u32) -> Result<()> {
+        ensure!(id != 0, "invalid vertex array handle");
+        if let Some(native) = self.vertex_arrays.remove(&id) {
+            unsafe {
+                (self.vertex_api.delete_vao)(1, &native);
+            }
+            self.check_error()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn request_extension(&self, code: u32) -> Result<bool> {
+        const NAMES: [&str; 24] = [
+            "GL_OES_vertex_array_object",
+            "GL_ANGLE_instanced_arrays",
+            "GL_OES_standard_derivatives",
+            "GL_EXT_texture_filter_anisotropic",
+            "GL_EXT_texture_compression_s3tc",
+            "GL_EXT_texture_compression_s3tc_srgb",
+            "GL_OES_compressed_ETC1_RGB8_texture",
+            "GL_KHR_texture_compression_astc_ldr",
+            "GL_EXT_draw_buffers",
+            "GL_OES_texture_float",
+            "GL_OES_texture_float_linear",
+            "GL_OES_texture_half_float",
+            "GL_OES_texture_half_float_linear",
+            "GL_EXT_frag_depth",
+            "GL_EXT_shader_texture_lod",
+            "GL_OES_depth_texture",
+            "GL_EXT_blend_minmax",
+            "GL_EXT_color_buffer_half_float",
+            "GL_EXT_color_buffer_float",
+            "GL_EXT_sRGB",
+            "GL_OES_element_index_uint",
+            "GL_OES_fbo_render_mipmap",
+            "GL_EXT_texture_compression_rgtc",
+            "GL_EXT_texture_compression_bptc",
+        ];
+        let name = NAMES
+            .get(code as usize)
+            .context("invalid extension code")?;
+        let c_name = CString::new(*name)?;
+        unsafe {
+            (self.query_api.request_extension)(c_name.as_ptr());
+        }
+        // glRequestExtensionANGLE returns void; a validation error means the
+        // extension is not requestable on this backend.
+        Ok(self.check_error().is_ok())
+    }
+
+    pub(crate) fn is_vertex_array(&mut self, id: u32) -> Result<bool> {
+        let Some(native) = self.vertex_arrays.get(&id) else {
+            return Ok(false);
+        };
+        let found = unsafe { (self.vertex_api.is_vao)(*native) } != 0;
+        self.check_error()?;
+        Ok(found)
+    }
+
+    fn require_v2(&self) -> Result<()> {
+        if self.webgl_version != 2 {
+            return Err(GlError(0x0502).into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn create_query(&mut self, id: u32) -> Result<()> {
+        self.require_v2()?;
+        ensure!(
+            id != 0 && !self.queries.contains_key(&id),
+            "invalid query handle"
+        );
+        let gen = self.object_api.gen_queries.ok_or(GlError(0x0502))?;
+        let mut native = 0;
+        unsafe { gen(1, &mut native) };
+        self.check_error()?;
+        ensure!(native != 0, "query creation failed");
+        self.queries.insert(id, native);
+        Ok(())
+    }
+
+    pub(crate) fn delete_query(&mut self, id: u32) -> Result<()> {
+        ensure!(id != 0, "invalid query handle");
+        if let Some(native) = self.queries.remove(&id) {
+            let delete = self.object_api.delete_queries.ok_or(GlError(0x0502))?;
+            unsafe { delete(1, &native) };
+            self.check_error()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_query(&mut self, id: u32) -> Result<bool> {
+        let Some(native) = self.queries.get(&id) else {
+            return Ok(false);
+        };
+        let is_query = self.object_api.is_query.ok_or(GlError(0x0502))?;
+        let found = unsafe { is_query(*native) } != 0;
+        self.check_error()?;
+        Ok(found)
+    }
+
+    pub(crate) fn begin_query(&mut self, target: u32, id: u32) -> Result<()> {
+        self.require_v2()?;
+        let native = *self.queries.get(&id).context("unknown query handle")?;
+        let begin = self.object_api.begin_query.ok_or(GlError(0x0502))?;
+        unsafe { begin(target, native) };
+        self.check_error()
+    }
+
+    pub(crate) fn end_query(&mut self, target: u32) -> Result<()> {
+        self.require_v2()?;
+        let end = self.object_api.end_query.ok_or(GlError(0x0502))?;
+        unsafe { end(target) };
+        self.check_error()
+    }
+
+    pub(crate) fn query_parameter(&mut self, id: u32, pname: u32) -> Result<u32> {
+        self.require_v2()?;
+        let native = *self.queries.get(&id).context("unknown query handle")?;
+        let query = self.object_api.query_object.ok_or(GlError(0x0502))?;
+        let mut value = 0u32;
+        unsafe { query(native, pname, &mut value) };
+        self.check_error()?;
+        Ok(value)
+    }
+
+    pub(crate) fn create_sampler(&mut self, id: u32) -> Result<()> {
+        self.require_v2()?;
+        ensure!(
+            id != 0 && !self.samplers.contains_key(&id),
+            "invalid sampler handle"
+        );
+        let gen = self.object_api.gen_samplers.ok_or(GlError(0x0502))?;
+        let mut native = 0;
+        unsafe { gen(1, &mut native) };
+        self.check_error()?;
+        ensure!(native != 0, "sampler creation failed");
+        self.samplers.insert(id, native);
+        Ok(())
+    }
+
+    pub(crate) fn delete_sampler(&mut self, id: u32) -> Result<()> {
+        ensure!(id != 0, "invalid sampler handle");
+        if let Some(native) = self.samplers.remove(&id) {
+            let delete = self.object_api.delete_samplers.ok_or(GlError(0x0502))?;
+            unsafe { delete(1, &native) };
+            self.check_error()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_sampler(&mut self, id: u32) -> Result<bool> {
+        let Some(native) = self.samplers.get(&id) else {
+            return Ok(false);
+        };
+        let is_sampler = self.object_api.is_sampler.ok_or(GlError(0x0502))?;
+        let found = unsafe { is_sampler(*native) } != 0;
+        self.check_error()?;
+        Ok(found)
+    }
+
+    pub(crate) fn bind_sampler(&mut self, unit: u32, id: u32) -> Result<()> {
+        self.require_v2()?;
+        ensure!(
+            (unit as usize) < self.texture_units.len(),
+            "invalid sampler unit"
+        );
+        let native = if id == 0 {
+            0
+        } else {
+            *self.samplers.get(&id).context("unknown sampler handle")?
+        };
+        let bind = self.object_api.bind_sampler.ok_or(GlError(0x0502))?;
+        unsafe { bind(unit, native) };
+        self.check_error()
+    }
+
+    pub(crate) fn sampler_parameter(
+        &mut self, id: u32, pname: u32, value: u32, is_float: bool,
+    ) -> Result<()> {
+        self.require_v2()?;
+        let native = *self.samplers.get(&id).context("unknown sampler handle")?;
+        if is_float {
+            let set = self.object_api.sampler_parameterf.ok_or(GlError(0x0502))?;
+            unsafe { set(native, pname, f32::from_bits(value)) };
+        } else {
+            let set = self.object_api.sampler_parameteri.ok_or(GlError(0x0502))?;
+            unsafe { set(native, pname, value as i32) };
+        }
+        self.check_error()
+    }
+
+    pub(crate) fn sampler_parameter_query(&mut self, id: u32, pname: u32) -> Result<u32> {
+        self.require_v2()?;
+        let native = *self.samplers.get(&id).context("unknown sampler handle")?;
+        if matches!(pname, 0x813a | 0x813b) {
+            let query = self.object_api.sampler_parameterfv.ok_or(GlError(0x0502))?;
+            let mut value = 0f32;
+            unsafe { query(native, pname, &mut value) };
+            self.check_error()?;
+            Ok(value.to_bits())
+        } else {
+            let query = self.object_api.sampler_parameteriv.ok_or(GlError(0x0502))?;
+            let mut value = 0i32;
+            unsafe { query(native, pname, &mut value) };
+            self.check_error()?;
+            Ok(value as u32)
+        }
+    }
+
+    pub(crate) fn create_sync(&mut self, id: u32) -> Result<()> {
+        self.require_v2()?;
+        ensure!(
+            id != 0 && !self.syncs.contains_key(&id),
+            "invalid sync handle"
+        );
+        let fence = self.object_api.fence_sync.ok_or(GlError(0x0502))?;
+        let native = unsafe { fence(0x9117, 0) };
+        self.check_error()?;
+        ensure!(!native.is_null(), "sync creation failed");
+        self.syncs.insert(id, native as usize);
+        Ok(())
+    }
+
+    pub(crate) fn delete_sync(&mut self, id: u32) -> Result<()> {
+        ensure!(id != 0, "invalid sync handle");
+        if let Some(native) = self.syncs.remove(&id) {
+            let delete = self.object_api.delete_sync.ok_or(GlError(0x0502))?;
+            unsafe { delete(native as *mut c_void) };
+            self.check_error()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_sync(&mut self, id: u32) -> Result<bool> {
+        let Some(native) = self.syncs.get(&id) else {
+            return Ok(false);
+        };
+        let is_sync = self.object_api.is_sync.ok_or(GlError(0x0502))?;
+        let found = unsafe { is_sync(*native as *mut c_void) } != 0;
+        self.check_error()?;
+        Ok(found)
+    }
+
+    pub(crate) fn client_wait_sync(
+        &mut self, id: u32, flags: u32, timeout: u64,
+    ) -> Result<u32> {
+        self.require_v2()?;
+        let native = *self.syncs.get(&id).context("unknown sync handle")?;
+        let wait = self.object_api.client_wait_sync.ok_or(GlError(0x0502))?;
+        // Cap the wait so a stuck fence cannot hang the helper; fences on
+        // this backend signal promptly once commands flush.
+        let capped = timeout.min(5_000_000_000);
+        let status = unsafe { wait(native as *mut c_void, flags, capped) };
+        self.check_error()?;
+        Ok(status)
+    }
+
+    pub(crate) fn wait_sync(&mut self, id: u32) -> Result<()> {
+        self.require_v2()?;
+        let native = *self.syncs.get(&id).context("unknown sync handle")?;
+        let wait = self.object_api.wait_sync.ok_or(GlError(0x0502))?;
+        unsafe { wait(native as *mut c_void, 0, u64::MAX) };
+        self.check_error()
+    }
+
+    pub(crate) fn sync_parameter(&mut self, id: u32, pname: u32) -> Result<u32> {
+        self.require_v2()?;
+        let native = *self.syncs.get(&id).context("unknown sync handle")?;
+        let query = self.object_api.synciv.ok_or(GlError(0x0502))?;
+        let mut length = 0i32;
+        let mut value = 0i32;
+        unsafe { query(native as *mut c_void, pname, 1, &mut length, &mut value) };
+        self.check_error()?;
+        Ok(value as u32)
+    }
+
+    pub(crate) fn target_buffer_data(&mut self, id: u32, target: u32, data: &[u8]) -> Result<()> {
+        if !matches!(target, 0x8892 | 0x8893) {
+            self.require_v2()?;
+        }
+        self.upload_buffer(id, target, data)
+    }
+
+    fn indexed_buffer_native(&mut self, target: u32, id: u32) -> Result<u32> {
+        if id == 0 {
+            return Ok(0);
+        }
+        let buffer = self.buffers.get(&id).context("unknown buffer handle")?;
+        if buffer.target != 0 && buffer.target != target {
+            return Err(GlError(0x0502).into());
+        }
+        let native = buffer.native;
+        self.buffers.get_mut(&id).unwrap().target = target;
+        Ok(native)
+    }
+
+    pub(crate) fn bind_buffer_base(&mut self, target: u32, index: u32, id: u32) -> Result<()> {
+        self.require_v2()?;
+        let native = self.indexed_buffer_native(target, id)?;
+        let bind = self.object_api.bind_buffer_base.ok_or(GlError(0x0502))?;
+        unsafe { bind(target, index, native) };
+        self.check_error()
+    }
+
+    pub(crate) fn bind_buffer_range(
+        &mut self, target: u32, index: u32, id: u32, offset: u32, size: u32,
+    ) -> Result<()> {
+        self.require_v2()?;
+        let native = self.indexed_buffer_native(target, id)?;
+        let bind = self.object_api.bind_buffer_range.ok_or(GlError(0x0502))?;
+        unsafe { bind(target, index, native, offset as isize, size as isize) };
+        self.check_error()
+    }
+
+    fn program_native(&self, id: u32) -> Result<u32> {
+        Ok(self
+            .programs
+            .get(&id)
+            .context("unknown program handle")?
+            .native)
+    }
+
+    pub(crate) fn uniform_block_index(&mut self, program: u32, name: &str) -> Result<u32> {
+        self.require_v2()?;
+        let native = self.program_native(program)?;
+        let query = self.object_api.uniform_block_index.ok_or(GlError(0x0502))?;
+        let name = CString::new(name)?;
+        let index = unsafe { query(native, name.as_ptr()) };
+        self.check_error()?;
+        Ok(index)
+    }
+
+    pub(crate) fn uniform_block_binding(
+        &mut self, program: u32, index: u32, binding: u32,
+    ) -> Result<()> {
+        self.require_v2()?;
+        let native = self.program_native(program)?;
+        let bind = self.object_api.uniform_block_binding.ok_or(GlError(0x0502))?;
+        unsafe { bind(native, index, binding) };
+        self.check_error()
+    }
+
+    pub(crate) fn active_uniform_block_parameter(
+        &mut self, program: u32, index: u32, pname: u32,
+    ) -> Result<Vec<u32>> {
+        self.require_v2()?;
+        let native = self.program_native(program)?;
+        let query = self.object_api.active_uniform_blockiv.ok_or(GlError(0x0502))?;
+        if pname == 0x8a43 {
+            let mut count = 0i32;
+            unsafe { query(native, index, 0x8a42, &mut count) };
+            self.check_error()?;
+            ensure!((0..=64).contains(&count), "invalid uniform block size");
+            let mut values = vec![0i32; count as usize];
+            if count > 0 {
+                unsafe { query(native, index, pname, values.as_mut_ptr()) };
+                self.check_error()?;
+            }
+            return Ok(values.into_iter().map(|value| value as u32).collect());
+        }
+        let mut value = 0i32;
+        unsafe { query(native, index, pname, &mut value) };
+        self.check_error()?;
+        Ok(vec![value as u32])
+    }
+
+    pub(crate) fn uniform_indices(
+        &mut self, program: u32, names: &[String],
+    ) -> Result<Vec<u32>> {
+        self.require_v2()?;
+        let native = self.program_native(program)?;
+        let query = self.object_api.uniform_indices.ok_or(GlError(0x0502))?;
+        let c_names: Vec<CString> = names
+            .iter()
+            .map(|name| CString::new(name.as_str()))
+            .collect::<std::result::Result<_, _>>()?;
+        let pointers: Vec<*const c_char> = c_names.iter().map(|name| name.as_ptr()).collect();
+        let mut indices = vec![0u32; names.len()];
+        unsafe {
+            query(
+                native,
+                names.len() as i32,
+                pointers.as_ptr(),
+                indices.as_mut_ptr(),
+            )
+        };
+        self.check_error()?;
+        Ok(indices)
+    }
+
+    pub(crate) fn active_uniforms(
+        &mut self, program: u32, pname: u32, indices: &[u32],
+    ) -> Result<Vec<u32>> {
+        self.require_v2()?;
+        let native = self.program_native(program)?;
+        let query = self.object_api.active_uniformsiv.ok_or(GlError(0x0502))?;
+        let mut values = vec![0i32; indices.len()];
+        unsafe {
+            query(
+                native,
+                indices.len() as i32,
+                indices.as_ptr(),
+                pname,
+                values.as_mut_ptr(),
+            )
+        };
+        self.check_error()?;
+        Ok(values.into_iter().map(|value| value as u32).collect())
+    }
+
+    pub(crate) fn create_transform_feedback(&mut self, id: u32) -> Result<()> {
+        self.require_v2()?;
+        ensure!(
+            id != 0 && !self.transform_feedbacks.contains_key(&id),
+            "invalid transform feedback handle"
+        );
+        let gen = self.object_api.gen_transform_feedbacks.ok_or(GlError(0x0502))?;
+        let mut native = 0;
+        unsafe { gen(1, &mut native) };
+        self.check_error()?;
+        ensure!(native != 0, "transform feedback creation failed");
+        self.transform_feedbacks.insert(id, native);
+        Ok(())
+    }
+
+    pub(crate) fn delete_transform_feedback(&mut self, id: u32) -> Result<()> {
+        ensure!(id != 0, "invalid transform feedback handle");
+        if let Some(native) = self.transform_feedbacks.remove(&id) {
+            let delete = self
+                .object_api
+                .delete_transform_feedbacks
+                .ok_or(GlError(0x0502))?;
+            unsafe { delete(1, &native) };
+            self.check_error()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_transform_feedback(&mut self, id: u32) -> Result<bool> {
+        let Some(native) = self.transform_feedbacks.get(&id) else {
+            return Ok(false);
+        };
+        let is_tf = self.object_api.is_transform_feedback.ok_or(GlError(0x0502))?;
+        let found = unsafe { is_tf(*native) } != 0;
+        self.check_error()?;
+        Ok(found)
+    }
+
+    pub(crate) fn bind_transform_feedback(&mut self, id: u32) -> Result<()> {
+        self.require_v2()?;
+        let native = if id == 0 {
+            0
+        } else {
+            *self
+                .transform_feedbacks
+                .get(&id)
+                .context("unknown transform feedback handle")?
+        };
+        let bind = self.object_api.bind_transform_feedback.ok_or(GlError(0x0502))?;
+        unsafe { bind(0x8e22, native) };
+        self.check_error()
+    }
+
+    pub(crate) fn begin_transform_feedback(&mut self, mode: u32) -> Result<()> {
+        self.require_v2()?;
+        let begin = self.object_api.begin_transform_feedback.ok_or(GlError(0x0502))?;
+        unsafe { begin(mode) };
+        self.check_error()
+    }
+
+    pub(crate) fn end_transform_feedback(&mut self) -> Result<()> {
+        self.require_v2()?;
+        let end = self.object_api.end_transform_feedback.ok_or(GlError(0x0502))?;
+        unsafe { end() };
+        self.check_error()
+    }
+
+    pub(crate) fn pause_transform_feedback(&mut self) -> Result<()> {
+        self.require_v2()?;
+        let pause = self.object_api.pause_transform_feedback.ok_or(GlError(0x0502))?;
+        unsafe { pause() };
+        self.check_error()
+    }
+
+    pub(crate) fn resume_transform_feedback(&mut self) -> Result<()> {
+        self.require_v2()?;
+        let resume = self.object_api.resume_transform_feedback.ok_or(GlError(0x0502))?;
+        unsafe { resume() };
+        self.check_error()
+    }
+
+    pub(crate) fn transform_feedback_varyings(
+        &mut self, program: u32, buffer_mode: u32, names: &[String],
+    ) -> Result<()> {
+        self.require_v2()?;
+        let native = self.program_native(program)?;
+        let set = self
+            .object_api
+            .transform_feedback_varyings
+            .ok_or(GlError(0x0502))?;
+        let c_names: Vec<CString> = names
+            .iter()
+            .map(|name| CString::new(name.as_str()))
+            .collect::<std::result::Result<_, _>>()?;
+        let pointers: Vec<*const c_char> = c_names.iter().map(|name| name.as_ptr()).collect();
+        unsafe {
+            set(
+                native,
+                names.len() as i32,
+                if pointers.is_empty() {
+                    std::ptr::null()
+                } else {
+                    pointers.as_ptr()
+                },
+                buffer_mode,
+            )
+        };
+        self.check_error()
+    }
+
+    pub(crate) fn transform_feedback_varying(
+        &mut self, program: u32, index: u32,
+    ) -> Result<Vec<u8>> {
+        self.require_v2()?;
+        let native = self.program_native(program)?;
+        let query = self
+            .object_api
+            .transform_feedback_varying
+            .ok_or(GlError(0x0502))?;
+        let (mut length, mut size, mut kind) = (0, 0, 0);
+        let mut name = [0u8; 257];
+        unsafe {
+            query(
+                native,
+                index,
+                257,
+                &mut length,
+                &mut size,
+                &mut kind,
+                name.as_mut_ptr().cast(),
+            )
+        };
+        self.check_error()?;
+        ensure!(
+            (0..=256).contains(&length),
+            "invalid native reflection length"
+        );
+        let mut reply = vec![0; 268];
+        reply[..4].copy_from_slice(&size.to_le_bytes());
+        reply[4..8].copy_from_slice(&kind.to_le_bytes());
+        reply[8..12].copy_from_slice(&length.to_le_bytes());
+        reply[12..12 + length as usize].copy_from_slice(&name[..length as usize]);
+        Ok(reply)
+    }
+
+    pub(crate) fn uniform_block_name(&mut self, program: u32, index: u32) -> Result<Vec<u8>> {
+        self.require_v2()?;
+        let native = self.program_native(program)?;
+        let query = self.object_api.uniform_block_name.ok_or(GlError(0x0502))?;
+        let mut length = 0i32;
+        let mut name = [0u8; 257];
+        unsafe {
+            query(
+                native,
+                index,
+                257,
+                &mut length,
+                name.as_mut_ptr().cast(),
+            )
+        };
+        self.check_error()?;
+        ensure!(
+            (0..=256).contains(&length),
+            "invalid native reflection length"
+        );
+        let mut reply = vec![0; 264];
+        reply[..4].copy_from_slice(&length.to_le_bytes());
+        reply[4..4 + length as usize].copy_from_slice(&name[..length as usize]);
+        Ok(reply)
+    }
+
+    pub(crate) fn blit_framebuffer(
+        &mut self, src: [i32; 4], dst: [i32; 4], mask: u32, filter: u32,
+    ) -> Result<()> {
+        if self.webgl_version != 2 {
+            return Err(GlError(0x0502).into());
+        }
+        if mask & !0x4500 != 0 || !matches!(filter, 0x2600 | 0x2601) {
+            return Err(GlError(0x0500).into());
+        }
+        let blit = self.vertex_api.blit.ok_or(GlError(0x0502))?;
+        unsafe {
+            blit(src[0], src[1], src[2], src[3], dst[0], dst[1], dst[2], dst[3], mask, filter);
+        }
+        self.check_error()
+    }
+
+    pub(crate) fn read_buffer(&mut self, src: u32) -> Result<()> {
+        if self.webgl_version != 2 {
+            return Err(GlError(0x0502).into());
+        }
+        if !matches!(src, 0 | 0x0404 | 0x0405 | 0x8ce0..=0x8cef) {
+            return Err(GlError(0x0500).into());
+        }
+        let read_buffer = self.vertex_api.read_buffer.ok_or(GlError(0x0502))?;
+        unsafe {
+            read_buffer(src);
+        }
+        self.check_error()
+    }
+
+    pub(crate) fn draw_buffers(&mut self, buffers: &[u32]) -> Result<()> {
+        ensure!(
+            (1..=16).contains(&buffers.len())
+                && buffers
+                    .iter()
+                    .all(|value| matches!(*value, 0 | 0x0404 | 0x0405 | 0x8ce0..=0x8cef)),
+            "invalid draw buffers"
+        );
+        unsafe {
+            (self.vertex_api.draw_buffers)(buffers.len() as i32, buffers.as_ptr());
+        }
+        self.check_error()
+    }
+
+    pub(crate) fn compressed_texture_image_2d(
+        &mut self,
+        unit: u32,
+        level: u32,
+        format: u32,
+        width: u32,
+        height: u32,
+        data: &[u8],
+    ) -> Result<()> {
+        ensure!(
+            level <= 16 && obscura_webgl::protocol::compressed_format(format),
+            "invalid compressed texture upload"
+        );
+        let bytes = obscura_webgl::protocol::texture_storage_bytes(width, height)?;
+        let id = self.bound_texture(unit)?;
+        let texture = &self.textures[&id];
+        let old_base = if level == 0 {
+            texture.extent[0] as usize * texture.extent[1] as usize * 4
+        } else {
+            0
+        };
+        let total = self.texture_bytes - old_base + bytes;
+        if total > 8 * 1024 * 1024 {
+            return Err(GlError(0x0505).into());
+        }
+        unsafe {
+            (self.texture_api.active)(0x84c0 + unit);
+            (self.texture_api.compressed_image)(
+                0x0de1,
+                level as i32,
+                format,
+                width as i32,
+                height as i32,
+                0,
+                data.len() as i32,
+                data.as_ptr().cast(),
+            );
+        }
+        self.check_error()?;
+        let texture = self.textures.get_mut(&id).unwrap();
+        texture.bytes = texture.bytes - old_base + bytes;
+        if level == 0 {
+            texture.extent = [width, height];
+        }
+        self.texture_bytes = total;
+        Ok(())
+    }
+
+    pub(crate) fn compressed_texture_sub_image_2d(
+        &mut self,
+        unit: u32,
+        level: u32,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        format: u32,
+        data: &[u8],
+    ) -> Result<()> {
+        ensure!(
+            level <= 16 && obscura_webgl::protocol::compressed_format(format),
+            "invalid compressed texture upload"
+        );
+        self.bound_texture(unit)?;
+        unsafe {
+            (self.texture_api.active)(0x84c0 + unit);
+            (self.texture_api.compressed_sub_image)(
+                0x0de1,
+                level as i32,
+                x,
+                y,
+                width as i32,
+                height as i32,
+                format,
+                data.len() as i32,
+                data.as_ptr().cast(),
             );
         }
         self.check_error()
@@ -1560,6 +2634,8 @@ impl Context {
                 attachments: 0,
                 deleted: false,
                 extent: [0; 2],
+                depth: 0,
+                target: 0,
                 format: 0,
                 mip_levels: None,
             },
@@ -1596,6 +2672,276 @@ impl Context {
             .context("invalid texture unit")?;
         ensure!(id != 0, "no texture bound");
         Ok(id)
+    }
+
+    fn bound_texture_target(&self, unit: u32, target: u32) -> Result<u32> {
+        let units = match target {
+            0x806f => &self.texture_units_3d,
+            0x8c1a => &self.texture_units_array,
+            _ => &self.texture_units,
+        };
+        let id = *units.get(unit as usize).context("invalid texture unit")?;
+        ensure!(id != 0, "no texture bound");
+        Ok(id)
+    }
+
+    pub(crate) fn bind_texture_target(&mut self, unit: u32, target: u32, id: u32) -> Result<()> {
+        self.require_v2()?;
+        ensure!(
+            (unit as usize) < self.texture_units.len() && matches!(target, 0x806f | 0x8c1a),
+            "invalid texture target"
+        );
+        let native = if id == 0 {
+            0
+        } else {
+            let texture = self.textures.get(&id).context("unknown texture handle")?;
+            ensure!(!texture.deleted, "texture is deleted");
+            if texture.target != 0 && texture.target != target {
+                return Err(GlError(0x0502).into());
+            }
+            texture.native
+        };
+        unsafe {
+            (self.texture_api.active)(0x84c0 + unit);
+            (self.texture_api.bind)(target, native);
+        }
+        self.check_error()?;
+        if id != 0 {
+            self.textures.get_mut(&id).unwrap().target = target;
+        }
+        match target {
+            0x806f => self.texture_units_3d[unit as usize] = id,
+            _ => self.texture_units_array[unit as usize] = id,
+        }
+        Ok(())
+    }
+
+    fn internalformat_bytes(internalformat: u32) -> Option<usize> {
+        Some(match internalformat {
+            0x8229 | 0x1903 => 1,
+            0x822b | 0x8227 | 0x822d => 2,
+            0x8051 | 0x1907 | 0x8c41 => 3,
+            0x8058 | 0x1908 | 0x8c43 | 0x822f | 0x822e | 0x81a6 | 0x8cac | 0x88f0 => 4,
+            0x881b => 6,
+            0x881a | 0x8230 | 0x8cad => 8,
+            0x8815 => 12,
+            0x8814 => 16,
+            _ => return None,
+        })
+    }
+
+    fn upload_bytes_per_pixel(format: u32, kind: u32) -> Option<usize> {
+        let components = match format {
+            0x1903 | 0x1902 | 0x84f9 => 1,
+            0x8227 => 2,
+            0x1907 => 3,
+            0x1908 => 4,
+            _ => return None,
+        };
+        let size = match kind {
+            0x1401 => 1,
+            0x140b | 0x1403 => 2,
+            0x1406 | 0x1405 | 0x84fa => 4,
+            _ => return None,
+        };
+        Some(components * size)
+    }
+
+    fn mip_bytes(width: u32, height: u32, depth: u32, levels: u32, bpp: usize) -> Option<usize> {
+        let mut total = 0usize;
+        for level in 0..levels {
+            let w = (width >> level).max(1) as usize;
+            let h = (height >> level).max(1) as usize;
+            let d = if depth == 0 { 1 } else { (depth >> level).max(1) as usize };
+            total = total.checked_add(w.checked_mul(h)?.checked_mul(d)?.checked_mul(bpp)?)?;
+        }
+        Some(total)
+    }
+
+    fn replace_texture_bytes(&mut self, id: u32, bytes: usize) -> Result<()> {
+        let texture = &self.textures[&id];
+        let total = self.texture_bytes - texture.bytes + bytes;
+        if total > 8 * 1024 * 1024 {
+            return Err(GlError(0x0505).into());
+        }
+        self.textures.get_mut(&id).unwrap().bytes = bytes;
+        self.texture_bytes = total;
+        Ok(())
+    }
+
+    pub(crate) fn tex_storage_2d(
+        &mut self, unit: u32, levels: u32, internalformat: u32, width: u32, height: u32,
+    ) -> Result<()> {
+        self.require_v2()?;
+        let bpp = Self::internalformat_bytes(internalformat).ok_or(GlError(0x0500))?;
+        ensure!(
+            levels >= 1 && width >= 1 && height >= 1 && width <= 4096 && height <= 4096,
+            "invalid texture storage"
+        );
+        let bytes = Self::mip_bytes(width, height, 0, levels, bpp).ok_or(GlError(0x0505))?;
+        let id = self.bound_texture(unit)?;
+        let storage = self.texture_api.storage_2d.ok_or(GlError(0x0502))?;
+        unsafe {
+            (self.texture_api.active)(0x84c0 + unit);
+            storage(0x0de1, levels as i32, internalformat, width as i32, height as i32);
+        }
+        self.check_error()?;
+        self.replace_texture_bytes(id, bytes)?;
+        let texture = self.textures.get_mut(&id).unwrap();
+        texture.extent = [width, height];
+        texture.depth = 0;
+        texture.format = internalformat;
+        Ok(())
+    }
+
+    pub(crate) fn tex_storage_3d(
+        &mut self, unit: u32, target: u32, levels: u32, internalformat: u32,
+        width: u32, height: u32, depth: u32,
+    ) -> Result<()> {
+        self.require_v2()?;
+        let bpp = Self::internalformat_bytes(internalformat).ok_or(GlError(0x0500))?;
+        ensure!(
+            matches!(target, 0x806f | 0x8c1a)
+                && levels >= 1
+                && width >= 1 && height >= 1 && depth >= 1
+                && width <= 4096 && height <= 4096 && depth <= 2048,
+            "invalid texture storage"
+        );
+        let bytes = Self::mip_bytes(width, height, depth, levels, bpp).ok_or(GlError(0x0505))?;
+        let id = self.bound_texture_target(unit, target)?;
+        let storage = self.texture_api.storage_3d.ok_or(GlError(0x0502))?;
+        unsafe {
+            (self.texture_api.active)(0x84c0 + unit);
+            storage(target, levels as i32, internalformat, width as i32, height as i32, depth as i32);
+        }
+        self.check_error()?;
+        self.replace_texture_bytes(id, bytes)?;
+        let texture = self.textures.get_mut(&id).unwrap();
+        texture.extent = [width, height];
+        texture.depth = depth;
+        texture.format = internalformat;
+        Ok(())
+    }
+
+    pub(crate) fn tex_image_3d(
+        &mut self, unit: u32, target: u32, level: u32, internalformat: u32,
+        width: u32, height: u32, depth: u32, format: u32, kind: u32, data: &[u8],
+    ) -> Result<()> {
+        self.require_v2()?;
+        let bpp = Self::upload_bytes_per_pixel(format, kind).ok_or(GlError(0x0500))?;
+        let storage_bpp = Self::internalformat_bytes(internalformat).ok_or(GlError(0x0500))?;
+        ensure!(
+            matches!(target, 0x806f | 0x8c1a)
+                && level <= 16
+                && width <= 4096 && height <= 4096 && depth <= 2048,
+            "invalid texture image"
+        );
+        let expected = (width as usize) * (height as usize) * (depth as usize) * bpp;
+        ensure!(
+            data.is_empty() || data.len() == expected,
+            "texture byte count mismatch"
+        );
+        let id = self.bound_texture_target(unit, target)?;
+        let image = self.texture_api.image_3d.ok_or(GlError(0x0502))?;
+        unsafe {
+            (self.texture_api.active)(0x84c0 + unit);
+            image(
+                target,
+                level as i32,
+                internalformat as i32,
+                width as i32,
+                height as i32,
+                depth as i32,
+                0,
+                format,
+                kind,
+                if data.is_empty() { ptr::null() } else { data.as_ptr().cast() },
+            );
+        }
+        self.check_error()?;
+        if level == 0 {
+            let bytes = Self::mip_bytes(width, height, depth, 1, storage_bpp).ok_or(GlError(0x0505))?;
+            self.replace_texture_bytes(id, bytes)?;
+            let texture = self.textures.get_mut(&id).unwrap();
+            texture.extent = [width, height];
+            texture.depth = depth;
+            texture.format = internalformat;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn tex_sub_image_3d(
+        &mut self, unit: u32, target: u32, level: u32, x: u32, y: u32, z: u32,
+        width: u32, height: u32, depth: u32, format: u32, kind: u32, data: &[u8],
+    ) -> Result<()> {
+        self.require_v2()?;
+        let bpp = Self::upload_bytes_per_pixel(format, kind).ok_or(GlError(0x0500))?;
+        ensure!(
+            matches!(target, 0x806f | 0x8c1a) && level <= 16,
+            "invalid texture image"
+        );
+        let expected = (width as usize) * (height as usize) * (depth as usize) * bpp;
+        ensure!(data.len() == expected, "texture byte count mismatch");
+        let id = self.bound_texture_target(unit, target)?;
+        let texture = &self.textures[&id];
+        ensure!(
+            x + width <= texture.extent[0] && y + height <= texture.extent[1] && z + depth <= texture.depth,
+            "texture sub image out of bounds"
+        );
+        let sub_image = self.texture_api.sub_image_3d.ok_or(GlError(0x0502))?;
+        unsafe {
+            (self.texture_api.active)(0x84c0 + unit);
+            sub_image(
+                target,
+                level as i32,
+                x as i32,
+                y as i32,
+                z as i32,
+                width as i32,
+                height as i32,
+                depth as i32,
+                format,
+                kind,
+                data.as_ptr().cast(),
+            );
+        }
+        self.check_error()
+    }
+
+    pub(crate) fn texture_parameter_target(
+        &mut self, unit: u32, target: u32, pname: u32, value: u32,
+    ) -> Result<()> {
+        self.require_v2()?;
+        self.bound_texture_target(unit, target)?;
+        ensure!(
+            matches!(pname, 0x2800..=0x2803 | 0x8072 | 0x813a | 0x813b | 0x813c | 0x813d | 0x884c | 0x884d | 0x84fe),
+            "unsupported texture parameter"
+        );
+        unsafe {
+            (self.texture_api.active)(0x84c0 + unit);
+            if matches!(pname, 0x813a | 0x813b | 0x84fe) {
+                (self.texture_api.parameterf)(target, pname, f32::from_bits(value));
+            } else {
+                (self.texture_api.parameter)(target, pname, value as i32);
+            }
+        }
+        self.check_error()
+    }
+
+    pub(crate) fn generate_mipmap_target(&mut self, unit: u32, target: u32) -> Result<()> {
+        self.require_v2()?;
+        let id = self.bound_texture_target(unit, target)?;
+        let texture = &self.textures[&id];
+        let bpp = Self::internalformat_bytes(texture.format).unwrap_or(4);
+        let levels = 32 - texture.extent[0].max(texture.extent[1]).max(texture.depth).leading_zeros();
+        let bytes = Self::mip_bytes(texture.extent[0], texture.extent[1], texture.depth, levels, bpp)
+            .ok_or(GlError(0x0505))?;
+        unsafe {
+            (self.texture_api.active)(0x84c0 + unit);
+            (self.texture_api.generate_mipmap)(target);
+        }
+        self.check_error()?;
+        self.replace_texture_bytes(id, bytes)
     }
 
     pub(crate) fn texture_image_2d(
@@ -1749,12 +3095,24 @@ impl Context {
         self.check_error()?;
         self.textures.get_mut(&id).unwrap().deleted = true;
         if let Some(framebuffer) = self.framebuffers.get_mut(&self.current_framebuffer) {
-            if framebuffer.color == ColorAttachment::Texture(id) {
-                framebuffer.color = ColorAttachment::None;
-                self.textures.get_mut(&id).unwrap().attachments -= 1;
+            for slot in &mut framebuffer.colors {
+                if *slot == ColorAttachment::Texture(id) {
+                    *slot = ColorAttachment::None;
+                    self.textures.get_mut(&id).unwrap().attachments -= 1;
+                }
             }
         }
         for bound in &mut self.texture_units {
+            if *bound == id {
+                *bound = 0;
+            }
+        }
+        for bound in &mut self.texture_units_3d {
+            if *bound == id {
+                *bound = 0;
+            }
+        }
+        for bound in &mut self.texture_units_array {
             if *bound == id {
                 *bound = 0;
             }
@@ -1800,7 +3158,7 @@ impl Context {
             id,
             Framebuffer {
                 native,
-                color: ColorAttachment::None,
+                colors: [ColorAttachment::None; 8],
                 depth: 0,
                 stencil: 0,
                 depth_stencil: 0,
@@ -1832,6 +3190,35 @@ impl Context {
         Ok(())
     }
 
+    pub(crate) fn bind_framebuffer_target(&mut self, target: u32, id: u32) -> Result<()> {
+        if self.webgl_version != 2 {
+            return Err(GlError(0x0502).into());
+        }
+        if !matches!(target, 0x8d40 | 0x8ca8 | 0x8ca9) {
+            return Err(GlError(0x0500).into());
+        }
+        let native = if id == 0 {
+            self.stencil_drawing_buffer.as_ref().map_or(0, |storage| storage.framebuffer)
+        } else {
+            self.framebuffers
+                .get(&id)
+                .context("unknown framebuffer handle")?
+                .native
+        };
+        unsafe {
+            (self.framebuffer_api.bind)(target, native);
+        }
+        self.check_error()?;
+        if target != 0x8ca8 {
+            self.current_framebuffer = id;
+            self.framebuffer_override = if id == 0 { 0 } else { self.framebuffers[&id].status_override };
+            if !self.alpha {
+                self.color_mask(self.color_write_mask)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn framebuffer_texture_2d(&mut self, texture: u32) -> Result<()> {
         if self.current_framebuffer == 0 {
             return Err(GlError(0x0502).into());
@@ -1855,16 +3242,86 @@ impl Context {
     }
 
     fn set_color_attachment(&mut self, attachment: ColorAttachment) {
+        self.set_color_attachment_at(0, attachment);
+    }
+
+    fn set_color_attachment_at(&mut self, index: usize, attachment: ColorAttachment) {
         let target = self.framebuffers.get_mut(&self.current_framebuffer).unwrap();
-        let previous = target.color;
+        let previous = target.colors[index];
         if previous == attachment { return; }
-        target.color = attachment;
+        target.colors[index] = attachment;
         match attachment {
             ColorAttachment::None => {},
             ColorAttachment::Texture(id) => self.textures.get_mut(&id).unwrap().attachments += 1,
             ColorAttachment::Renderbuffer(id) => self.depth_buffers.get_mut(&id).unwrap().attachments += 1,
         }
         self.release_color_attachment(previous);
+    }
+
+    pub(crate) fn framebuffer_texture_2d_attachment(
+        &mut self, attachment: u32, textarget: u32, texture: u32, level: u32,
+    ) -> Result<()> {
+        self.require_v2()?;
+        if !(0x8ce0..=0x8ce7).contains(&attachment) {
+            return Err(GlError(0x0500).into());
+        }
+        if textarget != 0x0de1 && !(0x8515..=0x851a).contains(&textarget) {
+            return Err(GlError(0x0500).into());
+        }
+        if self.current_framebuffer == 0 {
+            return Err(GlError(0x0502).into());
+        }
+        let native = if texture == 0 {
+            0
+        } else {
+            let source = self
+                .textures
+                .get(&texture)
+                .context("unknown texture handle")?;
+            ensure!(!source.deleted, "texture is deleted");
+            source.native
+        };
+        unsafe {
+            (self.framebuffer_api.texture)(0x8d40, attachment, textarget, native, level as i32);
+        }
+        self.check_error()?;
+        self.set_color_attachment_at(
+            (attachment - 0x8ce0) as usize,
+            if texture == 0 { ColorAttachment::None } else { ColorAttachment::Texture(texture) },
+        );
+        Ok(())
+    }
+
+    pub(crate) fn framebuffer_texture_layer(
+        &mut self, attachment: u32, texture: u32, level: u32, layer: u32,
+    ) -> Result<()> {
+        self.require_v2()?;
+        if !(0x8ce0..=0x8ce7).contains(&attachment) {
+            return Err(GlError(0x0500).into());
+        }
+        if self.current_framebuffer == 0 {
+            return Err(GlError(0x0502).into());
+        }
+        let native = if texture == 0 {
+            0
+        } else {
+            let source = self
+                .textures
+                .get(&texture)
+                .context("unknown texture handle")?;
+            ensure!(!source.deleted, "texture is deleted");
+            source.native
+        };
+        let attach = self.framebuffer_api.texture_layer.ok_or(GlError(0x0502))?;
+        unsafe {
+            attach(0x8d40, attachment, native, level as i32, layer as i32);
+        }
+        self.check_error()?;
+        self.set_color_attachment_at(
+            (attachment - 0x8ce0) as usize,
+            if texture == 0 { ColorAttachment::None } else { ColorAttachment::Texture(texture) },
+        );
+        Ok(())
     }
 
     fn release_color_attachment(&mut self, attachment: ColorAttachment) {
@@ -1882,16 +3339,22 @@ impl Context {
     }
 
     pub(crate) fn framebuffer_attachment_parameter(&self, attachment: u32, pname: u32) -> Result<u32> {
-        if !matches!(attachment, 0x8ce0 | 0x8d00 | 0x8d20 | 0x821a) {
+        let is_color = (0x8ce0..=0x8ce7).contains(&attachment);
+        if !is_color && !matches!(attachment, 0x8d00 | 0x8d20 | 0x821a) {
+            return Err(GlError(0x0500).into());
+        }
+        if attachment > 0x8ce0 && self.webgl_version != 2 {
             return Err(GlError(0x0500).into());
         }
         if self.current_framebuffer == 0 {
             return Err(GlError(0x0502).into());
         }
-        if !(0x8cd0..=0x8cd3).contains(&pname) {
+        let pname_ok = (0x8cd0..=0x8cd3).contains(&pname)
+            || (self.webgl_version == 2 && (pname == 0x8cd4 || (0x8210..=0x8217).contains(&pname)));
+        if !pname_ok {
             return Err(GlError(0x0500).into());
         }
-        if attachment != 0x8ce0 {
+        if !is_color {
             let framebuffer = &self.framebuffers[&self.current_framebuffer];
             let id = match attachment {
                 0x8d00 => framebuffer.depth,
@@ -1913,13 +3376,9 @@ impl Context {
         if pname == 0x8cd1 {
             let framebuffer = &self.framebuffers[&self.current_framebuffer];
             // Deleted attachments retain their private identity even if driver names are reused.
-            let id = match attachment {
-                0x8ce0 => match framebuffer.color {
-                    ColorAttachment::None => 0,
-                    ColorAttachment::Texture(id) | ColorAttachment::Renderbuffer(id) => id,
-                },
-                0x8d00 => framebuffer.depth,
-                _ => 0,
+            let id = match framebuffer.colors[(attachment - 0x8ce0) as usize] {
+                ColorAttachment::None => 0,
+                ColorAttachment::Texture(id) | ColorAttachment::Renderbuffer(id) => id,
             };
             ensure!(id != 0, "native attachment has no private handle");
             Ok(id)
@@ -1948,11 +3407,66 @@ impl Context {
         if id == self.current_framebuffer {
             self.bind_framebuffer(0)?;
         }
-        self.release_color_attachment(removed.color);
+        for color in removed.colors {
+            self.release_color_attachment(color);
+        }
         for attachment in [removed.depth, removed.stencil, removed.depth_stencil] {
             if attachment != 0 {
                 self.depth_buffers.get_mut(&attachment).unwrap().attachments -= 1;
                 self.collect_depth_buffer(attachment);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn renderbuffer_storage_multisample(
+        &mut self, id: u32, samples: u32, format: u32, width: u32, height: u32,
+    ) -> Result<()> {
+        if self.webgl_version != 2 {
+            return Err(GlError(0x0502).into());
+        }
+        let buffer = match self.depth_buffers.get(&id) {
+            Some(buffer) if !buffer.deleted => buffer,
+            _ => return Err(GlError(0x0502).into()),
+        };
+        if !matches!(format,
+            0x81a5 | 0x8056 | 0x8d62 | 0x8057 | 0x8d48 | 0x8058 | 0x8051 | 0x8229
+            | 0x822b | 0x8c43 | 0x881a | 0x8814 | 0x822d | 0x822f | 0x822e | 0x8230
+            | 0x81a6 | 0x8cac | 0x88f0 | 0x8cad)
+        {
+            return Err(GlError(0x0500).into());
+        }
+        if width > 4096 || height > 4096 {
+            return Err(GlError(0x0501).into());
+        }
+        let mut max_samples = 0;
+        unsafe { (self.query_api.integers)(0x8d57, &mut max_samples); }
+        self.check_error()?;
+        if samples > max_samples.max(0) as u32 {
+            return Err(GlError(0x0501).into());
+        }
+        let storage_multisample = self.depth_api.storage_multisample.ok_or(GlError(0x0502))?;
+        let bytes = width as usize * height as usize * 4 * (samples.max(1) as usize);
+        let total = self.depth_bytes - buffer.bytes + bytes;
+        if total > 8 * 1024 * 1024 {
+            return Err(GlError(0x0505).into());
+        }
+        unsafe {
+            (self.depth_api.bind)(0x8d41, buffer.native);
+        }
+        self.check_error()?;
+        unsafe {
+            storage_multisample(0x8d41, samples as i32, format, width as i32, height as i32);
+        }
+        self.check_error()?;
+        let buffer = self.depth_buffers.get_mut(&id).unwrap();
+        buffer.bytes = bytes;
+        buffer.format = format;
+        buffer.extent = [width, height];
+        self.depth_bytes = total;
+        for framebuffer in self.framebuffers.values_mut() {
+            if [framebuffer.depth, framebuffer.stencil, framebuffer.depth_stencil].contains(&id) {
+                framebuffer.status_override = Self::logical_framebuffer_status(framebuffer, &self.depth_buffers);
             }
         }
         Ok(())
@@ -2004,6 +3518,8 @@ impl Context {
                 attachments: 0,
                 deleted: false,
                 extent: [0; 2],
+                depth: 0,
+                target: 0,
                 format: 0,
                 mip_levels: None,
             },
@@ -2021,7 +3537,11 @@ impl Context {
             Some(buffer) if !buffer.deleted => buffer,
             _ => return Err(GlError(0x0502).into()),
         };
-        if !matches!(format, 0x81a5 | 0x8056 | 0x8d62 | 0x8057 | 0x8d48 | 0x84f9) {
+        if !matches!(format, 0x81a5 | 0x8056 | 0x8d62 | 0x8057 | 0x8d48 | 0x84f9)
+            && !(self.webgl_version == 2 && matches!(format,
+                0x8058 | 0x8051 | 0x8229 | 0x822b | 0x8c43 | 0x881a | 0x8814 | 0x822d
+                | 0x822f | 0x822e | 0x8230 | 0x81a6 | 0x8cac | 0x88f0 | 0x8cad))
+        {
             return Err(GlError(0x0500).into());
         }
         if width > 4096 || height > 4096 {
@@ -2091,7 +3611,11 @@ impl Context {
     }
 
     pub(crate) fn framebuffer_renderbuffer(&mut self, attachment: u32, id: u32) -> Result<()> {
-        if !matches!(attachment, 0x8ce0 | 0x8d00 | 0x8d20 | 0x821a) {
+        let is_color = (0x8ce0..=0x8ce7).contains(&attachment);
+        if !is_color && !matches!(attachment, 0x8d00 | 0x8d20 | 0x821a) {
+            return Err(GlError(0x0500).into());
+        }
+        if attachment > 0x8ce0 && self.webgl_version != 2 {
             return Err(GlError(0x0500).into());
         }
         if self.current_framebuffer == 0 { return Err(GlError(0x0502).into()); }
@@ -2101,10 +3625,13 @@ impl Context {
                 _ => return Err(GlError(0x0502).into()),
             }
         };
-        if attachment == 0x8ce0 {
+        if is_color {
             unsafe { (self.framebuffer_api.renderbuffer)(0x8d40, attachment, 0x8d41, native); }
             self.check_error()?;
-            self.set_color_attachment(if id == 0 { ColorAttachment::None } else { ColorAttachment::Renderbuffer(id) });
+            self.set_color_attachment_at(
+                (attachment - 0x8ce0) as usize,
+                if id == 0 { ColorAttachment::None } else { ColorAttachment::Renderbuffer(id) },
+            );
             return Ok(());
         }
         let framebuffer = &self.framebuffers[&self.current_framebuffer];
@@ -2185,10 +3712,12 @@ impl Context {
         // temporarily shadowed by a combined depth/stencil attachment on an unbound framebuffer.
         self.depth_buffers.get_mut(&id).unwrap().deleted = true;
         if let Some(framebuffer) = self.framebuffers.get_mut(&self.current_framebuffer) {
-            if framebuffer.color == ColorAttachment::Renderbuffer(id) {
-                unsafe { (self.framebuffer_api.renderbuffer)(0x8d40, 0x8ce0, 0x8d41, 0); }
-                framebuffer.color = ColorAttachment::None;
-                self.depth_buffers.get_mut(&id).unwrap().attachments -= 1;
+            for (index, slot) in framebuffer.colors.iter_mut().enumerate() {
+                if *slot == ColorAttachment::Renderbuffer(id) {
+                    unsafe { (self.framebuffer_api.renderbuffer)(0x8d40, 0x8ce0 + index as u32, 0x8d41, 0); }
+                    *slot = ColorAttachment::None;
+                    self.depth_buffers.get_mut(&id).unwrap().attachments -= 1;
+                }
             }
             for slot in [&mut framebuffer.depth, &mut framebuffer.stencil, &mut framebuffer.depth_stencil] {
                 if *slot == id {
@@ -2378,6 +3907,18 @@ impl Context {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires OBSCURA_WEBGL_RUNTIME_DIR and native Linux graphics support"]
+    fn request_extension_grants_vertex_array_object() {
+        let runtime = std::env::var_os("OBSCURA_WEBGL_RUNTIME_DIR").unwrap();
+        let mut context = Context::new(Path::new(&runtime), 1, 1).unwrap();
+        let granted = context.request_extension(0).unwrap();
+        assert!(granted, "VAO extension should be granted");
+        context.create_vertex_array(1).unwrap();
+        context.bind_vertex_array(1).unwrap();
+        assert!(context.is_vertex_array(1).unwrap());
+    }
 
     #[test]
     #[ignore = "requires OBSCURA_WEBGL_RUNTIME_DIR and native Linux graphics support"]
@@ -2768,7 +4309,7 @@ mod tests {
     #[ignore = "requires OBSCURA_WEBGL_RUNTIME_DIR and native Linux graphics support"]
     fn stencil_state_drives_pixels_and_validates_effective_front_back_masks() {
         let runtime = std::env::var_os("OBSCURA_WEBGL_RUNTIME_DIR").unwrap();
-        let mut context = Context::new_with_stencil(Path::new(&runtime),1,1,true,true,true).unwrap();
+        let mut context = Context::new_with_stencil(Path::new(&runtime),1,1,true,true,true,1).unwrap();
         stencil_test_program(&mut context);
         let parameter = |context: &Context,pname| u32::from_le_bytes(context.parameter(pname).unwrap()[8..12].try_into().unwrap());
         assert_eq!(parameter(&context,0x0d57),8);
@@ -2816,7 +4357,7 @@ mod tests {
     #[ignore = "requires OBSCURA_WEBGL_RUNTIME_DIR and native Linux graphics support"]
     fn stencil_only_resize_preserves_author_state() {
         let runtime = std::env::var_os("OBSCURA_WEBGL_RUNTIME_DIR").unwrap();
-        let mut context = Context::new_with_stencil(Path::new(&runtime),2,2,true,false,true).unwrap();
+        let mut context = Context::new_with_stencil(Path::new(&runtime),2,2,true,false,true,1).unwrap();
         let scissor = context.parameter(0x0c10).unwrap();
         let dimensions: Vec<_> = scissor[8..24].as_chunks::<4>().0.iter()
             .map(|bytes| i32::from_le_bytes(*bytes)).collect();

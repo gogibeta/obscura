@@ -2328,6 +2328,76 @@ impl DomTree {
         imported_root
     }
 
+    /// Moves a node together with its subtree from `source` into this tree
+    /// (DOM adoption): the copy is detached, the caller removes the source
+    /// subtree. Returns the new root and the (source, copy) id mapping for
+    /// every copied node so JS wrappers can be rebound.
+    pub fn adopt_from(
+        &self,
+        source: &DomTree,
+        source_node_id: NodeId,
+    ) -> Option<(NodeId, Vec<(NodeId, NodeId)>)> {
+        if source.is_shadow_root(source_node_id) {
+            return None;
+        }
+        let mut adopted_root = None;
+        let mut mapping = Vec::new();
+        let mut stack: Vec<(Option<NodeId>, NodeId)> = vec![(None, source_node_id)];
+        while let Some((dest_parent, src_id)) = stack.pop() {
+            let (node_data, parser_started) = {
+                let source_inner = source.inner.borrow();
+                match source_inner.nodes.get(src_id.index()) {
+                    Some(Some(node)) => (node.data.clone(), source_inner.node_generations.as_ref()
+                        .is_some_and(|metadata| metadata.parser_started_scripts.contains(&src_id))),
+                    _ => continue,
+                }
+            };
+            let new_id = self.new_node(node_data);
+            if parser_started {
+                self.mark_parser_script_started(new_id);
+            }
+            if let Some(mut state) = source.form_control_state(src_id) {
+                state.indeterminate = false;
+                self.update_form_control_state(new_id, |control| *control = state);
+            }
+            mapping.push((src_id, new_id));
+            if let Some(dest_parent) = dest_parent {
+                self.append_child(dest_parent, new_id);
+            } else {
+                adopted_root = Some(new_id);
+            }
+            let src_contents = {
+                let inner = self.inner.borrow();
+                match inner.nodes.get(new_id.index()).and_then(|n| n.as_ref()) {
+                    Some(node) => match &node.data {
+                        NodeData::Element { template_contents, .. } => *template_contents,
+                        _ => None,
+                    },
+                    None => None,
+                }
+            };
+            if let Some(src_contents) = src_contents {
+                let dest_contents = self.new_node(NodeData::Document);
+                {
+                    let mut inner = self.inner.borrow_mut();
+                    if let Some(Some(node)) = inner.nodes.get_mut(new_id.index()) {
+                        if let NodeData::Element { template_contents, .. } = &mut node.data {
+                            *template_contents = Some(dest_contents);
+                        }
+                    }
+                }
+                mapping.push((src_contents, dest_contents));
+                for child_id in source.children(src_contents).into_iter().rev() {
+                    stack.push((Some(dest_contents), child_id));
+                }
+            }
+            for child_id in source.children(src_id).into_iter().rev() {
+                stack.push((Some(new_id), child_id));
+            }
+        }
+        adopted_root.map(|root| (root, mapping))
+    }
+
     pub fn len(&self) -> usize {
         let inner = self.inner.borrow();
         inner.nodes.len() - inner.free_list.len()

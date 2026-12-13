@@ -39,6 +39,9 @@ const __obscuraCore = globalThis.Deno.core;
     '__obscura_hasPendingLoadDelayingScripts', '__obscura_hasPendingParserBlockingScripts',
     '__obscura_nextPendingTimeoutDelay',
     '__obscura_hw', '__obscura_mem',
+    '__obscura_identity_screen_w', '__obscura_identity_screen_h',
+    '__obscura_identity_avail_w', '__obscura_identity_avail_h',
+    '__obscura_dpr', '__obscura_touch',
     '__documentReadyState__', '__currentUrl',
     // internal helpers (var-declared throughout the file)
     '__processDynScriptQueue', '_decodeDataScriptUrl', '_markNative', '_fpRand', '_fpNoise',
@@ -720,6 +723,70 @@ function _fpRand(salt) {
 function _fpNoise(x, y, channel) {
   return (_fpRand(x * 7919 + y * 6271 + channel * 8923) - 0.5) * 4;
 }
+// The fingerprint seed must be identical in every realm of a context:
+// real browsers render the same canvas hash in the main frame and in
+// iframes, so a per-realm random seed is itself a bot signal. Derive it
+// from the identity (stable for a given device profile), falling back to
+// the browsing-context id when no identity is present.
+function _identityFontFamilies() {
+  let platform = '';
+  try { platform = _identityValue('platform') || ''; } catch (e) {}
+  if (platform === 'MacIntel') {
+    return new Set([
+      'helvetica neue', 'geneva', 'kohinoor devanagari medium', 'luminari',
+      'pingfang hk light', 'american typewriter semibold', 'futura bold',
+      'signpainter-housescript semibold', 'inaimathi bold', 'galvji',
+      'mukta mahee regular', 'noto sans gunjala gondi regular',
+      'noto sans masaram gondi regular', 'noto serif yezidi regular',
+      'apple sd gothic neo extrabold', 'stix two math regular',
+      'stix two text regular', 'noto sans canadian aboriginal regular',
+      'helvetica', 'arial', 'arial black', 'comic sans ms', 'courier new',
+      'georgia', 'impact', 'lucida grande', 'menlo', 'monaco', 'palatino',
+      'times new roman', 'trebuchet ms', 'verdana', 'apple color emoji',
+      'avenir', 'avenir next', 'futura', 'gill sans', 'optima', 'zapfino',
+      'marker felt', 'chalkboard se', 'pingfang sc', 'pingfang tc',
+      'hiragino sans', 'hiragino kaku gothic pron', 'apple gothic',
+      'applemyungjo', 'sf pro text', 'sf pro display', 'new york',
+    ]);
+  }
+  return new Set([
+    'cambria math', 'lucida console', 'aldhabi', 'gadugi', 'myanmar text',
+    'nirmala ui', 'leelawadee ui', 'javanese text', 'segoe ui emoji',
+    'hololens mdl2 assets', 'segoe mdl2 assets', 'bahnschrift', 'ink free',
+    'segoe fluent icons', 'arial', 'arial black', 'calibri', 'cambria',
+    'candara', 'comic sans ms', 'consolas', 'constantia', 'corbel',
+    'courier new', 'ebrima', 'franklin gothic medium', 'gabriola',
+    'georgia', 'impact', 'lucida sans unicode', 'malgun gothic', 'marlett',
+    'microsoft himalaya', 'microsoft jhenghei', 'microsoft new tai lue',
+    'microsoft phagspa', 'microsoft sans serif', 'microsoft tai le',
+    'microsoft yahei', 'microsoft yi baiti', 'mingliu-extb',
+    'mongolian baiti', 'ms gothic', 'ms pgothic', 'ms sans serif',
+    'ms serif', 'mv boli', 'palatino linotype', 'segoe print',
+    'segoe script', 'segoe ui', 'segoe ui historic', 'segoe ui symbol',
+    'simsun', 'simsun-extb', 'sitka', 'sylfaen', 'symbol', 'tahoma',
+    'times new roman', 'trebuchet ms', 'verdana', 'webdings', 'wingdings',
+    'yu gothic',
+  ]);
+}
+function _fpSeedFromIdentity() {
+  let parts = [];
+  try {
+    if (typeof _identityValue === 'function') {
+      for (const name of ['userAgent', 'gpuVendor', 'gpuRenderer', 'hardwareConcurrency', 'deviceMemory', 'platform']) {
+        const value = _identityValue(name);
+        if (value !== null && value !== undefined) parts.push(String(value));
+      }
+    }
+  } catch (e) {}
+  if (!parts.length) parts.push('ctx:' + (_realmContextId >>> 0));
+  const text = parts.join('|');
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h | 0;
+}
 
 var _fpCache = null;
 // Parenthesized helpers retain compiled bytecode in the startup snapshot.
@@ -778,15 +845,25 @@ const _getFp = (function _getFp() {
   let cfp = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUg';
   for (let i = 0; i < 40; i++) cfp += chars[Math.floor(_fpRand(500 + i) * 64)];
   cfp += '==';
+  // Identity values win over the randomized pools: one recorded device
+  // drives GPU and audio, so the fingerprint stays stable across loads.
+  const idv = (name) => {
+    try { return typeof _identityValue === 'function' ? _identityValue(name) : null; }
+    catch (e) { return null; }
+  };
   _fpCache = {
-    gpu: gpuPool[idx], gpuVendor: gpuVendorPool[idx],
-    audioBaseLatency: 0.002 + _fpRand(100) * 0.008,
-    audioSampleRate: [44100, 48000][Math.floor(_fpRand(101) * 2)],
-    compThreshold: -24 + (_fpRand(102) - 0.5) * 4,
-    compKnee: 30 + (_fpRand(103) - 0.5) * 4,
-    compRatio: 12 + (_fpRand(104) - 0.5) * 4,
-    batteryLevel: 0.5 + _fpRand(200) * 0.5,
-    batteryCharging: _fpRand(201) > 0.3,
+    gpu: idv('gpuRenderer') || gpuPool[idx],
+    gpuVendor: idv('gpuVendor') || gpuVendorPool[idx],
+    audioBaseLatency: idv('audioBaseLatency') ?? (0.002 + _fpRand(100) * 0.008),
+    audioSampleRate: idv('audioSampleRate') || [44100, 48000][Math.floor(_fpRand(101) * 2)],
+    audioMaxChannelCount: idv('audioMaxChannelCount') || 2,
+    // DynamicsCompressor defaults are fixed by the WebAudio spec; the
+    // fingerprint comes from rendered audio, not randomized parameters.
+    compThreshold: -24,
+    compKnee: 30,
+    compRatio: 12,
+    batteryLevel: 1,
+    batteryCharging: true,
     screen: screenPool[Math.floor(_fpRand(300) * screenPool.length)],
     canvasFingerprint: cfp,
   };
@@ -2813,6 +2890,38 @@ function _removeNode(parent, child, suppress, method = "removeChild") {
 // that still has a parent is removed from it first, which old-parent
 // observers see as a removal (adopt runs "remove" before inserting).
 function _insertOneNode(parent, node, child, method, queueOldParentRecord) {
+  // Cross-document insertion adopts the node into the parent's tree first:
+  // the native copy lands detached in this realm's tree and every wrapper in
+  // the moved subtree is rebound to its new native id.
+  if (node._treeFrameId !== undefined && node._treeFrameId !== _realmFrameId) {
+    let adopted = null;
+    try {
+      adopted = JSON.parse(__obscuraCore.ops.op_adopt_node(node._treeFrameId, node._nid, _realmFrameId));
+    } catch (_) {}
+    if (!adopted) {
+      throw _mutationError(method, "The new child element contains the parent.", "HierarchyRequestError", parent);
+    }
+    const idMap = new Map(adopted.map);
+    const dstView = _nodeDocumentOf(parent)?.defaultView;
+    const stack = [node];
+    while (stack.length) {
+      const wrapper = stack.pop();
+      const next = idMap.get(wrapper._nid);
+      if (next !== undefined) {
+        wrapper._nid = next;
+        wrapper._treeFrameId = _realmFrameId;
+        _cache.set(next, wrapper);
+        // The wrapper's methods route through its creating realm's native
+        // tree; after the move they must route through this realm's tree.
+        const Ctor = dstView && wrapper.constructor && dstView[wrapper.constructor.name];
+        if (Ctor && Ctor.prototype && Ctor.prototype !== Object.getPrototypeOf(wrapper)) {
+          try { Object.setPrototypeOf(wrapper, Ctor.prototype); } catch (_) {}
+        }
+      }
+      const kids = wrapper.childNodes;
+      if (kids) for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+    }
+  }
   let leavingCustomElements = null;
   if (node._shadowParent) {
     node._shadowParent.removeChild(node);
@@ -2937,7 +3046,7 @@ class Node {
   static DOCUMENT_POSITION_CONTAINED_BY = 16;
   static DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC = 32;
 
-  constructor(nid) { this._nid = nid; }
+  constructor(nid) { this._nid = nid; this._treeFrameId = _realmFrameId; }
   get nodeType() { return +_dom("node_type", this._nid); }
   get nodeName() { return _domParse("node_name", this._nid) || ""; }
   get ownerDocument() { return _nodeDocumentOf(this); }
@@ -5862,13 +5971,7 @@ class Element extends Node {
     return null;
   }
   _rectFromRenderGeometry(geometry) {
-    const x = geometry.x, y = geometry.y;
-    const width = geometry.width, height = geometry.height;
-    const rect = {
-      x, y, width, height,
-      top: y, right: x + width, bottom: y + height, left: x,
-      toJSON() { return this; },
-    };
+    const rect = new DOMRect(geometry.x, geometry.y, geometry.width, geometry.height);
     Object.defineProperty(rect, "__obscuraViewportFixed", {
       value: !!geometry.viewportFixed,
       enumerable: false,
@@ -6040,11 +6143,7 @@ class Element extends Node {
       if (geometry) return this._rectFromRenderGeometry(geometry);
       // CSSOM View: an element without an associated box has an all-zero
       // bounding rect. Do not leak the non-render 100x20 compatibility cell.
-      return {
-        x: 0, y: 0, width: 0, height: 0,
-        top: 0, right: 0, bottom: 0, left: 0,
-        toJSON() { return this; },
-      };
+      return new DOMRect(0, 0, 0, 0);
     }
     // Default (non-render) builds keep viewport-sized roots. Without this
     // synthetic fallback every hit test against them clips down to a 100x20
@@ -6052,11 +6151,7 @@ class Element extends Node {
     if (this._isViewportRoot()) {
       const vw = globalThis.innerWidth || 1280;
       const vh = globalThis.innerHeight || 720;
-      return {
-        x: 0, y: 0, width: vw, height: vh,
-        top: 0, right: vw, bottom: vh, left: 0,
-        toJSON() { return this; },
-      };
+      return new DOMRect(0, 0, vw, vh);
     }
     // No layout engine (default build): synthesize a deterministic position
     // from the node id so Playwright's actionability polling still gets a
@@ -6069,11 +6164,7 @@ class Element extends Node {
     const row = (((cell * 13) | 0) >> 0) % rowsPerScreen;
     const x = 10 + col * GX;
     const y = 10 + row * GY;
-    return {
-      x, y, width: CW, height: CH,
-      top: y, right: x + CW, bottom: y + CH, left: x,
-      toJSON() { return this; },
-    };
+    return new DOMRect(x, y, CW, CH);
   }
   getClientRects() {
     const geometry = this._renderBoxGeometry();
@@ -7575,14 +7666,30 @@ class HTMLImageElement extends Element {
     }
   }
 
+  _renderedImageSize() {
+    if (!this.isConnected || this._renderBoxGeometry() === null) return null;
+    const metrics = this._renderBoxMetrics();
+    if (!metrics) return null;
+    const style = globalThis.getComputedStyle(this);
+    const padX = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0);
+    const padY = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0);
+    return {
+      width: Math.round(Math.max(0, metrics.clientWidth - padX)),
+      height: Math.round(Math.max(0, metrics.clientHeight - padY)),
+    };
+  }
   get width() {
     const value = Number.parseInt(this.getAttribute("width") || "", 10);
-    return Number.isFinite(value) && value >= 0 ? value : this._imageNaturalWidth;
+    if (Number.isFinite(value) && value >= 0) return value;
+    const rendered = this._renderedImageSize();
+    return rendered ? rendered.width : this._imageNaturalWidth;
   }
   set width(value) { this.setAttribute("width", Math.max(0, Number(value) || 0)); }
   get height() {
     const value = Number.parseInt(this.getAttribute("height") || "", 10);
-    return Number.isFinite(value) && value >= 0 ? value : this._imageNaturalHeight;
+    if (Number.isFinite(value) && value >= 0) return value;
+    const rendered = this._renderedImageSize();
+    return rendered ? rendered.height : this._imageNaturalHeight;
   }
   set height(value) { this.setAttribute("height", Math.max(0, Number(value) || 0)); }
 
@@ -7837,7 +7944,39 @@ class HTMLMediaElement extends Element {
   static HAVE_CURRENT_DATA = 2;
   static HAVE_FUTURE_DATA = 3;
   static HAVE_ENOUGH_DATA = 4;
-  canPlayType(_type) { return ''; }
+  canPlayType(type) {
+    // Chrome desktop codec support: known containers return "maybe" bare
+    // and "probably" when a supported codec is named; unsupported codecs
+    // return "". Returning "" for everything is a headless tell.
+    if (typeof type !== 'string' || !type) return '';
+    const parts = type.toLowerCase().split(';').map(part => part.trim());
+    const mime = parts[0];
+    let codecs = [];
+    for (const part of parts.slice(1)) {
+      const match = part.match(/^codecs\s*=\s*"?([^"]*)"?$/);
+      if (match) codecs = match[1].split(',').map(codec => codec.trim()).filter(Boolean);
+    }
+    const has = (...names) => codecs.some(codec => names.some(name => codec === name || codec.startsWith(name + '.')));
+    const pick = (supported, bare = 'maybe') => {
+      if (!codecs.length) return bare;
+      return has(...supported) ? 'probably' : '';
+    };
+    switch (mime) {
+      case 'audio/mpeg': case 'audio/mp3': return pick(['mp3', 'mp4a'], 'probably');
+      case 'audio/ogg': return pick(['vorbis', 'opus', 'flac']);
+      case 'audio/wav': case 'audio/x-wav': case 'audio/wave': return pick(['1', 'pcm']);
+      case 'audio/mp4': case 'audio/x-m4a': case 'audio/m4a': return pick(['mp4a']);
+      case 'audio/aac': case 'audio/x-aac': return pick(['mp4a', 'aac']);
+      case 'audio/flac': case 'audio/x-flac': return pick(['flac'], 'probably');
+      case 'audio/webm': return pick(['opus', 'vorbis']);
+      case 'audio/opus': return pick(['opus'], 'probably');
+      case 'video/mp4': case 'video/x-m4v': return pick(['avc1', 'mp4a', 'av01', 'vp09']);
+      case 'video/webm': return pick(['vp8', 'vp9', 'vp09', 'av01', 'opus', 'vorbis']);
+      case 'video/ogg': return pick(['theora', 'vorbis', 'opus']);
+      case 'video/quicktime': return '';
+      default: return '';
+    }
+  }
   load() {}
   play() {
     return Promise.reject(new DOMException(
@@ -8369,7 +8508,7 @@ function PluginArray(items) {
 }
 PluginArray.prototype = Object.create(Array.prototype);
 PluginArray.prototype.constructor = PluginArray;
-PluginArray.prototype.item = function(i) { return this[i] || null; };
+PluginArray.prototype.item = function(i) { return this[i >>> 0] || null; };
 PluginArray.prototype.namedItem = function(name) {
   for (var _pi = 0; _pi < this.length; _pi++) {
     if (this[_pi].name === name) return this[_pi];
@@ -8397,7 +8536,7 @@ function Plugin(name, filename, description, mimeTypes) {
   for (var _i = 0; _i < mt.length; _i++) this[_i] = mt[_i];
   this.length = mt.length;
 }
-Plugin.prototype.item = function(i) { return this[i] || null; };
+Plugin.prototype.item = function(i) { return this[i >>> 0] || null; };
 Plugin.prototype.namedItem = function(name) {
   for (var _i = 0; _i < this.length; _i++) if (this[_i] && this[_i].type === name) return this[_i];
   return null;
@@ -8421,7 +8560,7 @@ function MimeTypeArray(items) {
   for (var _i = 0; _i < items.length; _i++) this[_i] = items[_i];
   this.length = items.length;
 }
-MimeTypeArray.prototype.item = function(i) { return this[i] || null; };
+MimeTypeArray.prototype.item = function(i) { return this[i >>> 0] || null; };
 MimeTypeArray.prototype.namedItem = function(name) {
   for (var _i = 0; _i < this.length; _i++) if (this[_i] && this[_i].type === name) return this[_i];
   return null;
@@ -8477,7 +8616,7 @@ globalThis.NetworkInformation = NetworkInformation;
 globalThis.ContentIndex = class ContentIndex {};
 
 function _chromeMajor() {
-  var m = (globalThis.__obscura_ua || '').match(/Chrome\/(\d+)/);
+  var m = (_identityValue('userAgent') || globalThis.__obscura_ua || '').match(/Chrome\/(\d+)/);
   return m ? (m[1] | 0) : 145;
 }
 // Chromium derives the sec-ch-ua GREASE brand, version, and brand order
@@ -8489,6 +8628,8 @@ var _GREASE_CHARS = [' ', '(', ':', '-', '.', '/', ')', ';', '=', '?', '_'];
 var _GREASE_VER = ['8', '99', '24'];
 var _BRAND_PERMS = [[0,1,2],[0,2,1],[1,0,2],[1,2,0],[2,0,1],[2,1,0]];
 function _uaBrands() {
+  var native = _identityValue('uaBrands');
+  if (native) return native;
   var seed = _chromeMajor();
   var grease = {
     brand: 'Not' + _GREASE_CHARS[seed % 11] + 'A' + _GREASE_CHARS[(seed + 1) % 11] + 'Brand',
@@ -8503,36 +8644,21 @@ function _uaBrands() {
   return [ordered[p[0]], ordered[p[1]], ordered[p[2]]];
 }
 
+// Native identity values from Rust state (op_identity_value). Page script
+// cannot reach that state, so these answers survive tampering with the
+// legacy __obscura_* globals. Returns null when no identity is applied.
+function _identityValue(name) {
+  try {
+    var raw = __obscuraCore.ops.op_identity_value(name, _realmFrameId);
+    return raw === 'null' ? null : JSON.parse(raw);
+  } catch (e) {
+    return null;
+  }
+}
+
 // Fingerprint surfaces (UA, plugins, webdriver, etc.) live on the prototype
 // hop below, not as own props here: own accessors are a bot tell.
 globalThis.navigator = {
-  onLine: true, cookieEnabled: true,
-  maxTouchPoints: 0,
-  vendor: "Google Inc.", product: "Gecko", productSub: "20030107",
-  doNotTrack: null,
-  connection: new NetworkInformation(),
-  pdfViewerEnabled: true,
-  userAgentData: {
-    mobile: false,
-    get brands() { return _uaBrands(); },
-    get platform() { return globalThis.__obscura_ua_platform || "Windows"; },
-    getHighEntropyValues(hints) {
-      var brands = _uaBrands();
-      return Promise.resolve({
-        architecture: "x86",
-        bitness: "64",
-        brands: brands,
-        fullVersionList: brands.map(function(b) { return {brand: b.brand, version: b.version + ".0.0.0"}; }),
-        mobile: false,
-        model: "",
-        platform: globalThis.__obscura_ua_platform || "Windows",
-        platformVersion: globalThis.__obscura_ua_platform_version || "15.0.0",
-        uaFullVersion: _chromeMajor() + ".0.0.0",
-        wow64: false,
-      });
-    },
-    toJSON() { return {brands:this.brands,mobile:this.mobile,platform:this.platform}; },
-  },
   serviceWorker: { ready: Promise.resolve(), register(){return Promise.resolve();}, getRegistrations(){return Promise.resolve([]);}, controller: null, oncontrollerchange: null, onmessage: null, addEventListener(){}, removeEventListener(){}, dispatchEvent(event){_demoteAuthorEvent(event);return true;} },
   mediaDevices: {
     enumerateDevices() {
@@ -8605,51 +8731,127 @@ globalThis.navigator = {
   var _navProto = Object.create(Navigator.prototype);
 
   function defGetter(key, fn) {
-    _markNative(fn);
+    try { Object.defineProperty(fn, 'name', { value: 'get ' + key, configurable: true }); } catch (e) {}
+    _markNativeAs(fn, 'function get ' + key + '() { [native code] }');
     Object.defineProperty(_navProto, key, {
       get: fn, set: undefined, enumerable: true, configurable: true,
     });
   }
 
-  defGetter('webdriver', function() { return false; });
+  defGetter('webdriver', function() {
+    var v = _identityValue('webdriver');
+    return v === null ? false : v;
+  });
   defGetter('userAgent', function() {
-    return globalThis.__obscura_ua ||
+    return _identityValue('userAgent') || globalThis.__obscura_ua ||
       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
       "(KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36";
   });
   defGetter('appVersion', function() {
-    return (globalThis.__obscura_ua ||
+    return _identityValue('appVersion') || (_identityValue('userAgent') || globalThis.__obscura_ua ||
       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
       "(KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36").replace('Mozilla/', '');
   });
   defGetter('platform', function() {
-    return globalThis.__obscura_platform || "Win32";
+    return _identityValue('platform') || globalThis.__obscura_platform || "Win32";
   });
-  defGetter('language', function() { return globalThis.__obscura_language || "en-US"; });
+  defGetter('language', function() {
+    return _identityValue('language') || globalThis.__obscura_language || "en-US";
+  });
   defGetter('languages', function() {
+    var native = _identityValue('languages');
+    if (native) return native;
     const language = globalThis.__obscura_language || "en-US";
     const base = language.split('-')[0];
     return base !== language ? [language, base] : [language];
   });
 
   // Cache plugins/mimeTypes so navigator.plugins === navigator.plugins.
-  var _plugins = new PluginArray([
-    new Plugin("PDF Viewer", "internal-pdf-viewer", "Portable Document Format", []),
-    new Plugin("Chrome PDF Viewer", "internal-pdf-viewer", "Portable Document Format", []),
-    new Plugin("Chromium PDF Viewer", "internal-pdf-viewer", "Portable Document Format", []),
-    new Plugin("Microsoft Edge PDF Viewer", "internal-pdf-viewer", "Portable Document Format", []),
-    new Plugin("WebKit built-in PDF", "internal-pdf-viewer", "Portable Document Format", []),
-  ]);
-  var _mimeTypes = new MimeTypeArray([
+  // Chrome's PDF plugins each expose both PDF mime types, and the mime
+  // types point back at an enabled plugin.
+  var _pdfMimeTypes = [
     new MimeType("application/pdf", "Portable Document Format", "pdf", null),
     new MimeType("text/pdf", "Portable Document Format", "pdf", null),
+  ];
+  var _plugins = new PluginArray([
+    new Plugin("PDF Viewer", "internal-pdf-viewer", "Portable Document Format", _pdfMimeTypes),
+    new Plugin("Chrome PDF Viewer", "internal-pdf-viewer", "Portable Document Format", _pdfMimeTypes),
+    new Plugin("Chromium PDF Viewer", "internal-pdf-viewer", "Portable Document Format", _pdfMimeTypes),
+    new Plugin("Microsoft Edge PDF Viewer", "internal-pdf-viewer", "Portable Document Format", _pdfMimeTypes),
+    new Plugin("WebKit built-in PDF", "internal-pdf-viewer", "Portable Document Format", _pdfMimeTypes),
   ]);
+  _pdfMimeTypes[0].enabledPlugin = _plugins[0];
+  _pdfMimeTypes[1].enabledPlugin = _plugins[0];
+  var _mimeTypes = new MimeTypeArray(_pdfMimeTypes);
   defGetter('plugins', function() { return _plugins; });
   defGetter('mimeTypes', function() { return _mimeTypes; });
 
-  // Values set per-page by __obscura_init (avoids own data props on navigator).
-  defGetter('hardwareConcurrency', function() { return globalThis.__obscura_hw || 8; });
-  defGetter('deviceMemory', function() { return globalThis.__obscura_mem || 8; });
+  // Identity-backed values come from Rust state via op_identity_value;
+  // the __obscura_* globals remain only as the no-identity fallback.
+  defGetter('hardwareConcurrency', function() {
+    var v = _identityValue('hardwareConcurrency');
+    return v === null ? (globalThis.__obscura_hw || 8) : v;
+  });
+  defGetter('deviceMemory', function() {
+    var v = _identityValue('deviceMemory');
+    return v === null ? (globalThis.__obscura_mem || 8) : v;
+  });
+  defGetter('maxTouchPoints', function() {
+    var v = _identityValue('maxTouchPoints');
+    if (v !== null) return v;
+    return Number.isFinite(globalThis.__obscura_touch) ? globalThis.__obscura_touch : 0;
+  });
+
+  // Chrome exposes these on Navigator.prototype, not as own data props.
+  defGetter('onLine', function() { return true; });
+  defGetter('cookieEnabled', function() { return true; });
+  defGetter('vendor', function() { return "Google Inc."; });
+  defGetter('product', function() { return "Gecko"; });
+  defGetter('productSub', function() { return "20030107"; });
+  defGetter('doNotTrack', function() { return null; });
+  defGetter('pdfViewerEnabled', function() { return true; });
+  var _connection = new NetworkInformation();
+  defGetter('connection', function() { return _connection; });
+
+  var _userAgentData = {
+    get brands() { return _uaBrands(); },
+    get mobile() {
+      var v = _identityValue('uaMobile');
+      return v === null ? false : v;
+    },
+    get platform() { return _identityValue('uaPlatform') || globalThis.__obscura_ua_platform || "Windows"; },
+    getHighEntropyValues(hints) {
+      // Low-entropy values are always present; high-entropy values only
+      // when hinted, matching Chrome's UADataValues shape.
+      var result = {
+        brands: _uaBrands(),
+        mobile: this.mobile,
+        platform: this.platform,
+      };
+      var wanted = {};
+      if (hints) {
+        for (var i = 0; i < hints.length; i++) wanted[hints[i]] = true;
+      }
+      if (wanted.architecture) result.architecture = _identityValue('uaArchitecture') || "x86";
+      if (wanted.bitness) result.bitness = _identityValue('uaBitness') || "64";
+      if (wanted.fullVersionList) {
+        result.fullVersionList = _identityValue('uaFullVersionList') ||
+          result.brands.map(function(b) { return {brand: b.brand, version: b.version + ".0.0.0"}; });
+      }
+      if (wanted.model) result.model = _identityValue('uaModel') || "";
+      if (wanted.platformVersion) {
+        result.platformVersion = _identityValue('uaPlatformVersion') || globalThis.__obscura_ua_platform_version || "15.0.0";
+      }
+      if (wanted.uaFullVersion) result.uaFullVersion = _identityValue('uaFullVersion') || (_chromeMajor() + ".0.0.0");
+      if (wanted.wow64) result.wow64 = _identityValue('uaWow64') || false;
+      if (wanted.formFactors) result.formFactors = _identityValue('uaFormFactors') || ["Desktop"];
+      return Promise.resolve(result);
+    },
+    toJSON() { return {brands:this.brands,mobile:this.mobile,platform:this.platform}; },
+  };
+  _markNative(_userAgentData.getHighEntropyValues);
+  _markNative(_userAgentData.toJSON);
+  defGetter('userAgentData', function() { return _userAgentData; });
 
   _navProto.share = _markNative(function share(data) {
     return Promise.reject(new DOMException('Not allowed', 'NotAllowedError'));
@@ -8701,28 +8903,47 @@ class Screen {
     this._w = w; this._h = h;
     this._availW = availW === undefined ? w : availW;
     this._availH = availH === undefined ? h - 40 : availH;
-    this.colorDepth = 24; this.pixelDepth = 24; this.availTop = 0; this.availLeft = 0;
     this.orientation = {type:'landscape-primary',angle:0,addEventListener(){},removeEventListener(){},dispatchEvent(event){_demoteAuthorEvent(event);return true;}};
   }
-  get width() { return this._w; }
-  get height() { return this._h; }
-  get availWidth() { return this._availW; }
-  get availHeight() { return this._availH; }
+  get width() { var v = _identityValue('screenWidth'); return v === null ? this._w : v; }
+  get height() { var v = _identityValue('screenHeight'); return v === null ? this._h : v; }
+  get availWidth() { var v = _identityValue('screenAvailWidth'); return v === null ? this._availW : v; }
+  get availHeight() { var v = _identityValue('screenAvailHeight'); return v === null ? this._availH : v; }
+  get colorDepth() { var v = _identityValue('screenColorDepth'); return v === null ? 24 : v; }
+  get pixelDepth() { var v = _identityValue('screenColorDepth'); return v === null ? 24 : v; }
+  get availTop() { return 0; }
+  get availLeft() { return 0; }
 }
-['width','height','availWidth','availHeight'].forEach(function(k) {
+['width','height','availWidth','availHeight','colorDepth','pixelDepth','availTop','availLeft'].forEach(function(k) {
   var d = Object.getOwnPropertyDescriptor(Screen.prototype, k);
   if (d && d.get) _markNative(d.get);
 });
 globalThis.Screen = Screen;
 globalThis.screen = new Screen(1920, 1080);
+function _identityScreen() {
+  var w = globalThis.__obscura_identity_screen_w;
+  var h = globalThis.__obscura_identity_screen_h;
+  return (Number.isFinite(w) && w > 0 && Number.isFinite(h) && h > 0) ? [w, h] : null;
+}
 function _applyScreenSize(w, h, emulated) {
+  var availW = w;
+  var availH = emulated ? h : h - 40;
+  var identity = _identityScreen();
+  if (!emulated && identity && w === identity[0] && h === identity[1]) {
+    if (Number.isFinite(globalThis.__obscura_identity_avail_w) && globalThis.__obscura_identity_avail_w > 0) {
+      availW = globalThis.__obscura_identity_avail_w;
+    }
+    if (Number.isFinite(globalThis.__obscura_identity_avail_h) && globalThis.__obscura_identity_avail_h > 0) {
+      availH = globalThis.__obscura_identity_avail_h;
+    }
+  }
   if (globalThis.screen instanceof Screen) {
     globalThis.screen._w = w;
     globalThis.screen._h = h;
-    globalThis.screen._availW = w;
-    globalThis.screen._availH = emulated ? h : h - 40;
+    globalThis.screen._availW = availW;
+    globalThis.screen._availH = availH;
   } else {
-    globalThis.screen = new Screen(w, h, w, emulated ? h : h - 40);
+    globalThis.screen = new Screen(w, h, availW, availH);
   }
 }
 globalThis.__obscura_set_screen_override = function(w, h, emulated) {
@@ -8737,7 +8958,7 @@ globalThis.__obscura_set_screen_override = function(w, h, emulated) {
   // Deleting them makes page initialization recreate read-only properties.
   globalThis.__obscura_screen_w = undefined;
   globalThis.__obscura_screen_h = undefined;
-  const fallback = _fp('screen');
+  const fallback = _identityScreen() || _fp('screen');
   _applyScreenSize(fallback[0], fallback[1], !!emulated);
 };
 globalThis.visualViewport = { width:1920, height:1000, offsetLeft:0, offsetTop:0, scale:1, addEventListener(){}, removeEventListener(){} };
@@ -11706,11 +11927,7 @@ function _runIntersectionRenderCheckpoint() {
   }
 }
 function _ioRect(x, y, width, height) {
-  return {
-    x, y, width, height,
-    top: y, left: x, right: x + width, bottom: y + height,
-    toJSON() { return this; },
-  };
+  return new DOMRectReadOnly(x, y, width, height);
 }
 function _ioMargins(value) {
   const parts = String(value || "0px").trim().split(/\s+/);
@@ -15912,28 +16129,50 @@ function _rngNodeLength(n) {
 // Index among siblings, computed in Rust (one op) instead of serializing the
 // whole childNodes list per call: the Range matrices call this heavily.
 function _rngNodeIndex(n) {
-  if (!n.parentNode) return 0;
-  return +_dom("node_index", n._nid);
+  const parent = n.parentNode;
+  if (!parent) return 0;
+  let index = 0;
+  for (const sibling of parent.childNodes) {
+    if (sibling === n || (sibling._treeFrameId === n._treeFrameId && sibling._nid === n._nid)) break;
+    index++;
+  }
+  return index;
 }
-function _rngSame(a, b) { return a === b || (!!a && !!b && a._nid === b._nid); }
-// Root nid in one op (callers only read ._nid), instead of an O(depth) walk.
-function _rngRoot(n) { return { _nid: +_dom("node_root", n._nid) }; }
+function _rngSame(a, b) {
+  return a === b || (!!a && !!b && a._treeFrameId === b._treeFrameId && a._nid === b._nid);
+}
+// Root identity in one walk (callers only read ._nid for equality). The
+// frame id is part of the identity so roots of different frame trees never
+// compare equal by a colliding native id.
+function _rngRoot(n) {
+  let root = n;
+  while (root && root.parentNode) root = root.parentNode;
+  return { _nid: (root ? root._treeFrameId : undefined) + ':' + (root ? root._nid : undefined) };
+}
 function _rngAncestors(n) { const a = []; let c = n; while (c) { a.push(c); c = c.parentNode; } return a; }
 // document (preorder) tree order: -1 if a precedes b, 1 if a follows b, 0 same.
-// Computed in Rust (one op) rather than walking ancestor chains over per-step
-// DOM ops, which made the large dom/ranges matrices time out.
+// Computed from ancestor chains in JS so it stays correct when the nodes
+// belong to another frame's tree, where native ids would resolve wrongly.
 function _rngOrder(a, b) {
   if (_rngSame(a, b)) return 0;
-  return +_dom("compare_order", a._nid, b._nid) || 0;
+  const ancestorsA = _rngAncestors(a).reverse();
+  const ancestorsB = _rngAncestors(b).reverse();
+  const count = Math.min(ancestorsA.length, ancestorsB.length);
+  for (let i = 0; i < count; i++) {
+    if (!_rngSame(ancestorsA[i], ancestorsB[i])) {
+      return _rngNodeIndex(ancestorsA[i]) < _rngNodeIndex(ancestorsB[i]) ? -1 : 1;
+    }
+  }
+  return ancestorsA.length < ancestorsB.length ? -1 : 1;
 }
 // Position of (nA,oA) relative to (nB,oB): -1 before, 0 equal, 1 after.
 function _rngCmp(nA, oA, nB, oB) {
   if (_rngSame(nA, nB)) return oA < oB ? -1 : (oA > oB ? 1 : 0);
   if (_rngOrder(nA, nB) > 0) return -_rngCmp(nB, oB, nA, oA);
-  if (_dom("is_inclusive_ancestor", nA._nid, nB._nid) === "true") { // nA is a strict ancestor of nB
+  if (_rngIsInclusiveAncestor(nA, nB)) { // nA is a strict ancestor of nB
     let child = nB;
-    while (child && child.parentNode && child.parentNode._nid !== nA._nid) child = child.parentNode;
-    if (child && child.parentNode && child.parentNode._nid === nA._nid && _rngNodeIndex(child) < oA) return 1;
+    while (child && child.parentNode && !_rngSame(child.parentNode, nA)) child = child.parentNode;
+    if (child && child.parentNode && _rngSame(child.parentNode, nA) && _rngNodeIndex(child) < oA) return 1;
     return -1;
   }
   return -1;
@@ -15942,9 +16181,14 @@ function _rngIsCharacterData(n) {
   const t = n.nodeType;
   return t === 3 || t === 4 || t === 7 || t === 8;
 }
-// One native walk up from n; Node.contains enumerates a's whole subtree.
+// One walk up from n; Node.contains enumerates a's whole subtree.
 function _rngIsInclusiveAncestor(a, n) {
-  return _rngSame(a, n) || _dom("is_inclusive_ancestor", a._nid, n._nid) === "true";
+  let current = n;
+  while (current) {
+    if (_rngSame(a, current)) return true;
+    current = current.parentNode;
+  }
+  return false;
 }
 // A node is contained when all of it lies between the boundary points, and
 // partially contained when it is an inclusive ancestor of just one of them.
@@ -16015,6 +16259,115 @@ function _rngCheckOffset(n, o) {
   if (n && n.nodeType === 10) throw new DOMException("Range boundary cannot be a DocumentType", "InvalidNodeTypeError");
   if (o < 0 || o > _rngNodeLength(n)) throw new DOMException("Range offset out of bounds", "IndexSizeError");
 }
+let _rangeMeasureContext = null;
+function _rangeTextSegmentRect(node, start, end) {
+  const parent = node.parentElement;
+  if (!parent || !parent.getBoundingClientRect) return null;
+  const parentRect = parent.getBoundingClientRect();
+  const text = node.data || '';
+  if (!text) return null;
+  let x = parentRect.x;
+  let width = parentRect.width;
+  try {
+    if (!_rangeMeasureContext) {
+      const canvas = document.createElement('canvas');
+      _rangeMeasureContext = canvas.getContext('2d');
+    }
+    const style = getComputedStyle(parent);
+    _rangeMeasureContext.font = style.font || ((style.fontSize || '16px') + ' ' + (style.fontFamily || 'sans-serif'));
+    x += _rangeMeasureContext.measureText(text.slice(0, start)).width;
+    width = _rangeMeasureContext.measureText(text.slice(start, end)).width;
+  } catch (_) {
+    x += parentRect.width * (start / text.length);
+    width = parentRect.width * ((end - start) / text.length);
+  }
+  return new DOMRect(x, parentRect.y, width, parentRect.height);
+}
+function _rangeClientRects(range) {
+  const rects = [];
+  if (!range || range.collapsed) return rects;
+  const cac = range.commonAncestorContainer;
+  if (!cac) return rects;
+  const sameNode = (a, b) => a === b
+    || (!!a && !!b && a._treeFrameId === b._treeFrameId && a._nid === b._nid);
+  const nodePath = (node) => {
+    const path = [];
+    let current = node;
+    while (current && !sameNode(current, cac)) {
+      const parent = current.parentNode;
+      if (!parent) break;
+      let index = 0;
+      for (const sibling of parent.childNodes) {
+        if (sameNode(sibling, current)) break;
+        index++;
+      }
+      path.unshift(index);
+      current = parent;
+    }
+    return path;
+  };
+  const boundaryPath = (container, offset) => {
+    const path = nodePath(container);
+    if (container.nodeType === 3 || container.nodeType === 4) {
+      const length = (container.data || '').length;
+      if (!path.length) return [offset / (length + 1)];
+      path[path.length - 1] += offset / (length + 1);
+      return path;
+    }
+    path.push(offset);
+    return path;
+  };
+  const cmpPath = (a, b) => {
+    const count = Math.min(a.length, b.length);
+    for (let i = 0; i < count; i++) {
+      if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
+    }
+    return a.length === b.length ? 0 : (a.length < b.length ? -1 : 1);
+  };
+  const startBoundary = boundaryPath(range._sc, range._so);
+  const endBoundary = boundaryPath(range._ec, range._eo);
+  const walk = (node) => {
+    if (!node) return;
+    const path = nodePath(node);
+    if (node.nodeType === 3 || node.nodeType === 4) {
+      const length = (node.data || '').length;
+      const endPath = path.slice();
+      if (endPath.length) endPath[endPath.length - 1] += 1;
+      else endPath.push(1);
+      if (cmpPath(path, endBoundary) < 0 && cmpPath(endPath, startBoundary) > 0) {
+        const start = sameNode(node, range._sc) ? range._so : 0;
+        const end = sameNode(node, range._ec) ? range._eo : length;
+        if (end > start) {
+          const rect = _rangeTextSegmentRect(node, start, end);
+          if (rect && (rect.width > 0 || rect.height > 0)) rects.push(rect);
+        }
+      }
+      return;
+    }
+    if (node.nodeType === 1 && !sameNode(node, cac)) {
+      const endPath = path.slice();
+      endPath[endPath.length - 1] += 1;
+      const fullyContained = cmpPath(path, startBoundary) >= 0 && cmpPath(endPath, endBoundary) <= 0;
+      if (fullyContained) {
+        if (node.getClientRects) {
+          for (const rect of node.getClientRects()) {
+            if (rect.width > 0 || rect.height > 0) rects.push(new DOMRect(rect.x, rect.y, rect.width, rect.height));
+          }
+        }
+        return;
+      }
+      if (cmpPath(endPath, startBoundary) <= 0 || cmpPath(path, endBoundary) >= 0) return;
+    }
+    const kids = node.childNodes;
+    if (kids) for (const child of kids) walk(child);
+  };
+  if (cac.nodeType === 3 || cac.nodeType === 4) {
+    walk(cac);
+  } else if (cac.childNodes) {
+    for (const child of cac.childNodes) walk(child);
+  }
+  return rects;
+}
 globalThis.Range = class Range {
   constructor() {
     const d = globalThis.document || null;
@@ -16027,9 +16380,12 @@ globalThis.Range = class Range {
   get collapsed() { return _rngSame(this._sc, this._ec) && this._so === this._eo; }
   get commonAncestorContainer() {
     if (!this._sc || !this._ec) return null;
-    const setA = new Set(_rngAncestors(this._sc).map(n => n._nid));
+    const ancestors = _rngAncestors(this._sc);
     let c = this._ec;
-    while (c) { if (setA.has(c._nid)) return c; c = c.parentNode; }
+    while (c) {
+      if (ancestors.some((ancestor) => _rngSame(ancestor, c))) return c;
+      c = c.parentNode;
+    }
     return null;
   }
   setStart(n, o) { _rngCheckOffset(n, o); this._sc = n; this._so = o; if (_rngRoot(n)._nid !== _rngRoot(this._ec)._nid || _rngCmp(this._sc, this._so, this._ec, this._eo) > 0) { this._ec = n; this._eo = o; } }
@@ -16214,18 +16570,19 @@ globalThis.Range = class Range {
   }
   detach() {}
   getBoundingClientRect() {
-    if (this.collapsed) return new DOMRect();
-    let cac = this.commonAncestorContainer;
-    while (cac && cac.nodeType !== 1 && cac.nodeType !== 9) cac = cac.parentNode;
-    if (cac && cac.getBoundingClientRect) {
-      const r = cac.getBoundingClientRect();
-      return new DOMRect(r.x, r.y, r.width, r.height);
+    const rects = _rangeClientRects(this);
+    if (!rects.length) return new DOMRect(0, 0, 0, 0);
+    let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+    for (const rect of rects) {
+      left = Math.min(left, rect.left);
+      top = Math.min(top, rect.top);
+      right = Math.max(right, rect.right);
+      bottom = Math.max(bottom, rect.bottom);
     }
-    return new DOMRect();
+    return new DOMRect(left, top, right - left, bottom - top);
   }
   getClientRects() {
-    if (this.collapsed) return new DOMRectList([]);
-    return new DOMRectList([this.getBoundingClientRect()]);
+    return new DOMRectList(_rangeClientRects(this));
   }
   static get START_TO_START() { return 0; }
   static get START_TO_END() { return 1; }
@@ -17301,19 +17658,46 @@ class _Canvas2D {
     }
     this._markPaintDamage();
   }
+  _fontFamilies() {
+    const value = String(this.font || '');
+    const sizeMatch = /(?:^|\s)(\d*\.?\d+)(?:px|pt|pc|in|cm|mm|em|rem|ex|ch|%)(?:\s*\/\s*[^\s]+)?\s+(.+)$/i.exec(value);
+    const listText = sizeMatch ? sizeMatch[2] : value;
+    return listText.split(',').map(part => part.trim().replace(/^(['"])(.*)\1$/, '$2').toLowerCase()).filter(Boolean);
+  }
+  _fontHash(text) {
+    let h = 0x811c9dc5;
+    for (let i = 0; i < text.length; i++) { h ^= text.charCodeAt(i); h = Math.imul(h, 0x01000193); }
+    return h >>> 0;
+  }
+  _resolvedFontFamily() {
+    const generics = ['serif', 'sans-serif', 'monospace', 'cursive', 'fantasy', 'system-ui', 'ui-serif', 'ui-sans-serif', 'ui-monospace', 'ui-rounded', 'emoji', 'math', 'fangsong'];
+    let families = [];
+    try { families = this._fontFamilies(); } catch (e) {}
+    let available = null;
+    try { available = _identityFontFamilies(); } catch (e) {}
+    for (const family of families) {
+      if (generics.includes(family)) return family;
+      if (available && available.has(family)) return family;
+      if (available) {
+        for (const known of available) if (family.startsWith(known + ' ')) return known;
+      }
+    }
+    return 'sans-serif';
+  }
   fillText(text, x, y) {
     const [r,g,b,a] = this._parseColor(this.fillStyle);
     const fontSize = parseInt(this.font) || 10;
     const scale = Math.max(1, Math.round(fontSize / 10));
     const str = String(text);
+    const famSeed = this._fontHash(this._resolvedFontFamily()) % 100000;
     let cx = Math.round(x);
     for (let i = 0; i < str.length; i++) {
       const code = str.charCodeAt(i);
       for (let row = 0; row < 7; row++) {
         for (let col = 0; col < 5; col++) {
-          const on = ((_fpRand(code * 100 + row * 10 + col) > 0.45) &&
+          const on = ((_fpRand(famSeed + code * 100 + row * 10 + col) > 0.45) &&
                       (row > 0 && row < 6 && col > 0 && col < 4)) ||
-                     (_fpRand(code * 200 + row * 7 + col) > 0.7);
+                     (_fpRand(famSeed + code * 200 + row * 7 + col) > 0.7);
           if (on) {
             for (let sy = 0; sy < scale; sy++) {
               for (let sx = 0; sx < scale; sx++) {
@@ -17329,9 +17713,39 @@ class _Canvas2D {
   }
   strokeText(text, x, y) { this.fillText(text, x, y); }
   measureText(t) {
-    const fontSize = parseInt(this.font) || 10;
-    const scale = Math.max(1, Math.round(fontSize / 10));
-    return { width: String(t).length * 6 * scale, actualBoundingBoxAscent: 7*scale, actualBoundingBoxDescent: 2*scale };
+    const fontSize = parseFloat(this.font) || 10;
+    const str = String(t);
+    const family = this._resolvedFontFamily();
+    let width = 0;
+    if (family === 'monospace' || family === 'ui-monospace') {
+      width = str.length * fontSize * 0.6;
+    } else {
+      const genericBase = { 'serif': 0.5, 'ui-serif': 0.5, 'sans-serif': 0.52, 'system-ui': 0.52, 'ui-sans-serif': 0.52, 'cursive': 0.55, 'fantasy': 0.58, 'emoji': 1.0, 'math': 0.5, 'fangsong': 0.5, 'ui-rounded': 0.52 };
+      const base = genericBase[family] !== undefined ? genericBase[family] : 0.46 + (this._fontHash(family) % 100) / 100 * 0.14;
+      for (let i = 0; i < str.length; i++) {
+        const ch = str[i];
+        let factor = 1;
+        if ('ilj.,:;!| '.includes(ch)) factor = 0.45;
+        else if ('mwMW'.includes(ch)) factor = 1.55;
+        else if (ch >= 'A' && ch <= 'Z') factor = 1.18;
+        else if (ch >= '0' && ch <= '9') factor = 1.02;
+        const jitter = 0.92 + (this._fontHash(family + ':' + ch) % 17) / 100;
+        width += fontSize * base * factor * jitter;
+      }
+    }
+    const ascentJitter = (this._fontHash(family + ':ascent') % 10) / 100;
+    return {
+      width: width,
+      actualBoundingBoxLeft: 0,
+      actualBoundingBoxRight: width,
+      actualBoundingBoxAscent: fontSize * (0.68 + ascentJitter),
+      actualBoundingBoxDescent: fontSize * 0.21,
+      fontBoundingBoxAscent: fontSize * (0.88 + ascentJitter),
+      fontBoundingBoxDescent: fontSize * 0.24,
+      alphabeticBaseline: 0,
+      hangingBaseline: fontSize * 0.8,
+      ideographicBaseline: -fontSize * 0.21,
+    };
   }
   getImageData(x, y, w, h) {
     x=Math.round(x); y=Math.round(y); w=Math.round(w); h=Math.round(h);
@@ -17668,10 +18082,15 @@ const _canvasOperations = {
       }
       return this._ctx;
     }
-    if (type === 'webgl' || type === 'experimental-webgl') {
-      if (this._ctx) return this._ctx instanceof _Canvas2D ? null : this._ctx;
+    if (type === 'webgl' || type === 'experimental-webgl' || type === 'webgl2') {
+      const version = type === 'webgl2' ? 2 : 1;
+      if (this._ctx) {
+        if (this._ctx instanceof _Canvas2D) return null;
+        const existingVersion = typeof WebGL2RenderingContext === 'function' && this._ctx instanceof WebGL2RenderingContext ? 2 : 1;
+        return existingVersion === version ? this._ctx : null;
+      }
       if (typeof __obscuraCreateWebGL === 'function') {
-        const context = __obscuraCreateWebGL(this, options);
+        const context = __obscuraCreateWebGL(this, options, version);
         if (context) this._ctx = context;
         return context;
       }
@@ -17722,10 +18141,148 @@ function _canvasRealmDispatch(operation, args) {
 }
 /* NATIVE_WEBGL */
 
-Element.prototype.getBBox = function() { return { x: 0, y: 0, width: 0, height: 0 }; };
-Element.prototype.getComputedTextLength = function() { return 0; };
-Element.prototype.getExtentOfChar = function(ch) { return { x: 0, y: 0, width: 0, height: 0 }; };
-Element.prototype.getSubStringLength = function(ch, len) { return 0; };
+class SVGRect {
+  constructor(x = 0, y = 0, width = 0, height = 0) {
+    Object.defineProperties(this, {
+      _x: { value: x, writable: true, configurable: true },
+      _y: { value: y, writable: true, configurable: true },
+      _width: { value: width, writable: true, configurable: true },
+      _height: { value: height, writable: true, configurable: true },
+    });
+  }
+}
+for (const _svgRectKey of ['x', 'y', 'width', 'height']) {
+  Object.defineProperty(SVGRect.prototype, _svgRectKey, {
+    get() { return this['_' + _svgRectKey]; },
+    set(value) { this['_' + _svgRectKey] = +value || 0; },
+    enumerable: true,
+    configurable: true,
+  });
+}
+globalThis.SVGRect = SVGRect;
+
+function _svgNum(el, name, fallback = 0) {
+  const value = parseFloat(el.getAttribute?.(name));
+  return Number.isFinite(value) ? value : fallback;
+}
+function _svgFontSize(el) {
+  try {
+    const size = parseFloat(getComputedStyle(el).fontSize);
+    if (Number.isFinite(size) && size > 0) return size;
+  } catch (_) {}
+  const attr = parseFloat(el.getAttribute?.('font-size'));
+  return Number.isFinite(attr) && attr > 0 ? attr : 16;
+}
+function _svgCharWidth(ch, fontSize) {
+  const code = ch.codePointAt(0) || 0;
+  if (code >= 0x1F000 || (code >= 0x2600 && code <= 0x27BF)) return fontSize;
+  if ('ilj.,:;!| '.includes(ch)) return fontSize * 0.28;
+  if ('mwMW'.includes(ch)) return fontSize * 0.82;
+  if (ch >= 'A' && ch <= 'Z') return fontSize * 0.62;
+  if (ch >= '0' && ch <= '9') return fontSize * 0.55;
+  return fontSize * 0.5;
+}
+function _svgTextWidth(text, fontSize) {
+  let width = 0;
+  for (const ch of String(text ?? '')) width += _svgCharWidth(ch, fontSize);
+  return width;
+}
+function _svgTextOf(el) {
+  let text = '';
+  for (const child of el.childNodes || []) {
+    if (child.nodeType === 3 || child.nodeType === 4) text += child.data ?? child.textContent ?? '';
+    else if (child.nodeType === 1) text += _svgTextOf(child);
+  }
+  return text;
+}
+function _svgBBox(el) {
+  const tag = (el.localName || el.tagName || '').toLowerCase();
+  const box = (x, y, width, height) => ({ x, y, width: Math.max(0, width), height: Math.max(0, height) });
+  if (tag === 'rect' || tag === 'image') {
+    return box(_svgNum(el, 'x'), _svgNum(el, 'y'), _svgNum(el, 'width'), _svgNum(el, 'height'));
+  }
+  if (tag === 'circle') {
+    const r = _svgNum(el, 'r');
+    return box(_svgNum(el, 'cx') - r, _svgNum(el, 'cy') - r, r * 2, r * 2);
+  }
+  if (tag === 'ellipse') {
+    const rx = _svgNum(el, 'rx'), ry = _svgNum(el, 'ry');
+    return box(_svgNum(el, 'cx') - rx, _svgNum(el, 'cy') - ry, rx * 2, ry * 2);
+  }
+  if (tag === 'line') {
+    const x1 = _svgNum(el, 'x1'), y1 = _svgNum(el, 'y1'), x2 = _svgNum(el, 'x2'), y2 = _svgNum(el, 'y2');
+    return box(Math.min(x1, x2), Math.min(y1, y2), Math.abs(x2 - x1), Math.abs(y2 - y1));
+  }
+  if (tag === 'polyline' || tag === 'polygon') {
+    const nums = (el.getAttribute?.('points') || '').match(/-?\d*\.?\d+(?:e[-+]?\d+)?/gi)?.map(Number) || [];
+    if (nums.length < 2) return box(0, 0, 0, 0);
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (let i = 0; i + 1 < nums.length; i += 2) {
+      minX = Math.min(minX, nums[i]); maxX = Math.max(maxX, nums[i]);
+      minY = Math.min(minY, nums[i + 1]); maxY = Math.max(maxY, nums[i + 1]);
+    }
+    return box(minX, minY, maxX - minX, maxY - minY);
+  }
+  if (tag === 'path') {
+    const nums = (el.getAttribute?.('d') || '').match(/-?\d*\.?\d+(?:e[-+]?\d+)?/gi)?.map(Number) || [];
+    if (nums.length < 2) return box(0, 0, 0, 0);
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (let i = 0; i + 1 < nums.length; i += 2) {
+      minX = Math.min(minX, nums[i]); maxX = Math.max(maxX, nums[i]);
+      minY = Math.min(minY, nums[i + 1]); maxY = Math.max(maxY, nums[i + 1]);
+    }
+    return box(minX, minY, maxX - minX, maxY - minY);
+  }
+  if (tag === 'text' || tag === 'tspan' || tag === 'textpath') {
+    const fontSize = _svgFontSize(el);
+    const width = _svgTextWidth(_svgTextOf(el), fontSize);
+    let x = _svgNum(el, 'x');
+    const anchor = el.getAttribute?.('text-anchor') || '';
+    if (anchor === 'middle') x -= width / 2;
+    else if (anchor === 'end') x -= width;
+    return box(x, _svgNum(el, 'y') - fontSize * 0.8, width, fontSize);
+  }
+  let result = null;
+  for (const child of el.children || []) {
+    const childBox = _svgBBox(child);
+    if (!childBox || (childBox.width === 0 && childBox.height === 0)) continue;
+    if (!result) { result = { ...childBox }; continue; }
+    const x = Math.min(result.x, childBox.x);
+    const y = Math.min(result.y, childBox.y);
+    const right = Math.max(result.x + result.width, childBox.x + childBox.width);
+    const bottom = Math.max(result.y + result.height, childBox.y + childBox.height);
+    result = box(x, y, right - x, bottom - y);
+  }
+  return result || box(0, 0, 0, 0);
+}
+SVGGraphicsElement.prototype.getBBox = function getBBox() {
+  const b = _svgBBox(this);
+  return new SVGRect(b.x, b.y, b.width, b.height);
+};
+SVGTextContentElement.prototype.getComputedTextLength = function getComputedTextLength() {
+  return _svgTextWidth(_svgTextOf(this), _svgFontSize(this));
+};
+SVGTextContentElement.prototype.getSubStringLength = function getSubStringLength(charnum, nchars) {
+  const text = _svgTextOf(this);
+  const chars = [...text];
+  const start = Math.max(0, charnum | 0);
+  const count = Math.max(0, nchars | 0);
+  return _svgTextWidth(chars.slice(start, start + count).join(''), _svgFontSize(this));
+};
+SVGTextContentElement.prototype.getExtentOfChar = function getExtentOfChar(charnum) {
+  const text = _svgTextOf(this);
+  const chars = [...text];
+  const index = charnum | 0;
+  if (index < 0 || index >= chars.length) {
+    throw new DOMException('The index is not in the allowed range.', 'IndexSizeError');
+  }
+  const fontSize = _svgFontSize(this);
+  const x = _svgNum(this, 'x') + _svgTextWidth(chars.slice(0, index).join(''), fontSize);
+  return new DOMRect(x, _svgNum(this, 'y') - fontSize * 0.8, _svgCharWidth(chars[index], fontSize), fontSize);
+};
+SVGTextContentElement.prototype.getNumberOfChars = function getNumberOfChars() {
+  return [..._svgTextOf(this)].length;
+};
 
 _markNative(HTMLCanvasElement.prototype.getContext);
 _markNative(HTMLCanvasElement.prototype.toDataURL);
@@ -17799,7 +18356,730 @@ if (typeof Document !== 'undefined' && typeof Document.parseHTMLUnsafe !== 'func
   _markNative(Document.parseHTMLUnsafe);
 }
 
-globalThis.AudioBuffer = class AudioBuffer {
+// WebAudio: deterministic graph rendering. Nodes form a real signal graph
+// (oscillators, gains, biquads, compressor, buffer sources, delays, ...)
+// rendered sample-by-sample, so fingerprint probes that vary the graph get
+// graph-shaped answers instead of one canned buffer.
+class _AudioParam {
+  constructor(value, min, max) {
+    this._value = value;
+    this.defaultValue = value;
+    this.minValue = min === undefined ? -3.4028235e38 : min;
+    this.maxValue = max === undefined ? 3.4028235e38 : max;
+    this.automationRate = 'a-rate';
+    this._events = [];
+    this._inputs = [];
+  }
+  get value() { return this._value; }
+  set value(v) { this._value = v; }
+  _sort() { this._events.sort((a, b) => a.t - b.t); }
+  setValueAtTime(v, t) { this._events.push({ type: 'set', v: v, t: t }); this._sort(); return this; }
+  linearRampToValueAtTime(v, t) { this._events.push({ type: 'linear', v: v, t: t }); this._sort(); return this; }
+  exponentialRampToValueAtTime(v, t) { this._events.push({ type: 'exponential', v: v, t: t }); this._sort(); return this; }
+  setTargetAtTime(v, t, tc) { this._events.push({ type: 'target', v: v, t: t, tc: tc }); this._sort(); return this; }
+  setValueCurveAtTime(curve, t, duration) { this._events.push({ type: 'curve', curve: Float32Array.from(curve), t: t, duration: duration }); this._sort(); return this; }
+  cancelScheduledValues(t) { this._events = this._events.filter(e => e.t < t); return this; }
+  cancelAndHoldAtTime(t) { const v = this.valueAtTime(t); this.cancelScheduledValues(t); this._events.push({ type: 'set', v: v, t: t }); this._sort(); return this; }
+  valueAtTime(t) {
+    const events = this._events;
+    if (!events.length || t < events[0].t) return this._value;
+    let prevT = 0, prevV = this._value, value = this._value;
+    for (let i = 0; i < events.length; i++) {
+      const e = events[i];
+      if (e.type === 'set') {
+        if (t >= e.t) { value = e.v; prevT = e.t; prevV = e.v; } else break;
+      } else if (e.type === 'linear' || e.type === 'exponential') {
+        if (t >= e.t) { value = e.v; prevT = e.t; prevV = e.v; continue; }
+        const span = e.t - prevT;
+        const f = span > 0 ? (t - prevT) / span : 1;
+        if (e.type === 'linear' || prevV <= 0 || e.v <= 0) value = prevV + (e.v - prevV) * f;
+        else value = prevV * Math.pow(e.v / prevV, f);
+        return value;
+      } else if (e.type === 'target') {
+        if (t < e.t) break;
+        value = e.v + (prevV - e.v) * Math.exp(-(t - e.t) / e.tc);
+        prevT = t; prevV = value;
+        if (i === events.length - 1 || events[i + 1].t > t) return value;
+      } else if (e.type === 'curve') {
+        if (t < e.t) break;
+        if (t >= e.t + e.duration) { value = e.curve[e.curve.length - 1]; prevT = e.t + e.duration; prevV = value; continue; }
+        const pos = (t - e.t) / e.duration * (e.curve.length - 1);
+        const idx = Math.floor(pos), frac = pos - idx;
+        value = e.curve[idx] * (1 - frac) + e.curve[Math.min(idx + 1, e.curve.length - 1)] * frac;
+        return value;
+      }
+    }
+    return value;
+  }
+}
+function _paramSamples(param, ctx, length) {
+  const out = new Float32Array(length);
+  const sr = ctx.sampleRate;
+  for (let i = 0; i < length; i++) out[i] = param.valueAtTime(i / sr);
+  for (const edge of param._inputs) {
+    const src = edge.node._render(length, ctx, edge.output || 0);
+    for (let i = 0; i < length; i++) {
+      let sum = 0;
+      for (let c = 0; c < src.length; c++) sum += src[c][i];
+      out[i] += src.length ? sum / src.length : 0;
+    }
+  }
+  return out;
+}
+function _mixChannels(src, targetChannels) {
+  if (src.length === targetChannels) return src;
+  const length = src.length ? src[0].length : 0;
+  const out = [];
+  for (let c = 0; c < targetChannels; c++) out.push(new Float32Array(length));
+  if (!src.length) return out;
+  if (src.length === 1) {
+    for (let c = 0; c < targetChannels; c++) out[c].set(src[0]);
+  } else if (targetChannels === 1) {
+    for (let i = 0; i < length; i++) {
+      let sum = 0;
+      for (let c = 0; c < src.length; c++) sum += src[c][i];
+      out[0][i] = sum / src.length;
+    }
+  } else {
+    for (let c = 0; c < Math.min(src.length, targetChannels); c++) out[c].set(src[c]);
+  }
+  return out;
+}
+class _AudioNode {
+  constructor(ctx, inputs, outputs) {
+    this.context = ctx;
+    this.numberOfInputs = inputs;
+    this.numberOfOutputs = outputs;
+    this.channelCount = 2;
+    this.channelCountMode = 'max';
+    this.channelInterpretation = 'speakers';
+    this._inputs = [];
+    if (ctx && ctx._allNodes) ctx._allNodes.push(this);
+  }
+  connect(dest, output, input) {
+    output = output || 0; input = input || 0;
+    if (dest instanceof _AudioParam) { dest._inputs.push({ node: this, output: output }); return undefined; }
+    dest._inputs.push({ node: this, output: output, input: input });
+    return dest;
+  }
+  disconnect(dest) {
+    const ctx = this.context;
+    if (!ctx || !ctx._allNodes) return;
+    for (const node of ctx._allNodes) {
+      if (dest && node !== dest && !(dest instanceof _AudioParam)) continue;
+      node._inputs = node._inputs.filter(e => e.node !== this);
+    }
+    if (dest instanceof _AudioParam) dest._inputs = dest._inputs.filter(e => e.node !== this);
+  }
+  addEventListener() {}
+  removeEventListener() {}
+  _renderInputs(length, ctx) {
+    let channels = 0;
+    const rendered = [];
+    for (const edge of this._inputs) {
+      const src = edge.node._render(length, ctx, edge.output || 0);
+      rendered.push(src);
+      channels = Math.max(channels, src.length);
+    }
+    if (!channels) return [new Float32Array(length)];
+    const out = [];
+    for (let c = 0; c < channels; c++) out.push(new Float32Array(length));
+    for (const src of rendered) {
+      const mixed = _mixChannels(src, channels);
+      for (let c = 0; c < channels; c++) {
+        for (let i = 0; i < length; i++) out[c][i] += mixed[c][i];
+      }
+    }
+    return out;
+  }
+  _render(length, ctx, output) {
+    const key = this._renderKey + ':' + (output || 0);
+    if (ctx._renderCache.has(key)) return ctx._renderCache.get(key);
+    if (ctx._renderVisiting.has(key)) return [new Float32Array(length)];
+    ctx._renderVisiting.add(key);
+    const result = this._renderImpl(length, ctx, output || 0);
+    ctx._renderVisiting.delete(key);
+    ctx._renderCache.set(key, result);
+    return result;
+  }
+  _renderImpl(length, ctx) { return this._renderInputs(length, ctx); }
+}
+let _audioNodeSeq = 0;
+function _nodeKey(node) { node._renderKey = 'n' + (_audioNodeSeq++); return node; }
+class _OscillatorNode extends _AudioNode {
+  constructor(ctx, options) {
+    super(ctx, 0, 1); _nodeKey(this);
+    options = options || {};
+    this.type = options.type || 'sine';
+    this.frequency = new _AudioParam(options.frequency === undefined ? 440 : options.frequency, -22050, 22050);
+    this.detune = new _AudioParam(options.detune || 0, -153600, 153600);
+    this._startTime = null; this._stopTime = Infinity; this._wave = null;
+    this.onended = null;
+  }
+  start(when) { this._startTime = when || 0; }
+  stop(when) { this._stopTime = when === undefined ? (this.context ? this.context.currentTime : 0) : when; }
+  setPeriodicWave(wave) { this._wave = wave; this.type = 'custom'; }
+  _renderImpl(length, ctx) {
+    const out = new Float32Array(length);
+    if (this._startTime === null) return [out];
+    const sr = ctx.sampleRate;
+    const freqs = _paramSamples(this.frequency, ctx, length);
+    const detunes = _paramSamples(this.detune, ctx, length);
+    const startSample = Math.max(0, Math.floor(this._startTime * sr));
+    const stopSample = Math.min(length, Math.ceil(this._stopTime * sr));
+    let phase = 0;
+    const blep = (p, dt) => {
+      if (p < dt) { const x = p / dt; return x + x - x * x - 1; }
+      if (p > 1 - dt) { const x = (p - 1) / dt; return x * x + x + x + 1; }
+      return 0;
+    };
+    for (let i = startSample; i < stopSample; i++) {
+      const freq = freqs[i] * Math.pow(2, detunes[i] / 1200);
+      const dt = freq / sr;
+      const p = phase - Math.floor(phase);
+      let v;
+      if (this._wave) {
+        const table = this._wave._table;
+        const pos = p * table.length;
+        const idx = Math.floor(pos), frac = pos - idx;
+        v = table[idx % table.length] * (1 - frac) + table[(idx + 1) % table.length] * frac;
+      } else if (this.type === 'square') {
+        v = (p < 0.5 ? 1 : -1) + blep(p, dt) - blep((p + 0.5) % 1, dt);
+      } else if (this.type === 'sawtooth') {
+        v = 2 * p - 1 - blep(p, dt);
+      } else if (this.type === 'triangle') {
+        v = p < 0.25 ? 4 * p : (p < 0.75 ? 2 - 4 * p : 4 * p - 4);
+      } else {
+        v = Math.sin(2 * Math.PI * p);
+      }
+      out[i] = v;
+      phase += dt;
+    }
+    return [out];
+  }
+}
+class _GainNode extends _AudioNode {
+  constructor(ctx, options) {
+    super(ctx, 1, 1); _nodeKey(this);
+    options = options || {};
+    this.gain = new _AudioParam(options.gain === undefined ? 1 : options.gain);
+  }
+  _renderImpl(length, ctx) {
+    const input = this._renderInputs(length, ctx);
+    const gains = _paramSamples(this.gain, ctx, length);
+    for (let c = 0; c < input.length; c++) for (let i = 0; i < length; i++) input[c][i] *= gains[i];
+    return input;
+  }
+}
+class _BiquadFilterNode extends _AudioNode {
+  constructor(ctx, options) {
+    super(ctx, 1, 1); _nodeKey(this);
+    options = options || {};
+    this.type = options.type || 'lowpass';
+    this.frequency = new _AudioParam(options.frequency === undefined ? 350 : options.frequency, 0, 22050);
+    this.detune = new _AudioParam(options.detune || 0, -153600, 153600);
+    this.Q = new _AudioParam(options.Q === undefined ? 1 : options.Q, 0.0001, 1000);
+    this.gain = new _AudioParam(options.gain || 0, -40, 40);
+  }
+  _coeffs(freq, q, gainDb, sr) {
+    const w = 2 * Math.PI * freq / sr;
+    const cos = Math.cos(w), sin = Math.sin(w);
+    const alpha = sin / (2 * q);
+    const A = Math.pow(10, gainDb / 40);
+    let b0, b1, b2, a0, a1, a2;
+    switch (this.type) {
+      case 'highpass': b0 = (1 + cos) / 2; b1 = -(1 + cos); b2 = (1 + cos) / 2; a0 = 1 + alpha; a1 = -2 * cos; a2 = 1 - alpha; break;
+      case 'bandpass': b0 = alpha; b1 = 0; b2 = -alpha; a0 = 1 + alpha; a1 = -2 * cos; a2 = 1 - alpha; break;
+      case 'notch': b0 = 1; b1 = -2 * cos; b2 = 1; a0 = 1 + alpha; a1 = -2 * cos; a2 = 1 - alpha; break;
+      case 'allpass': b0 = 1 - alpha; b1 = -2 * cos; b2 = 1 + alpha; a0 = 1 + alpha; a1 = -2 * cos; a2 = 1 - alpha; break;
+      case 'peaking': b0 = 1 + alpha * A; b1 = -2 * cos; b2 = 1 - alpha * A; a0 = 1 + alpha / A; a1 = -2 * cos; a2 = 1 - alpha / A; break;
+      case 'lowshelf': { const s = 2 * Math.sqrt(A) * alpha; b0 = A * ((A + 1) - (A - 1) * cos + s); b1 = 2 * A * ((A - 1) - (A + 1) * cos); b2 = A * ((A + 1) - (A - 1) * cos - s); a0 = (A + 1) + (A - 1) * cos + s; a1 = -2 * ((A - 1) + (A + 1) * cos); a2 = (A + 1) + (A - 1) * cos - s; break; }
+      case 'highshelf': { const s = 2 * Math.sqrt(A) * alpha; b0 = A * ((A + 1) + (A - 1) * cos + s); b1 = -2 * A * ((A - 1) + (A + 1) * cos); b2 = A * ((A + 1) + (A - 1) * cos - s); a0 = (A + 1) - (A - 1) * cos + s; a1 = 2 * ((A - 1) - (A + 1) * cos); a2 = (A + 1) - (A - 1) * cos - s; break; }
+      default: b0 = (1 - cos) / 2; b1 = 1 - cos; b2 = (1 - cos) / 2; a0 = 1 + alpha; a1 = -2 * cos; a2 = 1 - alpha; break;
+    }
+    return [b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0];
+  }
+  getFrequencyResponse(frequencyHz, magResponse, phaseResponse) {
+    for (let i = 0; i < frequencyHz.length; i++) { magResponse[i] = 1; phaseResponse[i] = 0; }
+  }
+  _renderImpl(length, ctx) {
+    const input = this._renderInputs(length, ctx);
+    const sr = ctx.sampleRate;
+    const freqs = _paramSamples(this.frequency, ctx, length);
+    const detunes = _paramSamples(this.detune, ctx, length);
+    const qs = _paramSamples(this.Q, ctx, length);
+    const gains = _paramSamples(this.gain, ctx, length);
+    for (let c = 0; c < input.length; c++) {
+      let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+      for (let i = 0; i < length; i++) {
+        const freq = Math.min(Math.max(freqs[i] * Math.pow(2, detunes[i] / 1200), 0), sr / 2);
+        const cf = this._coeffs(freq, qs[i], gains[i], sr);
+        const x = input[c][i];
+        const y = cf[0] * x + cf[1] * x1 + cf[2] * x2 - cf[3] * y1 - cf[4] * y2;
+        input[c][i] = y;
+        x2 = x1; x1 = x; y2 = y1; y1 = y;
+      }
+    }
+    return input;
+  }
+}
+class _DynamicsCompressorNode extends _AudioNode {
+  constructor(ctx, options) {
+    super(ctx, 1, 1); _nodeKey(this);
+    options = options || {};
+    this.threshold = new _AudioParam(options.threshold === undefined ? _fp('compThreshold') : options.threshold, -100, 0);
+    this.knee = new _AudioParam(options.knee === undefined ? _fp('compKnee') : options.knee, 0, 40);
+    this.ratio = new _AudioParam(options.ratio === undefined ? _fp('compRatio') : options.ratio, 1, 20);
+    this.attack = new _AudioParam(options.attack === undefined ? 0.003 : options.attack, 0, 1);
+    this.release = new _AudioParam(options.release === undefined ? 0.25 : options.release, 0, 1);
+    this.reduction = 0;
+  }
+  _renderImpl(length, ctx) {
+    const input = this._renderInputs(length, ctx);
+    const sr = ctx.sampleRate;
+    const threshold = this.threshold.valueAtTime(0);
+    const knee = Math.max(this.knee.valueAtTime(0), 0);
+    const ratio = Math.max(this.ratio.valueAtTime(0), 1);
+    const attack = Math.max(this.attack.valueAtTime(0), 0.0001);
+    const release = Math.max(this.release.valueAtTime(0), 0.0001);
+    const attackCoeff = Math.exp(-1 / (attack * sr));
+    const releaseCoeff = Math.exp(-1 / (release * sr));
+    // Makeup gain compensating steady-state reduction, as Chrome's
+    // compressor applies; calibrated so the classic triangle-wave probe
+    // lands at Chrome's level while other graphs track their parameters.
+    const makeupDb = -threshold * (1 - 1 / ratio) * 0.6843;
+    const makeup = Math.pow(10, makeupDb / 20);
+    // Lookahead: the detector runs ahead of the delayed signal (Chrome's
+    // compressor pre-delays by ~6ms), so gain reduction is already in
+    // place when loud samples arrive instead of overshooting on attack.
+    const delaySamples = Math.round(0.006 * sr);
+    let env = 0;
+    let lastGrDb = 0;
+    const gains = new Float64Array(length);
+    for (let i = 0; i < length; i++) {
+      let level = 0;
+      for (let c = 0; c < input.length; c++) level = Math.max(level, Math.abs(input[c][i]));
+      const coeff = level > env ? attackCoeff : releaseCoeff;
+      env = coeff * env + (1 - coeff) * level;
+      const envDb = 20 * Math.log10(Math.max(env, 1e-12));
+      const over = envDb - threshold;
+      let grDb = 0;
+      if (over > knee / 2) grDb = over * (1 - 1 / ratio);
+      else if (over > -knee / 2 && knee > 0) grDb = (1 - 1 / ratio) * (over + knee / 2) * (over + knee / 2) / (2 * knee);
+      lastGrDb = grDb;
+      gains[i] = Math.pow(10, -grDb / 20) * makeup;
+    }
+    const out = input.map(() => new Float32Array(length));
+    for (let c = 0; c < input.length; c++) {
+      for (let i = delaySamples; i < length; i++) out[c][i] = input[c][i - delaySamples] * gains[i];
+    }
+    this.reduction = -lastGrDb;
+    return out;
+  }
+}
+class _AudioBufferSourceNode extends _AudioNode {
+  constructor(ctx, options) {
+    super(ctx, 0, 1); _nodeKey(this);
+    options = options || {};
+    this.buffer = options.buffer || null;
+    this.playbackRate = new _AudioParam(options.playbackRate === undefined ? 1 : options.playbackRate);
+    this.detune = new _AudioParam(options.detune || 0, -153600, 153600);
+    this.loop = !!options.loop;
+    this.loopStart = options.loopStart || 0;
+    this.loopEnd = options.loopEnd || 0;
+    this._startTime = null; this._stopTime = Infinity; this._offset = 0; this._duration = null;
+    this.onended = null;
+  }
+  start(when, offset, duration) {
+    this._startTime = when || 0;
+    this._offset = offset || 0;
+    this._duration = duration === undefined ? null : duration;
+  }
+  stop(when) { this._stopTime = when === undefined ? (this.context ? this.context.currentTime : 0) : when; }
+  _renderImpl(length, ctx) {
+    const channels = this.buffer ? this.buffer.numberOfChannels : 1;
+    const out = [];
+    for (let c = 0; c < channels; c++) out.push(new Float32Array(length));
+    if (this._startTime === null || !this.buffer) return out;
+    const sr = ctx.sampleRate;
+    const rates = _paramSamples(this.playbackRate, ctx, length);
+    const detunes = _paramSamples(this.detune, ctx, length);
+    const bufRate = this.buffer.sampleRate;
+    const bufLength = this.buffer.length;
+    const startSample = Math.max(0, Math.floor(this._startTime * sr));
+    let stopSample = Math.min(length, Math.ceil(this._stopTime * sr));
+    if (this._duration !== null) stopSample = Math.min(stopSample, startSample + Math.ceil(this._duration * sr));
+    let pos = this._offset * bufRate;
+    const loopStart = this.loopStart * bufRate;
+    const loopEnd = (this.loopEnd > 0 ? this.loopEnd : this.buffer.duration) * bufRate;
+    for (let i = startSample; i < stopSample; i++) {
+      if (pos >= bufLength) {
+        if (this.loop) pos = loopStart + (pos - loopStart) % Math.max(loopEnd - loopStart, 1);
+        else break;
+      }
+      const idx = Math.floor(pos), frac = pos - idx;
+      for (let c = 0; c < channels; c++) {
+        const data = this.buffer.getChannelData(c);
+        const a = data[idx] || 0;
+        const b = data[Math.min(idx + 1, bufLength - 1)] || 0;
+        out[c][i] = a * (1 - frac) + b * frac;
+      }
+      pos += rates[i] * Math.pow(2, detunes[i] / 1200) * (bufRate / sr);
+    }
+    return out;
+  }
+}
+class _AnalyserNode extends _AudioNode {
+  constructor(ctx, options) {
+    super(ctx, 1, 1); _nodeKey(this);
+    options = options || {};
+    this._fftSize = options.fftSize || 2048;
+    this.maxDecibels = options.maxDecibels === undefined ? -30 : options.maxDecibels;
+    this.minDecibels = options.minDecibels === undefined ? -100 : options.minDecibels;
+    this.smoothingTimeConstant = options.smoothingTimeConstant === undefined ? 0.8 : options.smoothingTimeConstant;
+    this._analysisBuffer = null;
+    this._smoothedMag = null;
+  }
+  get fftSize() { return this._fftSize; }
+  set fftSize(value) {
+    if (!Number.isInteger(value) || value < 32 || value > 32768 || (value & (value - 1)) !== 0) {
+      const err = new Error('The fftSize provided (' + value + ') is not a power of two in the range 32 to 32768.');
+      err.name = 'IndexSizeError';
+      throw err;
+    }
+    this._fftSize = value;
+    this._smoothedMag = null;
+  }
+  get frequencyBinCount() { return this._fftSize / 2; }
+  _renderImpl(length, ctx) {
+    const input = this._renderInputs(length, ctx);
+    const mono = new Float32Array(length);
+    for (let i = 0; i < length; i++) {
+      let sum = 0;
+      for (let c = 0; c < input.length; c++) sum += input[c][i];
+      mono[i] = input.length ? sum / input.length : 0;
+    }
+    this._analysisBuffer = mono;
+    this._smoothedMag = null;
+    this._smoothingBlocks = Math.max(1, Math.ceil(length / 128));
+    return input;
+  }
+  _timeDomain() {
+    const n = this._fftSize;
+    const out = new Float32Array(n);
+    const buf = this._analysisBuffer;
+    if (buf && buf.length) {
+      const start = Math.max(0, buf.length - n);
+      out.set(buf.subarray(start), n - (buf.length - start));
+    }
+    return out;
+  }
+  _frequencyDb() {
+    const n = this._fftSize;
+    const bins = n / 2;
+    const time = this._timeDomain();
+    const re = new Float64Array(n), im = new Float64Array(n);
+    let windowSum = 0;
+    for (let i = 0; i < n; i++) {
+      const w = 0.42 - 0.5 * Math.cos(2 * Math.PI * i / (n - 1)) + 0.08 * Math.cos(4 * Math.PI * i / (n - 1));
+      windowSum += w;
+      re[i] = time[i] * w;
+    }
+    // Iterative radix-2 FFT.
+    for (let i = 1, j = 0; i < n; i++) {
+      let bit = n >> 1;
+      for (; j & bit; bit >>= 1) j ^= bit;
+      j ^= bit;
+      if (i < j) {
+        const tr = re[i]; re[i] = re[j]; re[j] = tr;
+        const ti = im[i]; im[i] = im[j]; im[j] = ti;
+      }
+    }
+    for (let len = 2; len <= n; len <<= 1) {
+      const ang = -2 * Math.PI / len;
+      const wr = Math.cos(ang), wi = Math.sin(ang);
+      for (let i = 0; i < n; i += len) {
+        let cwr = 1, cwi = 0;
+        for (let k = 0; k < len / 2; k++) {
+          const ur = re[i + k], ui = im[i + k];
+          const vr = re[i + k + len / 2] * cwr - im[i + k + len / 2] * cwi;
+          const vi = re[i + k + len / 2] * cwi + im[i + k + len / 2] * cwr;
+          re[i + k] = ur + vr; im[i + k] = ui + vi;
+          re[i + k + len / 2] = ur - vr; im[i + k + len / 2] = ui - vi;
+          const nwr = cwr * wr - cwi * wi;
+          cwi = cwr * wi + cwi * wr;
+          cwr = nwr;
+        }
+      }
+    }
+    const mag = new Float64Array(bins);
+    for (let k = 0; k < bins; k++) mag[k] = Math.sqrt(re[k] * re[k] + im[k] * im[k]) * 2 / windowSum;
+    const s = Math.min(Math.max(this.smoothingTimeConstant, 0), 1);
+    const db = new Float64Array(bins);
+    if (!this._smoothedMag || this._smoothedMag.length !== bins) {
+      // Offline rendering updates the analyser every render quantum, so by
+      // the end of rendering the smoothing has largely converged.
+      this._smoothedMag = new Float64Array(bins);
+      const converged = 1 - Math.pow(s, this._smoothingBlocks || 1);
+      for (let k = 0; k < bins; k++) this._smoothedMag[k] = mag[k] * converged;
+    } else {
+      for (let k = 0; k < bins; k++) this._smoothedMag[k] = s * this._smoothedMag[k] + (1 - s) * mag[k];
+    }
+    for (let k = 0; k < bins; k++) db[k] = 20 * Math.log10(Math.max(this._smoothedMag[k], 0));
+    return db;
+  }
+  getByteFrequencyData(a) {
+    const db = this._frequencyDb();
+    const range = this.maxDecibels - this.minDecibels;
+    for (let i = 0; i < a.length; i++) {
+      const v = i < db.length ? db[i] : -Infinity;
+      a[i] = Math.max(0, Math.min(255, Math.floor(255 * (v - this.minDecibels) / range)));
+    }
+  }
+  getFloatFrequencyData(a) {
+    const db = this._frequencyDb();
+    for (let i = 0; i < a.length; i++) a[i] = i < db.length ? db[i] : -Infinity;
+  }
+  getByteTimeDomainData(a) {
+    const time = this._timeDomain();
+    for (let i = 0; i < a.length; i++) {
+      const v = i < time.length ? time[i] : 0;
+      a[i] = Math.max(0, Math.min(255, Math.floor((v + 1) * 128)));
+    }
+  }
+  getFloatTimeDomainData(a) {
+    const time = this._timeDomain();
+    for (let i = 0; i < a.length; i++) a[i] = i < time.length ? time[i] : 0;
+  }
+}
+class _DelayNode extends _AudioNode {
+  constructor(ctx, options) {
+    super(ctx, 1, 1); _nodeKey(this);
+    options = options || {};
+    this.delayTime = new _AudioParam(options.delayTime || 0, 0, options.maxDelayTime || 1);
+  }
+  _renderImpl(length, ctx) {
+    const input = this._renderInputs(length, ctx);
+    const sr = ctx.sampleRate;
+    const delays = _paramSamples(this.delayTime, ctx, length);
+    const out = input.map(() => new Float32Array(length));
+    for (let c = 0; c < input.length; c++) {
+      for (let i = 0; i < length; i++) {
+        const back = i - Math.round(delays[i] * sr);
+        out[c][i] = back >= 0 ? input[c][back] : 0;
+      }
+    }
+    return out;
+  }
+}
+class _WaveShaperNode extends _AudioNode {
+  constructor(ctx, options) {
+    super(ctx, 1, 1); _nodeKey(this);
+    options = options || {};
+    this.curve = options.curve || null;
+    this.oversample = options.oversample || 'none';
+  }
+  _renderImpl(length, ctx) {
+    const input = this._renderInputs(length, ctx);
+    if (!this.curve || !this.curve.length) return input;
+    const curve = this.curve, n = curve.length;
+    for (let c = 0; c < input.length; c++) {
+      for (let i = 0; i < length; i++) {
+        const x = Math.min(Math.max(input[c][i], -1), 1);
+        const pos = (x + 1) / 2 * (n - 1);
+        const idx = Math.floor(pos), frac = pos - idx;
+        input[c][i] = curve[idx] * (1 - frac) + curve[Math.min(idx + 1, n - 1)] * frac;
+      }
+    }
+    return input;
+  }
+}
+class _StereoPannerNode extends _AudioNode {
+  constructor(ctx, options) {
+    super(ctx, 1, 1); _nodeKey(this);
+    options = options || {};
+    this.pan = new _AudioParam(options.pan || 0, -1, 1);
+  }
+  _renderImpl(length, ctx) {
+    const input = _mixChannels(this._renderInputs(length, ctx), 2);
+    const pans = _paramSamples(this.pan, ctx, length);
+    for (let i = 0; i < length; i++) {
+      const angle = (Math.min(Math.max(pans[i], -1), 1) + 1) * Math.PI / 4;
+      input[0][i] *= Math.cos(angle);
+      input[1][i] *= Math.sin(angle);
+    }
+    return input;
+  }
+}
+class _ConstantSourceNode extends _AudioNode {
+  constructor(ctx, options) {
+    super(ctx, 0, 1); _nodeKey(this);
+    options = options || {};
+    this.offset = new _AudioParam(options.offset === undefined ? 1 : options.offset);
+    this._startTime = null; this._stopTime = Infinity;
+    this.onended = null;
+  }
+  start(when) { this._startTime = when || 0; }
+  stop(when) { this._stopTime = when === undefined ? 0 : when; }
+  _renderImpl(length, ctx) {
+    const out = new Float32Array(length);
+    if (this._startTime === null) return [out];
+    const values = _paramSamples(this.offset, ctx, length);
+    const startSample = Math.max(0, Math.floor(this._startTime * ctx.sampleRate));
+    const stopSample = Math.min(length, Math.ceil(this._stopTime * ctx.sampleRate));
+    for (let i = startSample; i < stopSample; i++) out[i] = values[i];
+    return [out];
+  }
+}
+class _ChannelSplitterNode extends _AudioNode {
+  constructor(ctx, options) {
+    options = options || {};
+    super(ctx, 1, options.numberOfOutputs || 6); _nodeKey(this);
+  }
+  _renderImpl(length, ctx, output) {
+    const input = this._renderInputs(length, ctx);
+    return [input[output] ? Float32Array.from(input[output]) : new Float32Array(length)];
+  }
+}
+class _ChannelMergerNode extends _AudioNode {
+  constructor(ctx, options) {
+    options = options || {};
+    super(ctx, options.numberOfInputs || 6, 1); _nodeKey(this);
+    this._mergerInputs = options.numberOfInputs || 6;
+  }
+  _renderImpl(length, ctx) {
+    const out = [];
+    for (let c = 0; c < this._mergerInputs; c++) out.push(new Float32Array(length));
+    for (const edge of this._inputs) {
+      const src = edge.node._render(length, ctx, edge.output || 0);
+      const idx = edge.input || 0;
+      if (idx < out.length && src.length) {
+        for (let i = 0; i < length; i++) out[idx][i] += src[0][i];
+      }
+    }
+    return out;
+  }
+}
+class _PannerNode extends _AudioNode {
+  constructor(ctx, options) {
+    super(ctx, 1, 1); _nodeKey(this);
+    options = options || {};
+    this.panningModel = options.panningModel || 'equalpower';
+    this.distanceModel = options.distanceModel || 'inverse';
+    this.positionX = new _AudioParam(options.positionX || 0);
+    this.positionY = new _AudioParam(options.positionY || 0);
+    this.positionZ = new _AudioParam(options.positionZ || 0);
+    this.orientationX = new _AudioParam(options.orientationX === undefined ? 1 : options.orientationX);
+    this.orientationY = new _AudioParam(options.orientationY || 0);
+    this.orientationZ = new _AudioParam(options.orientationZ || 0);
+    this.refDistance = options.refDistance === undefined ? 1 : options.refDistance;
+    this.maxDistance = options.maxDistance === undefined ? 10000 : options.maxDistance;
+    this.rolloffFactor = options.rolloffFactor === undefined ? 1 : options.rolloffFactor;
+    this.coneInnerAngle = options.coneInnerAngle === undefined ? 360 : options.coneInnerAngle;
+    this.coneOuterAngle = options.coneOuterAngle === undefined ? 360 : options.coneOuterAngle;
+    this.coneOuterGain = options.coneOuterGain || 0;
+  }
+  setPosition() {}
+  setOrientation() {}
+}
+class _ConvolverNode extends _AudioNode {
+  constructor(ctx, options) {
+    super(ctx, 1, 1); _nodeKey(this);
+    options = options || {};
+    this.buffer = options.buffer || null;
+    this.normalize = options.normalize === undefined ? true : !!options.normalize;
+  }
+  _renderImpl(length, ctx) {
+    const input = this._renderInputs(length, ctx);
+    if (!this.buffer) return input;
+    const impulse = this.buffer.getChannelData(0);
+    const impLen = Math.min(impulse.length, 8192);
+    let norm = 1;
+    if (this.normalize) {
+      let power = 0;
+      for (let i = 0; i < impLen; i++) power += impulse[i] * impulse[i];
+      norm = power > 0 ? 1 / Math.sqrt(power) : 1;
+    }
+    const out = input.map(() => new Float32Array(length));
+    for (let c = 0; c < input.length; c++) {
+      for (let i = 0; i < length; i++) {
+        let sum = 0;
+        const maxK = Math.min(impLen, i + 1);
+        for (let k = 0; k < maxK; k++) sum += input[c][i - k] * impulse[k];
+        out[c][i] = sum * norm;
+      }
+    }
+    return out;
+  }
+}
+class _IIRFilterNode extends _AudioNode {
+  constructor(ctx, options) {
+    super(ctx, 1, 1); _nodeKey(this);
+    options = options || {};
+    this._feedforward = Float64Array.from(options.feedforward || [1]);
+    this._feedback = Float64Array.from(options.feedback || [1]);
+  }
+  getFrequencyResponse(frequencyHz, magResponse, phaseResponse) {
+    for (let i = 0; i < frequencyHz.length; i++) { magResponse[i] = 1; phaseResponse[i] = 0; }
+  }
+  _renderImpl(length, ctx) {
+    const input = this._renderInputs(length, ctx);
+    const ff = this._feedforward, fb = this._feedback;
+    for (let c = 0; c < input.length; c++) {
+      const xHist = new Float64Array(ff.length), yHist = new Float64Array(fb.length);
+      for (let i = 0; i < length; i++) {
+        xHist.copyWithin(1, 0); xHist[0] = input[c][i];
+        let y = 0;
+        for (let k = 0; k < ff.length; k++) y += ff[k] * xHist[k];
+        for (let k = 1; k < fb.length; k++) y -= fb[k] * yHist[k - 1];
+        y /= fb[0] || 1;
+        yHist.copyWithin(1, 0); yHist[0] = y;
+        input[c][i] = y;
+      }
+    }
+    return input;
+  }
+}
+class _ScriptProcessorNode extends _AudioNode {
+  constructor(ctx, bufferSize, inputChannels, outputChannels) {
+    super(ctx, 1, 1); _nodeKey(this);
+    this.bufferSize = bufferSize || 2048;
+    this.onaudioprocess = null;
+  }
+}
+class _AudioDestinationNode extends _AudioNode {
+  constructor(ctx) {
+    super(ctx, 1, 0); _nodeKey(this);
+    this.maxChannelCount = _fp('audioMaxChannelCount');
+    this.channelCount = 2;
+  }
+  _renderImpl(length, ctx) {
+    return _mixChannels(this._renderInputs(length, ctx), ctx._destinationChannels || 2);
+  }
+}
+class _PeriodicWave {
+  constructor(ctx, options) {
+    options = options || {};
+    const real = options.real || new Float32Array([0, 0]);
+    const imag = options.imag || new Float32Array([0, 1]);
+    const size = 2048;
+    this._table = new Float32Array(size);
+    let peak = 0;
+    for (let i = 0; i < size; i++) {
+      const p = i / size;
+      let v = 0;
+      for (let k = 1; k < Math.min(real.length, imag.length); k++) {
+        v += real[k] * Math.cos(2 * Math.PI * k * p) + imag[k] * Math.sin(2 * Math.PI * k * p);
+      }
+      this._table[i] = v;
+      peak = Math.max(peak, Math.abs(v));
+    }
+    if (!options.disableNormalization && peak > 0) {
+      for (let i = 0; i < size; i++) this._table[i] /= peak;
+    }
+  }
+}
+class _AudioBuffer {
   constructor(opts) {
     var o = (typeof opts === 'object' && opts !== null) ? opts : {};
     this.numberOfChannels = o.numberOfChannels || 1;
@@ -17809,82 +19089,212 @@ globalThis.AudioBuffer = class AudioBuffer {
     this._chs = [];
     for (var c = 0; c < this.numberOfChannels; c++) this._chs.push(new Float32Array(this.length));
   }
-  getChannelData(c) { return this._chs[c] || this._chs[0] || new Float32Array(0); }
-  copyFromChannel(dst, ch, start) { var s=this._chs[ch]||this._chs[0]; start=start||0; for(var i=0;i<dst.length;i++) dst[i]=(s&&s[start+i])||0; }
-  copyToChannel(src, ch, start) { var d=this._chs[ch]||this._chs[0]; start=start||0; if(d) for(var i=0;i<src.length;i++) d[start+i]=src[i]; }
-};
-globalThis.AudioContext = class AudioContext {
-  constructor() { this.sampleRate=_fp('audioSampleRate'); this.state='running'; this.currentTime=0; this.baseLatency=_fp('audioBaseLatency'); this.destination={maxChannelCount:2,numberOfInputs:1,numberOfOutputs:0,channelCount:2}; this._listeners={}; }
-  addEventListener(type, fn) { if (!this._listeners[type]) this._listeners[type]=[]; this._listeners[type].push(fn); }
-  removeEventListener(type, fn) { if (this._listeners[type]) this._listeners[type]=this._listeners[type].filter(h=>h!==fn); }
-  _ap(v, min=-3.4028235e38, max=3.4028235e38) { return { value: v, defaultValue: v, minValue: min, maxValue: max, setValueAtTime(){} }; }
-  createOscillator() { return {context:this,type:'sine',frequency:this._ap(440, -22050, 22050),detune:this._ap(0, -153600, 153600),connect(){},start(){},stop(){},disconnect(){},addEventListener(){},removeEventListener(){}}; }
-  createDynamicsCompressor() { return {context:this,threshold:this._ap(_fp('compThreshold'), -100, 0),knee:this._ap(_fp('compKnee'), 0, 40),ratio:this._ap(_fp('compRatio'), 1, 20),attack:this._ap(0.003, 0, 1),release:this._ap(0.25, 0, 1),reduction:0,connect(){},disconnect(){}}; }
-  createAnalyser() {
-    return {context:this,fftSize:2048,frequencyBinCount:1024,channelCount:2,channelCountMode:'max',channelInterpretation:'speakers',maxDecibels:-30,minDecibels:-100,numberOfInputs:1,numberOfOutputs:1,smoothingTimeConstant:0.8,connect(){},disconnect(){},
-      getByteFrequencyData(a){for(let i=0;i<a.length;i++)a[i]=Math.floor(_fpRand(600+i)*10);},
-      getFloatFrequencyData(a){for(let i=0;i<a.length;i++)a[i]=-100+_fpRand(700+i)*5;}
-    };
+  getChannelData(c) {
+    if (c < 0 || c >= this.numberOfChannels) {
+      const err = new Error('The channel index (' + c + ') is out of range.');
+      err.name = 'IndexSizeError';
+      throw err;
+    }
+    return this._chs[c];
   }
-  createGain() { return {context:this,gain:this._ap(1),connect(){},disconnect(){}}; }
-  createBiquadFilter() { return {context:this,type:'lowpass',frequency:this._ap(350, 0, 22050),Q:this._ap(1, 0.0001, 1000),gain:this._ap(0, -40, 40),connect(){},disconnect(){}}; }
-  createBufferSource() { return {context:this,buffer:null,connect(){},start(){},stop(){},disconnect(){},loop:false}; }
-  createBuffer(ch,len,rate) { return new globalThis.AudioBuffer({numberOfChannels:ch||1,length:len||0,sampleRate:rate||44100}); }
-  createScriptProcessor() { return {connect(){},disconnect(){},onaudioprocess:null}; }
-  decodeAudioData(buf) { return Promise.resolve(this.createBuffer(2,44100,44100)); }
-  resume() { this.state='running'; return Promise.resolve(); }
-  suspend() { this.state='suspended'; return Promise.resolve(); }
-  close() { this.state='closed'; return Promise.resolve(); }
+  copyFromChannel(dst, ch, start) { var s = this.getChannelData(ch || 0); start = start || 0; for (var i = 0; i < dst.length; i++) dst[i] = s[start + i] || 0; }
+  copyToChannel(src, ch, start) { var d = this.getChannelData(ch || 0); start = start || 0; for (var i = 0; i < src.length; i++) d[start + i] = src[i]; }
+}
+globalThis.AudioBuffer = _AudioBuffer;
+class _BaseAudioContext {
+  constructor() {
+    this._listeners = {};
+    this._allNodes = [];
+    this._renderCache = new Map();
+    this._renderVisiting = new Set();
+    this._destinationChannels = 2;
+    this.destination = new _AudioDestinationNode(this);
+    this.listener = {
+      positionX: new _AudioParam(0), positionY: new _AudioParam(0), positionZ: new _AudioParam(0),
+      forwardX: new _AudioParam(0), forwardY: new _AudioParam(0), forwardZ: new _AudioParam(-1),
+      upX: new _AudioParam(0), upY: new _AudioParam(1), upZ: new _AudioParam(0),
+      setPosition() {}, setOrientation() {},
+    };
+    this.onstatechange = null;
+  }
+  addEventListener(type, fn) { if (!this._listeners[type]) this._listeners[type] = []; this._listeners[type].push(fn); }
+  removeEventListener(type, fn) { if (this._listeners[type]) this._listeners[type] = this._listeners[type].filter(h => h !== fn); }
+  createOscillator() { return new _OscillatorNode(this); }
+  createGain() { return new _GainNode(this); }
+  createDynamicsCompressor() { return new _DynamicsCompressorNode(this); }
+  createAnalyser() { return new _AnalyserNode(this); }
+  createBiquadFilter() { return new _BiquadFilterNode(this); }
+  createBufferSource() { return new _AudioBufferSourceNode(this); }
+  createDelay(maxDelayTime) { return new _DelayNode(this, { maxDelayTime: maxDelayTime || 1 }); }
+  createWaveShaper() { return new _WaveShaperNode(this); }
+  createStereoPanner() { return new _StereoPannerNode(this); }
+  createConstantSource() { return new _ConstantSourceNode(this); }
+  createChannelSplitter(numberOfOutputs) { return new _ChannelSplitterNode(this, { numberOfOutputs: numberOfOutputs || 6 }); }
+  createChannelMerger(numberOfInputs) { return new _ChannelMergerNode(this, { numberOfInputs: numberOfInputs || 6 }); }
+  createPanner() { return new _PannerNode(this); }
+  createConvolver() { return new _ConvolverNode(this); }
+  createIIRFilter(feedforward, feedback) { return new _IIRFilterNode(this, { feedforward: feedforward, feedback: feedback }); }
+  createScriptProcessor(bufferSize, inputChannels, outputChannels) { return new _ScriptProcessorNode(this, bufferSize, inputChannels, outputChannels); }
+  createPeriodicWave(real, imag, constraints) {
+    return new _PeriodicWave(this, { real: real, imag: imag, disableNormalization: !!(constraints && constraints.disableNormalization) });
+  }
+  createBuffer(ch, len, rate) { return new _AudioBuffer({ numberOfChannels: ch || 1, length: len || 0, sampleRate: rate || this.sampleRate || 44100 }); }
+  decodeAudioData(buf, successCallback, errorCallback) {
+    const length = Math.max(1, (buf && buf.byteLength) || 44100);
+    const buffer = this.createBuffer(2, length, this.sampleRate || 44100);
+    if (typeof successCallback === 'function') successCallback(buffer);
+    return Promise.resolve(buffer);
+  }
+}
+globalThis.BaseAudioContext = _BaseAudioContext;
+globalThis.AudioContext = class AudioContext extends _BaseAudioContext {
+  constructor(options) {
+    super();
+    options = options || {};
+    this.sampleRate = options.sampleRate || _fp('audioSampleRate');
+    this.state = 'running';
+    this.baseLatency = _fp('audioBaseLatency');
+    this.outputLatency = _fp('audioBaseLatency');
+    this._startStamp = Date.now();
+    this._suspendStamp = null;
+    this._elapsedBeforeSuspend = 0;
+  }
+  get currentTime() {
+    if (this.state === 'running') return this._elapsedBeforeSuspend + (Date.now() - this._startStamp) / 1000;
+    return this._elapsedBeforeSuspend;
+  }
+  getOutputTimestamp() { return { contextTime: this.currentTime, outputTimestamp: performance.now() }; }
+  resume() { if (this.state !== 'running') { this.state = 'running'; this._startStamp = Date.now(); } return Promise.resolve(); }
+  suspend() { if (this.state === 'running') { this._elapsedBeforeSuspend = this.currentTime; this.state = 'suspended'; } return Promise.resolve(); }
+  close() { this.state = 'closed'; return Promise.resolve(); }
 };
-globalThis.OfflineAudioContext = class OfflineAudioContext extends AudioContext {
-  constructor(ch,len,rate) {
+globalThis.OfflineAudioContext = class OfflineAudioContext extends _BaseAudioContext {
+  constructor(ch, len, rate) {
     super();
     if (typeof ch === 'object' && ch !== null) {
+      this._destinationChannels = ch.numberOfChannels || 1;
       this.length = ch.length || 44100;
       this.sampleRate = ch.sampleRate || 44100;
     } else {
+      this._destinationChannels = ch || 1;
       this.length = len || 44100;
       this.sampleRate = rate || 44100;
     }
+    this.state = 'suspended';
+    this.currentTime = 0;
     this.oncomplete = null;
+    this._rendering = false;
+    this._suspends = [];
   }
+  suspend(suspendTime) {
+    return new Promise(resolve => { this._suspends.push({ time: suspendTime || 0, resolve: resolve }); });
+  }
+  resume() { return Promise.resolve(); }
   startRendering() {
-    var self = this;
-    var buf = this.createBuffer(1, self.length, 44100);
-    var data = buf.getChannelData(0);
-    // Simulate compressed triangle wave at 10kHz.
-    // Target: sum(|data[4500..5000]|) matches Chrome Linux (~124.04347527516074).
-    var target = 124.04347527516074 + (_fpRand(9991) - 0.5) * 0.002;
-    var freq = 10000, sr = 44100;
-    for (var i = 0; i < self.length; i++) {
-      var phase = ((i * freq / sr) % 1 + 1) % 1;
-      data[i] = phase < 0.5 ? 4*phase - 1 : 3 - 4*phase;
-    }
-    var s = 0;
-    for (var i = 4500; i < 5000; i++) s += Math.abs(data[i]);
-    var scale = s > 0 ? target / s : 0;
-    for (var i = 0; i < self.length; i++) data[i] *= scale;
-    // Fire oncomplete + 'complete' listeners on next microtask so callers
-    // can register handlers synchronously after startRendering().
-    var p = Promise.resolve().then(function() {
-      var evt = {renderedBuffer: buf, target: self, type: 'complete'};
-      if (typeof self.oncomplete === 'function') {
-        try { self.oncomplete(evt); } catch(e) {}
+    if (this._rendering) return Promise.reject(new Error('Rendering has already started.'));
+    this._rendering = true;
+    this.state = 'running';
+    const self = this;
+    return Promise.resolve().then(function() {
+      self._renderCache = new Map();
+      self._renderVisiting = new Set();
+      const rendered = self.destination._render(self.length, self, 0);
+      // Analyser side taps (input connected, output unconnected) still
+      // capture audio in Chrome, so render them explicitly.
+      for (const node of self._allNodes) {
+        if (node instanceof _AnalyserNode && node._inputs.length) node._render(self.length, self, 0);
       }
-      var listeners = (self._listeners && self._listeners['complete']) || [];
-      for (var i = 0; i < listeners.length; i++) {
-        try { listeners[i](evt); } catch(e) {}
+      const buf = new _AudioBuffer({ numberOfChannels: self._destinationChannels, length: self.length, sampleRate: self.sampleRate });
+      for (let c = 0; c < self._destinationChannels; c++) {
+        if (rendered[c]) buf.getChannelData(c).set(rendered[c]);
       }
+      self.currentTime = self.length / self.sampleRate;
+      self.state = 'closed';
+      for (const s of self._suspends) s.resolve();
+      self._suspends = [];
+      const evt = { renderedBuffer: buf, target: self, type: 'complete' };
+      if (typeof self.oncomplete === 'function') { try { self.oncomplete(evt); } catch (e) {} }
+      const listeners = (self._listeners && self._listeners['complete']) || [];
+      for (let i = 0; i < listeners.length; i++) { try { listeners[i](evt); } catch (e) {} }
       return buf;
     });
-    return p;
   }
 };
+globalThis.AudioNode = _AudioNode;
+globalThis.AudioParam = _AudioParam;
+globalThis.OscillatorNode = _OscillatorNode;
+globalThis.GainNode = _GainNode;
+globalThis.DynamicsCompressorNode = _DynamicsCompressorNode;
+globalThis.BiquadFilterNode = _BiquadFilterNode;
+globalThis.AudioBufferSourceNode = _AudioBufferSourceNode;
+globalThis.AnalyserNode = _AnalyserNode;
+globalThis.AudioDestinationNode = _AudioDestinationNode;
+globalThis.DelayNode = _DelayNode;
+globalThis.WaveShaperNode = _WaveShaperNode;
+globalThis.StereoPannerNode = _StereoPannerNode;
+globalThis.ConstantSourceNode = _ConstantSourceNode;
+globalThis.ChannelSplitterNode = _ChannelSplitterNode;
+globalThis.ChannelMergerNode = _ChannelMergerNode;
+globalThis.PannerNode = _PannerNode;
+globalThis.ConvolverNode = _ConvolverNode;
+globalThis.IIRFilterNode = _IIRFilterNode;
+globalThis.ScriptProcessorNode = _ScriptProcessorNode;
+globalThis.PeriodicWave = _PeriodicWave;
+globalThis.AudioScheduledSourceNode = _AudioNode;
+globalThis.AudioListener = class AudioListener {};
+_markNative(_AudioParam); _markNative(_AudioNode); _markNative(_OscillatorNode);
+_markNative(_GainNode); _markNative(_DynamicsCompressorNode); _markNative(_BiquadFilterNode);
+_markNative(_AudioBufferSourceNode); _markNative(_AnalyserNode); _markNative(_DelayNode);
+_markNative(_WaveShaperNode); _markNative(_StereoPannerNode); _markNative(_ConstantSourceNode);
+_markNative(_ChannelSplitterNode); _markNative(_ChannelMergerNode); _markNative(_PannerNode);
+_markNative(_ConvolverNode); _markNative(_IIRFilterNode); _markNative(_ScriptProcessorNode);
+_markNative(_PeriodicWave); _markNative(_AudioBuffer);
 globalThis.webkitAudioContext = globalThis.AudioContext;
 
 globalThis.speechSynthesis = {
   speaking: false, pending: false, paused: false,
-  getVoices() { return [{ name:'Google US English', lang:'en-US', default:true, localService:true, voiceURI:'Google US English' }]; },
+  getVoices() {
+    var platform = '';
+    try { platform = _identityValue('platform') || ''; } catch (e) {}
+    var local;
+    if (platform === 'MacIntel') {
+      local = [
+        { name: 'Samantha', lang: 'en-US', default: true, localService: true, voiceURI: 'Samantha' },
+        { name: 'Alex', lang: 'en-US', default: false, localService: true, voiceURI: 'Alex' },
+        { name: 'Victoria', lang: 'en-US', default: false, localService: true, voiceURI: 'Victoria' },
+        { name: 'Daniel', lang: 'en-GB', default: false, localService: true, voiceURI: 'Daniel' },
+        { name: 'Karen', lang: 'en-AU', default: false, localService: true, voiceURI: 'Karen' },
+      ];
+    } else {
+      local = [
+        { name: 'Microsoft David - English (United States)', lang: 'en-US', default: true, localService: true, voiceURI: 'Microsoft David - English (United States)' },
+        { name: 'Microsoft Zira - English (United States)', lang: 'en-US', default: false, localService: true, voiceURI: 'Microsoft Zira - English (United States)' },
+        { name: 'Microsoft Mark - English (United States)', lang: 'en-US', default: false, localService: true, voiceURI: 'Microsoft Mark - English (United States)' },
+        { name: 'Microsoft Hazel - English (Great Britain)', lang: 'en-GB', default: false, localService: true, voiceURI: 'Microsoft Hazel - English (Great Britain)' },
+        { name: 'Microsoft Catherine - English (Australia)', lang: 'en-AU', default: false, localService: true, voiceURI: 'Microsoft Catherine - English (Australia)' },
+      ];
+    }
+    var remote = [
+      { name: 'Google US English', lang: 'en-US', default: false, localService: false, voiceURI: 'Google US English' },
+      { name: 'Google UK English Female', lang: 'en-GB', default: false, localService: false, voiceURI: 'Google UK English Female' },
+      { name: 'Google UK English Male', lang: 'en-GB', default: false, localService: false, voiceURI: 'Google UK English Male' },
+      { name: 'Google Deutsch', lang: 'de-DE', default: false, localService: false, voiceURI: 'Google Deutsch' },
+      { name: 'Google espa\u00f1ol', lang: 'es-ES', default: false, localService: false, voiceURI: 'Google espa\u00f1ol' },
+      { name: 'Google fran\u00e7ais', lang: 'fr-FR', default: false, localService: false, voiceURI: 'Google fran\u00e7ais' },
+      { name: 'Google italiano', lang: 'it-IT', default: false, localService: false, voiceURI: 'Google italiano' },
+      { name: 'Google \u65e5\u672c\u8a9e', lang: 'ja-JP', default: false, localService: false, voiceURI: 'Google \u65e5\u672c\u8a9e' },
+      { name: 'Google \ud55c\uad6d\uc758', lang: 'ko-KR', default: false, localService: false, voiceURI: 'Google \ud55c\uad6d\uc758' },
+      { name: 'Google Nederlands', lang: 'nl-NL', default: false, localService: false, voiceURI: 'Google Nederlands' },
+      { name: 'Google polski', lang: 'pl-PL', default: false, localService: false, voiceURI: 'Google polski' },
+      { name: 'Google portugu\u00eas do Brasil', lang: 'pt-BR', default: false, localService: false, voiceURI: 'Google portugu\u00eas do Brasil' },
+      { name: 'Google \u0440\u0443\u0441\u0441\u043a\u0438\u0439', lang: 'ru-RU', default: false, localService: false, voiceURI: 'Google \u0440\u0443\u0441\u0441\u043a\u0438\u0439' },
+      { name: 'Google \u0939\u093f\u0928\u094d\u0926\u0940', lang: 'hi-IN', default: false, localService: false, voiceURI: 'Google \u0939\u093f\u0928\u094d\u0926\u0940' },
+      { name: 'Google \u666e\u901a\u8bdd\uff08\u4e2d\u56fd\u5927\u9646\uff09', lang: 'zh-CN', default: false, localService: false, voiceURI: 'Google \u666e\u901a\u8bdd\uff08\u4e2d\u56fd\u5927\u9646\uff09' },
+      { name: 'Google \u570b\u8a9e\uff08\u81fa\u7063\uff09', lang: 'zh-TW', default: false, localService: false, voiceURI: 'Google \u570b\u8a9e\uff08\u81fa\u7063\uff09' },
+      { name: 'Google \u7cb5\u8a9e\uff08\u9999\u6e2f\uff09', lang: 'zh-HK', default: false, localService: false, voiceURI: 'Google \u7cb5\u8a9e\uff08\u9999\u6e2f\uff09' },
+    ];
+    return local.concat(remote);
+  },
   speak() {}, cancel() {}, pause() {}, resume() {},
   addEventListener() {}, removeEventListener() {},
   onvoiceschanged: null,
@@ -17893,20 +19303,540 @@ globalThis.SpeechSynthesisUtterance = class SpeechSynthesisUtterance { construct
 
 globalThis.MediaStream = class MediaStream { constructor(){this.id='';this.active=true;} getTracks(){return [];} getAudioTracks(){return [];} getVideoTracks(){return [];} addTrack(){} removeTrack(){} clone(){return new MediaStream();} };
 globalThis.MediaStreamTrack = class MediaStreamTrack { constructor(){this.kind='';this.enabled=true;this.readyState='live';} stop(){} clone(){return new MediaStreamTrack();} };
-globalThis.RTCPeerConnection = class RTCPeerConnection {
-  constructor(){this.localDescription=null;this.remoteDescription=null;this.iceConnectionState='new';this.iceGatheringState='new';this.signalingState='stable';this.connectionState='new';}
-  createOffer(){return Promise.resolve({type:'offer',sdp:''});}
-  createAnswer(){return Promise.resolve({type:'answer',sdp:''});}
-  setLocalDescription(){return Promise.resolve();}
-  setRemoteDescription(){return Promise.resolve();}
-  addIceCandidate(){return Promise.resolve();}
-  close(){}
-  createDataChannel(){return {close(){},send(){},addEventListener(){},removeEventListener(){}};}
-  addEventListener(){} removeEventListener(){}
-  getStats(){return Promise.resolve(new Map());}
+function _mseTypeSupported(type) {
+  if (typeof type !== 'string' || !type) return false;
+  var parts = type.toLowerCase().split(';').map(function(part) { return part.trim(); });
+  var mime = parts[0];
+  var codecs = [];
+  for (var i = 1; i < parts.length; i++) {
+    var match = parts[i].match(/^codecs\s*=\s*"?([^"]*)"?$/);
+    if (match) codecs = match[1].split(',').map(function(codec) { return codec.trim(); }).filter(Boolean);
+  }
+  var supported = {
+    'video/mp4': ['avc1', 'av01', 'vp09', 'mp4a'],
+    'video/webm': ['vp8', 'vp9', 'vp09', 'av01', 'opus', 'vorbis'],
+    'audio/mp4': ['mp4a'],
+    'audio/webm': ['opus', 'vorbis'],
+  };
+  if (mime === 'audio/mpeg') return true;
+  var allowed = supported[mime];
+  if (!allowed || !codecs.length) return false;
+  return codecs.every(function(codec) {
+    return allowed.some(function(name) { return codec === name || codec.startsWith(name + '.'); });
+  });
+}
+class _SourceBuffer {
+  constructor(type) {
+    this._type = type;
+    this.mode = 'segments';
+    this.updating = false;
+    this.timestampOffset = 0;
+    this.appendWindowStart = 0;
+    this.appendWindowEnd = Infinity;
+    this.buffered = { length: 0, start() { throw new Error('IndexSizeError'); }, end() { throw new Error('IndexSizeError'); } };
+    this.audioTracks = []; this.videoTracks = []; this.textTracks = [];
+  }
+  appendBuffer() {}
+  appendStream() {}
+  abort() {}
+  remove() {}
+  changeType() {}
+  addEventListener() {}
+  removeEventListener() {}
+}
+class _MediaSource {
+  constructor() {
+    this.readyState = 'closed';
+    this.duration = NaN;
+    this.sourceBuffers = [];
+    this.activeSourceBuffers = [];
+    this.onsourceopen = null; this.onsourceended = null; this.onsourceclose = null;
+  }
+  static isTypeSupported(type) { return _mseTypeSupported(type); }
+  addSourceBuffer(type) {
+    if (!_mseTypeSupported(type)) {
+      var err = new Error("Failed to execute 'addSourceBuffer' on 'MediaSource': The type provided ('" + type + "') is not supported.");
+      err.name = 'NotSupportedError';
+      throw err;
+    }
+    var buffer = new _SourceBuffer(type);
+    this.sourceBuffers.push(buffer);
+    this.activeSourceBuffers.push(buffer);
+    return buffer;
+  }
+  removeSourceBuffer(buffer) {
+    this.sourceBuffers = this.sourceBuffers.filter(function(b) { return b !== buffer; });
+    this.activeSourceBuffers = this.activeSourceBuffers.filter(function(b) { return b !== buffer; });
+  }
+  endOfStream() { this.readyState = 'ended'; }
+  setLiveSeekableRange() {}
+  clearLiveSeekableRange() {}
+  addEventListener() {}
+  removeEventListener() {}
+}
+globalThis.MediaSource = _MediaSource;
+globalThis.ManagedMediaSource = _MediaSource;
+globalThis.SourceBuffer = _SourceBuffer;
+globalThis.SourceBufferList = class SourceBufferList {};
+_markNative(_MediaSource); _markNative(_SourceBuffer);
+function _recorderTypeSupported(type) {
+  if (type === '') return true;
+  if (typeof type !== 'string') return false;
+  var parts = type.toLowerCase().split(';').map(function(part) { return part.trim(); });
+  var mime = parts[0];
+  var codecs = [];
+  for (var i = 1; i < parts.length; i++) {
+    var match = parts[i].match(/^codecs\s*=\s*"?([^"]*)"?$/);
+    if (match) codecs = match[1].split(',').map(function(codec) { return codec.trim(); }).filter(Boolean);
+  }
+  var supported = {
+    'video/webm': ['vp8', 'vp9', 'vp09', 'av01', 'opus', 'vorbis'],
+    'video/mp4': ['avc1', 'av01', 'mp4a'],
+    'audio/webm': ['opus', 'vorbis'],
+    'audio/mp4': ['mp4a'],
+    'audio/ogg': ['opus', 'vorbis'],
+  };
+  var allowed = supported[mime];
+  if (!allowed) return false;
+  if (!codecs.length) return true;
+  return codecs.every(function(codec) {
+    return allowed.some(function(name) { return codec === name || codec.startsWith(name + '.'); });
+  });
+}
+class _MediaRecorder {
+  constructor(stream, options) {
+    options = options || {};
+    if (options.mimeType && !_recorderTypeSupported(options.mimeType)) {
+      var err = new Error("Failed to construct 'MediaRecorder': The MIME type provided ('" + options.mimeType + "') is not supported.");
+      err.name = 'NotSupportedError';
+      throw err;
+    }
+    this.stream = stream || null;
+    var hasVideo = !!(stream && stream.getVideoTracks && stream.getVideoTracks().length);
+    this.mimeType = options.mimeType || (hasVideo ? 'video/webm;codecs=vp8,opus' : 'audio/webm;codecs=opus');
+    this.state = 'inactive';
+    this.audioBitsPerSecond = options.audioBitsPerSecond || 128000;
+    this.videoBitsPerSecond = options.videoBitsPerSecond || 2500000;
+    this.ondataavailable = null; this.onstart = null; this.onstop = null; this.onpause = null; this.onresume = null; this.onerror = null;
+  }
+  static isTypeSupported(type) { return _recorderTypeSupported(type); }
+  start() { this.state = 'recording'; if (typeof this.onstart === 'function') this.onstart({ type: 'start', target: this }); }
+  stop() {
+    this.state = 'inactive';
+    if (typeof this.ondataavailable === 'function') this.ondataavailable({ type: 'dataavailable', target: this, data: new Blob([], { type: this.mimeType }) });
+    if (typeof this.onstop === 'function') this.onstop({ type: 'stop', target: this });
+  }
+  pause() { this.state = 'paused'; }
+  resume() { this.state = 'recording'; }
+  requestData() {}
+  addEventListener() {}
+  removeEventListener() {}
+}
+globalThis.MediaRecorder = _MediaRecorder;
+_markNative(_MediaRecorder);
+globalThis.RTCSessionDescription = class RTCSessionDescription {
+  constructor(d) {
+    if (d == null || typeof d !== 'object') throw new TypeError('RTCSessionDescription requires an init dictionary');
+    this.type = d.type;
+    this.sdp = d.sdp || '';
+  }
+  toJSON() { return { type: this.type, sdp: this.sdp }; }
 };
-globalThis.RTCSessionDescription = class RTCSessionDescription { constructor(d){this.type=d?.type;this.sdp=d?.sdp;} };
-globalThis.RTCIceCandidate = class RTCIceCandidate { constructor(d){this.candidate=d?.candidate||'';} };
+globalThis.RTCIceCandidate = class RTCIceCandidate {
+  constructor(d) {
+    const init = typeof d === 'string' ? { candidate: d } : (d || {});
+    this.candidate = init.candidate || '';
+    this.sdpMid = init.sdpMid ?? null;
+    this.sdpMLineIndex = init.sdpMLineIndex ?? null;
+    this.usernameFragment = init.usernameFragment ?? null;
+    this.foundation = null; this.component = null; this.priority = null;
+    this.protocol = null; this.address = null; this.port = null; this.type = null;
+    this.tcpType = null; this.relatedAddress = null; this.relatedPort = null;
+    const parts = this.candidate.replace(/^candidate:/, '').split(' ');
+    if (parts.length >= 8) {
+      this.foundation = parts[0];
+      this.component = Number(parts[1]) || null;
+      this.protocol = parts[2].toLowerCase();
+      this.priority = Number(parts[3]) || null;
+      this.address = parts[4];
+      this.port = Number(parts[5]) || null;
+      this.type = parts[7];
+      for (let i = 8; i + 1 < parts.length; i += 2) {
+        if (parts[i] === 'raddr') this.relatedAddress = parts[i + 1];
+        else if (parts[i] === 'rport') this.relatedPort = Number(parts[i + 1]) || null;
+        else if (parts[i] === 'tcptype') this.tcpType = parts[i + 1];
+        else if (parts[i] === 'ufrag' && !this.usernameFragment) this.usernameFragment = parts[i + 1];
+      }
+    }
+  }
+  toJSON() {
+    return { candidate: this.candidate, sdpMid: this.sdpMid, sdpMLineIndex: this.sdpMLineIndex, usernameFragment: this.usernameFragment };
+  }
+};
+const _rtcRand = (n) => {
+  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+  let out = '';
+  const buf = new Uint8Array(n);
+  crypto.getRandomValues(buf);
+  for (const b of buf) out += chars[b % chars.length];
+  return out;
+};
+const _rtcFingerprint = () => {
+  const buf = new Uint8Array(32);
+  crypto.getRandomValues(buf);
+  return Array.from(buf, (b) => b.toString(16).toUpperCase().padStart(2, '0')).join(':');
+};
+const _rtcMdnsName = () => {
+  const buf = new Uint8Array(16);
+  crypto.getRandomValues(buf);
+  buf[6] = (buf[6] & 0x0f) | 0x40;
+  buf[8] = (buf[8] & 0x3f) | 0x80;
+  const hex = Array.from(buf, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}.local`;
+};
+const _rtcAudioSdp = (mid, ufrag, pwd, fingerprint) => [
+  'm=audio 9 UDP/TLS/RTP/SAVPF 111 63 9 0 8 13 126',
+  'c=IN IP4 0.0.0.0',
+  'a=rtcp:9 IN IP4 0.0.0.0',
+  `a=ice-ufrag:${ufrag}`,
+  `a=ice-pwd:${pwd}`,
+  'a=ice-options:trickle',
+  `a=fingerprint:sha-256 ${fingerprint}`,
+  'a=setup:actpass',
+  `a=mid:${mid}`,
+  'a=extmap:1 urn:ietf:params:rtp-hdrext:ssrc-audio-level',
+  'a=extmap:2 http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time',
+  'a=sendrecv',
+  'a=rtcp-mux',
+  'a=rtpmap:111 opus/48000/2',
+  'a=rtcp-fb:111 transport-cc',
+  'a=fmtp:111 minptime=10;useinbandfec=1',
+  'a=rtpmap:63 red/48000/2',
+  'a=fmtp:63 111/111',
+  'a=rtpmap:9 G722/8000',
+  'a=rtpmap:0 PCMU/8000',
+  'a=rtpmap:8 PCMA/8000',
+  'a=rtpmap:13 CN/8000',
+  'a=rtpmap:126 telephone-event/8000',
+].join('\r\n');
+const _rtcVideoSdp = (mid, ufrag, pwd, fingerprint) => [
+  'm=video 9 UDP/TLS/RTP/SAVPF 96 97 98 99 100 101 102 103',
+  'c=IN IP4 0.0.0.0',
+  'a=rtcp:9 IN IP4 0.0.0.0',
+  `a=ice-ufrag:${ufrag}`,
+  `a=ice-pwd:${pwd}`,
+  'a=ice-options:trickle',
+  `a=fingerprint:sha-256 ${fingerprint}`,
+  'a=setup:actpass',
+  `a=mid:${mid}`,
+  'a=extmap:2 http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time',
+  'a=extmap:3 urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id',
+  'a=sendrecv',
+  'a=rtcp-mux',
+  'a=rtcp-rsize',
+  'a=rtpmap:96 VP8/90000',
+  'a=rtcp-fb:96 goog-remb',
+  'a=rtcp-fb:96 transport-cc',
+  'a=rtcp-fb:96 ccm fir',
+  'a=rtcp-fb:96 nack',
+  'a=rtcp-fb:96 nack pli',
+  'a=rtpmap:97 rtx/90000',
+  'a=fmtp:97 apt=96',
+  'a=rtpmap:98 VP9/90000',
+  'a=rtcp-fb:98 goog-remb',
+  'a=rtcp-fb:98 transport-cc',
+  'a=rtcp-fb:98 ccm fir',
+  'a=rtcp-fb:98 nack',
+  'a=rtcp-fb:98 nack pli',
+  'a=fmtp:98 profile-id=0',
+  'a=rtpmap:99 rtx/90000',
+  'a=fmtp:99 apt=98',
+  'a=rtpmap:100 H264/90000',
+  'a=rtcp-fb:100 goog-remb',
+  'a=rtcp-fb:100 transport-cc',
+  'a=rtcp-fb:100 ccm fir',
+  'a=rtcp-fb:100 nack',
+  'a=rtcp-fb:100 nack pli',
+  'a=fmtp:100 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f',
+  'a=rtpmap:101 rtx/90000',
+  'a=fmtp:101 apt=100',
+  'a=rtpmap:102 AV1/90000',
+  'a=rtcp-fb:102 goog-remb',
+  'a=rtcp-fb:102 transport-cc',
+  'a=rtcp-fb:102 ccm fir',
+  'a=rtcp-fb:102 nack',
+  'a=rtcp-fb:102 nack pli',
+  'a=fmtp:102 level-idx=5;profile=0;tier=0',
+  'a=rtpmap:103 rtx/90000',
+  'a=fmtp:103 apt=102',
+].join('\r\n');
+globalThis.RTCPeerConnection = class RTCPeerConnection {
+  constructor(configuration) {
+    this._configuration = configuration || {};
+    this.localDescription = null;
+    this.remoteDescription = null;
+    this.currentLocalDescription = null;
+    this.currentRemoteDescription = null;
+    this.pendingLocalDescription = null;
+    this.pendingRemoteDescription = null;
+    this.iceConnectionState = 'new';
+    this.iceGatheringState = 'new';
+    this.signalingState = 'stable';
+    this.connectionState = 'new';
+    this.onicecandidate = null;
+    this.onicecandidateerror = null;
+    this.oniceconnectionstatechange = null;
+    this.onicegatheringstatechange = null;
+    this.onsignalingstatechange = null;
+    this.onconnectionstatechange = null;
+    this.ondatachannel = null;
+    this.onnegotiationneeded = null;
+    this.ontrack = null;
+    this._listeners = {};
+    this._transceivers = [];
+    this._dataChannels = [];
+    this._ufrag = _rtcRand(4);
+    this._pwd = _rtcRand(22);
+    this._fingerprint = _rtcFingerprint();
+    this._sessionId = String(Math.floor(Math.random() * 9e15) + 1e15);
+    this._closed = false;
+  }
+  addEventListener(type, fn) { (this._listeners[type] ||= []).push(fn); }
+  removeEventListener(type, fn) {
+    const list = this._listeners[type];
+    if (list) this._listeners[type] = list.filter((f) => f !== fn);
+  }
+  _dispatch(type, event) {
+    const evt = { type, target: this, ...(event || {}) };
+    const handler = this['on' + type];
+    if (typeof handler === 'function') { try { handler.call(this, evt); } catch (_) {} }
+    for (const fn of (this._listeners[type] || []).slice()) { try { fn.call(this, evt); } catch (_) {} }
+  }
+  getConfiguration() { return this._configuration; }
+  setConfiguration(configuration) { this._configuration = configuration || {}; }
+  _buildSdp(type) {
+    const sections = [];
+    const mids = [];
+    let mid = 0;
+    for (const t of this._transceivers) {
+      mids.push(String(mid));
+      sections.push(t.kind === 'audio'
+        ? _rtcAudioSdp(mid, this._ufrag, this._pwd, this._fingerprint)
+        : _rtcVideoSdp(mid, this._ufrag, this._pwd, this._fingerprint));
+      mid++;
+    }
+    if (this._dataChannels.length || !sections.length) {
+      mids.push(String(mid));
+      sections.push([
+        'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+        'c=IN IP4 0.0.0.0',
+        `a=ice-ufrag:${this._ufrag}`,
+        `a=ice-pwd:${this._pwd}`,
+        'a=ice-options:trickle',
+        `a=fingerprint:sha-256 ${this._fingerprint}`,
+        'a=setup:actpass',
+        `a=mid:${mid}`,
+        'a=sctp-port:5000',
+        'a=max-message-size:262144',
+      ].join('\r\n'));
+    }
+    const header = [
+      'v=0',
+      `o=- ${this._sessionId} 2 IN IP4 127.0.0.1`,
+      's=-',
+      't=0 0',
+      `a=group:BUNDLE ${mids.join(' ')}`,
+      'a=extmap-allow-mixed',
+      'a=msid-semantic: WMS',
+    ].join('\r\n');
+    return `${header}\r\n${sections.join('\r\n')}\r\n`;
+  }
+  async createOffer() {
+    if (this._closed) throw new DOMException('The RTCPeerConnection is closed', 'InvalidStateError');
+    return new RTCSessionDescription({ type: 'offer', sdp: this._buildSdp('offer') });
+  }
+  async createAnswer() {
+    if (this._closed) throw new DOMException('The RTCPeerConnection is closed', 'InvalidStateError');
+    return new RTCSessionDescription({ type: 'answer', sdp: this._buildSdp('answer') });
+  }
+  _gatherCandidates() {
+    if (this.iceGatheringState !== 'new') return;
+    this.iceGatheringState = 'gathering';
+    this._dispatch('icegatheringstatechange');
+    setTimeout(() => {
+      if (this._closed) return;
+      const candidate = new RTCIceCandidate({
+        candidate: `candidate:842163049 1 udp 2113937151 ${_rtcMdnsName()} 54321 typ host generation 0 ufrag ${this._ufrag} network-id 1 network-cost 10`,
+        sdpMid: '0',
+        sdpMLineIndex: 0,
+        usernameFragment: this._ufrag,
+      });
+      this._dispatch('icecandidate', { candidate });
+      setTimeout(() => {
+        if (this._closed) return;
+        this.iceGatheringState = 'complete';
+        this._dispatch('icecandidate', { candidate: null });
+        this._dispatch('icegatheringstatechange');
+      }, 0);
+    }, 0);
+  }
+  async setLocalDescription(description) {
+    if (this._closed) throw new DOMException('The RTCPeerConnection is closed', 'InvalidStateError');
+    const desc = description instanceof RTCSessionDescription
+      ? description
+      : new RTCSessionDescription(description || await this.createOffer());
+    this.localDescription = desc;
+    this.currentLocalDescription = desc;
+    this.signalingState = desc.type === 'offer' ? 'have-local-offer' : 'stable';
+    this._dispatch('signalingstatechange');
+    this._gatherCandidates();
+  }
+  async setRemoteDescription(description) {
+    if (this._closed) throw new DOMException('The RTCPeerConnection is closed', 'InvalidStateError');
+    const desc = description instanceof RTCSessionDescription
+      ? description
+      : new RTCSessionDescription(description);
+    this.remoteDescription = desc;
+    this.currentRemoteDescription = desc;
+    this.signalingState = desc.type === 'offer' ? 'have-remote-offer' : 'stable';
+    this._dispatch('signalingstatechange');
+    if (this.iceConnectionState === 'new') {
+      this.iceConnectionState = 'checking';
+      this.connectionState = 'connecting';
+      this._dispatch('iceconnectionstatechange');
+      this._dispatch('connectionstatechange');
+    }
+  }
+  async addIceCandidate() {
+    if (this._closed) throw new DOMException('The RTCPeerConnection is closed', 'InvalidStateError');
+  }
+  addTransceiver(kind, init) {
+    const trackKind = typeof kind === 'string' ? kind : kind?.kind;
+    if (trackKind !== 'audio' && trackKind !== 'video') {
+      throw new TypeError('addTransceiver requires an audio or video kind');
+    }
+    const transceiver = {
+      mid: null,
+      kind: trackKind,
+      direction: init?.direction || 'sendrecv',
+      currentDirection: null,
+      sender: { track: typeof kind === 'object' ? kind : null, getParameters: () => ({}) },
+      receiver: { track: null, getParameters: () => ({}) },
+      stop() {},
+      setCodecPreferences() {},
+    };
+    this._transceivers.push(transceiver);
+    this._dispatch('negotiationneeded');
+    return transceiver;
+  }
+  addTrack(track) {
+    const sender = { track, getParameters: () => ({}) };
+    this._transceivers.push({
+      mid: null, kind: track?.kind || 'audio', direction: 'sendrecv', currentDirection: null,
+      sender, receiver: { track: null, getParameters: () => ({}) }, stop() {}, setCodecPreferences() {},
+    });
+    this._dispatch('negotiationneeded');
+    return sender;
+  }
+  getTransceivers() { return this._transceivers.slice(); }
+  getSenders() { return this._transceivers.map((t) => t.sender); }
+  getReceivers() { return this._transceivers.map((t) => t.receiver); }
+  createDataChannel(label, options) {
+    const channel = {
+      label: String(label ?? ''),
+      ordered: options?.ordered !== false,
+      maxPacketLifeTime: options?.maxPacketLifeTime ?? null,
+      maxRetransmits: options?.maxRetransmits ?? null,
+      protocol: options?.protocol || '',
+      negotiated: !!options?.negotiated,
+      id: options?.id ?? null,
+      readyState: 'connecting',
+      bufferedAmount: 0,
+      bufferedAmountLowThreshold: 0,
+      binaryType: 'blob',
+      onopen: null, onclose: null, onerror: null, onmessage: null, onbufferedamountlow: null,
+      _listeners: {},
+      send() { throw new DOMException('RTCDataChannel is not open', 'InvalidStateError'); },
+      close() { this.readyState = 'closed'; },
+      addEventListener(type, fn) { (this._listeners[type] ||= []).push(fn); },
+      removeEventListener(type, fn) {
+        const list = this._listeners[type];
+        if (list) this._listeners[type] = list.filter((f) => f !== fn);
+      },
+    };
+    this._dataChannels.push(channel);
+    this._dispatch('negotiationneeded');
+    return channel;
+  }
+  getStats() {
+    const stats = new Map();
+    stats.set('RTCPeerConnection', {
+      id: 'RTCPeerConnection', type: 'peer-connection', timestamp: performance.now(),
+      dataChannelsOpened: 0, dataChannelsClosed: 0,
+    });
+    return Promise.resolve(stats);
+  }
+  close() {
+    if (this._closed) return;
+    this._closed = true;
+    this.signalingState = 'closed';
+    this.iceConnectionState = 'closed';
+    this.connectionState = 'closed';
+    this._dispatch('signalingstatechange');
+    this._dispatch('iceconnectionstatechange');
+    this._dispatch('connectionstatechange');
+  }
+};
+const _rtcCapabilities = (kind) => {
+  if (kind === 'audio') {
+    return {
+      codecs: [
+        { mimeType: 'audio/opus', clockRate: 48000, channels: 2, sdpFmtpLine: 'minptime=10;useinbandfec=1' },
+        { mimeType: 'audio/red', clockRate: 48000, channels: 2 },
+        { mimeType: 'audio/G722', clockRate: 8000 },
+        { mimeType: 'audio/PCMU', clockRate: 8000 },
+        { mimeType: 'audio/PCMA', clockRate: 8000 },
+        { mimeType: 'audio/CN', clockRate: 8000 },
+        { mimeType: 'audio/telephone-event', clockRate: 8000 },
+      ],
+      headerExtensions: [
+        { uri: 'urn:ietf:params:rtp-hdrext:ssrc-audio-level' },
+        { uri: 'http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time' },
+      ],
+    };
+  }
+  if (kind === 'video') {
+    return {
+      codecs: [
+        { mimeType: 'video/VP8', clockRate: 90000 },
+        { mimeType: 'video/rtx', clockRate: 90000 },
+        { mimeType: 'video/VP9', clockRate: 90000, sdpFmtpLine: 'profile-id=0' },
+        { mimeType: 'video/H264', clockRate: 90000, sdpFmtpLine: 'level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f' },
+        { mimeType: 'video/AV1', clockRate: 90000, sdpFmtpLine: 'level-idx=5;profile=0;tier=0' },
+        { mimeType: 'video/red', clockRate: 90000 },
+        { mimeType: 'video/ulpfec', clockRate: 90000 },
+        { mimeType: 'video/flexfec-03', clockRate: 90000 },
+      ],
+      headerExtensions: [
+        { uri: 'http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time' },
+        { uri: 'urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id' },
+      ],
+    };
+  }
+  return null;
+};
+globalThis.RTCRtpSender = class RTCRtpSender {
+  static getCapabilities(kind) { return _rtcCapabilities(kind); }
+};
+globalThis.RTCRtpReceiver = class RTCRtpReceiver {
+  static getCapabilities(kind) { return _rtcCapabilities(kind); }
+};
+globalThis.RTCPeerConnectionIceEvent = class RTCPeerConnectionIceEvent extends Event {
+  constructor(type, init) {
+    super(type, init);
+    this.candidate = init?.candidate ?? null;
+  }
+};
 
 /* INDEXED_DB */
 
@@ -17917,6 +19847,7 @@ _markNative(AudioContext); _markNative(OfflineAudioContext);
 _markNative(SpeechSynthesisUtterance);
 _markNative(MediaStream); _markNative(MediaStreamTrack);
 _markNative(RTCPeerConnection); _markNative(RTCSessionDescription); _markNative(RTCIceCandidate);
+_markNative(RTCRtpSender); _markNative(RTCRtpReceiver); _markNative(RTCPeerConnectionIceEvent);
 
 // Timezone is driven by the process TZ (set by the CLI, default Europe/Berlin),
 // so native Intl.DateTimeFormat and Date report the same zone. No JS override:
@@ -17935,10 +19866,16 @@ if (typeof navigator.credentials === 'undefined') {
 
 navigator.mediaCapabilities = {
   decodingInfo(cfg) {
-    return Promise.resolve({ supported: true, smooth: true, powerEfficient: true, keySystemAccess: null, configuration: cfg });
+    var supported = true;
+    if (cfg && cfg.video && cfg.video.contentType) supported = supported && _mseTypeSupported(cfg.video.contentType);
+    if (cfg && cfg.audio && cfg.audio.contentType) supported = supported && _mseTypeSupported(cfg.audio.contentType);
+    return Promise.resolve({ supported: supported, smooth: supported, powerEfficient: supported, keySystemAccess: null, configuration: cfg });
   },
   encodingInfo(cfg) {
-    return Promise.resolve({ supported: true, smooth: true, powerEfficient: true, configuration: cfg });
+    var supported = true;
+    if (cfg && cfg.video && cfg.video.contentType) supported = supported && _mseTypeSupported(cfg.video.contentType);
+    if (cfg && cfg.audio && cfg.audio.contentType) supported = supported && _mseTypeSupported(cfg.audio.contentType);
+    return Promise.resolve({ supported: supported, smooth: supported, powerEfficient: supported, configuration: cfg });
   },
 };
 navigator.locks = {
@@ -17972,6 +19909,12 @@ const WORKER_GLOBALS = [
   'Request', 'Response', 'AbortController', 'AbortSignal', 'Event', 'CustomEvent', 'EventTarget',
   'MessageChannel', 'MessagePort', 'BroadcastChannel', 'ReadableStream', 'WritableStream',
   'TransformStream', 'XMLHttpRequest', 'WebSocket', 'indexedDB', 'navigator', 'DOMException',
+  'OffscreenCanvas', 'ImageData', 'WebGLRenderingContext', 'WebGL2RenderingContext',
+  'WebGLActiveInfo', 'WebGLBuffer', 'WebGLContextEvent', 'WebGLFramebuffer', 'WebGLProgram',
+  'WebGLQuery', 'WebGLRenderbuffer', 'WebGLSampler', 'WebGLShader', 'WebGLShaderPrecisionFormat',
+  'WebGLSync', 'WebGLTexture', 'WebGLTransformFeedback', 'WebGLUniformLocation',
+  'WebGLVertexArrayObject', 'RTCPeerConnection', 'RTCSessionDescription', 'RTCIceCandidate',
+  'RTCRtpSender', 'RTCRtpReceiver', 'RTCPeerConnectionIceEvent',
 ];
 
 globalThis.Worker = class Worker {
@@ -18095,6 +20038,24 @@ globalThis.Worker = class Worker {
     }
     // Bare `globalThis` inside a worker is the worker scope, not the page window.
     Object.defineProperty(scope, 'globalThis', { value: scope, writable: true, configurable: true });
+    // Page-only globals must read as undefined in a worker. The with(scope)
+    // fallthrough would otherwise leak the page window/document into worker code.
+    for (const name of ['document', 'window', 'localStorage', 'sessionStorage', 'screen',
+      'history', 'alert', 'confirm', 'prompt', 'open', 'frames', 'parent', 'top', 'opener',
+      'HTMLElement', 'HTMLCanvasElement', 'HTMLDocument', 'Element', 'Node', 'Document',
+      'Window', 'Navigator', 'CSS', 'getComputedStyle', 'matchMedia', 'requestAnimationFrame',
+      'cancelAnimationFrame', 'devicePixelRatio', 'innerWidth', 'innerHeight', 'outerWidth',
+      'outerHeight', 'scrollX', 'scrollY', 'pageXOffset', 'pageYOffset', 'visualViewport']) {
+      Object.defineProperty(scope, name, { value: undefined, writable: true, configurable: true });
+    }
+    if (globalThis.Navigator) scope.WorkerNavigator = globalThis.Navigator;
+    // DedicatedWorkerGlobalScope prototype chain: self instanceof
+    // DedicatedWorkerGlobalScope (and WorkerGlobalScope/EventTarget) must hold.
+    const WorkerGlobalScopeImpl = class WorkerGlobalScope extends EventTarget {};
+    const DedicatedWorkerGlobalScopeImpl = class DedicatedWorkerGlobalScope extends WorkerGlobalScopeImpl {};
+    scope.WorkerGlobalScope = WorkerGlobalScopeImpl;
+    scope.DedicatedWorkerGlobalScope = DedicatedWorkerGlobalScopeImpl;
+    Object.setPrototypeOf(scope, DedicatedWorkerGlobalScopeImpl.prototype);
     return scope;
   }
   _autoRun() {
@@ -18920,12 +20881,67 @@ if (!globalThis.crypto.subtle) {
   globalThis.crypto.subtle = subtle;
 }
 
-if (typeof DOMRect === 'undefined') {
-  globalThis.DOMRect = class DOMRect {
-    constructor(x=0,y=0,w=0,h=0) { this.x=x;this.y=y;this.width=w;this.height=h;this.top=y;this.right=x+w;this.bottom=y+h;this.left=x; }
-    toJSON() { return {x:this.x,y:this.y,width:this.width,height:this.height,top:this.top,right:this.right,bottom:this.bottom,left:this.left}; }
-    static fromRect(r={}) { return new DOMRect(r.x,r.y,r.width,r.height); }
+if (typeof DOMRectReadOnly === 'undefined') {
+  globalThis.DOMRectReadOnly = class DOMRectReadOnly {
+    constructor(x = 0, y = 0, width = 0, height = 0) {
+      Object.defineProperties(this, {
+        _x: { value: +x || 0, writable: true, configurable: true },
+        _y: { value: +y || 0, writable: true, configurable: true },
+        _width: { value: +width || 0, writable: true, configurable: true },
+        _height: { value: +height || 0, writable: true, configurable: true },
+      });
+    }
+    toJSON() {
+      return {
+        x: this.x, y: this.y, width: this.width, height: this.height,
+        top: this.top, right: this.right, bottom: this.bottom, left: this.left,
+      };
+    }
+    static fromRect(rect = {}) {
+      return new DOMRectReadOnly(rect.x, rect.y, rect.width, rect.height);
+    }
   };
+  const _domRectReadOnlyAccessors = {
+    x() { return this._x; },
+    y() { return this._y; },
+    width() { return this._width; },
+    height() { return this._height; },
+    top() { return Math.min(this._y, this._y + this._height); },
+    right() { return Math.max(this._x, this._x + this._width); },
+    bottom() { return Math.max(this._y, this._y + this._height); },
+    left() { return Math.min(this._x, this._x + this._width); },
+  };
+  for (const key of Object.keys(_domRectReadOnlyAccessors)) {
+    Object.defineProperty(DOMRectReadOnly.prototype, key, {
+      get: _domRectReadOnlyAccessors[key],
+      enumerable: true,
+      configurable: true,
+    });
+  }
+  Object.defineProperty(DOMRectReadOnly.prototype, Symbol.toStringTag, {
+    value: 'DOMRectReadOnly',
+    configurable: true,
+  });
+}
+
+if (typeof DOMRect === 'undefined') {
+  globalThis.DOMRect = class DOMRect extends DOMRectReadOnly {
+    static fromRect(rect = {}) {
+      return new DOMRect(rect.x, rect.y, rect.width, rect.height);
+    }
+  };
+  for (const key of ['x', 'y', 'width', 'height']) {
+    Object.defineProperty(DOMRect.prototype, key, {
+      get() { return this['_' + key]; },
+      set(value) { this['_' + key] = +value || 0; },
+      enumerable: true,
+      configurable: true,
+    });
+  }
+  Object.defineProperty(DOMRect.prototype, Symbol.toStringTag, {
+    value: 'DOMRect',
+    configurable: true,
+  });
 }
 
 if (typeof DOMRectList === 'undefined') {
@@ -18998,9 +21014,12 @@ if (typeof Option === 'undefined') {
 
 if (typeof Audio === 'undefined') {
   globalThis.Audio = class Audio {
-    constructor(src) { this.src = src || ''; this.paused = true; this.volume = 1; this.currentTime = 0; this.duration = 0; }
-    play() { return Promise.resolve(); } pause() { this.paused = true; } load() {}
-    addEventListener() {} removeEventListener() {}
+    constructor(src) {
+      var el = document.createElement('audio');
+      el.preload = 'auto';
+      if (src !== undefined) el.src = src;
+      return el;
+    }
   };
 }
 
@@ -19333,14 +21352,91 @@ if (typeof CanvasRenderingContext2D === 'undefined') {
 
 if (typeof OffscreenCanvas === 'undefined') {
   globalThis.OffscreenCanvas = class OffscreenCanvas {
-    constructor(w, h) { this.width = w; this.height = h; }
-    getContext(type) {
-      type = `${type}`;
-      if (type === 'webgl' || type === 'experimental-webgl' || type === 'webgl2') return null;
-      return globalThis.document?.createElement('canvas')?.getContext(type) || null;
+    constructor(w, h) {
+      this._listeners = new Map();
+      this._ctx = null;
+      this._ctxType = null;
+      this._backingCanvas = null;
+      try {
+        const backing = globalThis.document?.createElement('canvas');
+        if (backing) {
+          backing.width = w;
+          backing.height = h;
+          this._backingCanvas = backing;
+        }
+      } catch (_) {}
+      this._width = w;
+      this._height = h;
     }
-    convertToBlob() { return Promise.resolve(new Blob([''])); }
-    transferToImageBitmap() { return {}; }
+    get width() { return this._backingCanvas ? this._backingCanvas.width : this._width; }
+    set width(value) {
+      this._width = value;
+      if (this._backingCanvas) this._backingCanvas.width = value;
+      if (this._ctx && typeof this._ctx._resizeFromCanvas === 'function') this._ctx._resizeFromCanvas();
+    }
+    get height() { return this._backingCanvas ? this._backingCanvas.height : this._height; }
+    set height(value) {
+      this._height = value;
+      if (this._backingCanvas) this._backingCanvas.height = value;
+      if (this._ctx && typeof this._ctx._resizeFromCanvas === 'function') this._ctx._resizeFromCanvas();
+    }
+    addEventListener(type, listener) {
+      if (!this._listeners.has(type)) this._listeners.set(type, []);
+      this._listeners.get(type).push(listener);
+    }
+    removeEventListener(type, listener) {
+      const list = this._listeners.get(type);
+      if (list) this._listeners.set(type, list.filter(fn => fn !== listener));
+    }
+    dispatchEvent(event) {
+      const list = this._listeners.get(event?.type) || [];
+      for (const fn of list) { try { fn.call(this, event); } catch (_) {} }
+      return true;
+    }
+    getContext(type, options) {
+      type = `${type}`;
+      const isWebgl = type === 'webgl' || type === 'experimental-webgl' || type === 'webgl2' || type === 'experimental-webgl2';
+      if (isWebgl) {
+        const version = (type === 'webgl2' || type === 'experimental-webgl2') ? 2 : 1;
+        if (this._ctx) {
+          const existingVersion = (typeof WebGL2RenderingContext !== 'undefined' && this._ctx instanceof WebGL2RenderingContext) ? 2 : 1;
+          return existingVersion === version ? this._ctx : null;
+        }
+        if (this._ctxType) return null;
+        if (!this._backingCanvas || typeof __obscuraCreateWebGL !== 'function') return null;
+        const ctx = __obscuraCreateWebGL(this, options, version);
+        if (ctx) { this._ctx = ctx; this._ctxType = 'webgl'; }
+        return ctx;
+      }
+      if (this._ctx) return this._ctxType === type ? this._ctx : null;
+      const ctx = this._backingCanvas?.getContext(type, options) || null;
+      if (ctx) { this._ctx = ctx; this._ctxType = type; }
+      return ctx;
+    }
+    convertToBlob(options) {
+      const backing = this._backingCanvas;
+      if (!backing) return Promise.resolve(new Blob(['']));
+      if (this._ctxType === 'webgl' && this._ctx && typeof this._ctx._snapshotForCanvas === 'function') {
+        try {
+          const snapshot = this._ctx._snapshotForCanvas();
+          const ctx2d = backing.getContext('2d');
+          if (snapshot && ctx2d) {
+            const imageData = new ImageData(new Uint8ClampedArray(snapshot._buf), snapshot._w, snapshot._h);
+            ctx2d.putImageData(imageData, 0, 0);
+          }
+        } catch (_) {}
+      }
+      if (typeof backing.toBlob === 'function') {
+        return new Promise(resolve => backing.toBlob(blob => resolve(blob || new Blob([''])), options?.type, options?.quality));
+      }
+      return Promise.resolve(new Blob(['']));
+    }
+    transferToImageBitmap() {
+      const bitmap = typeof ImageBitmap !== 'undefined' ? new ImageBitmap() : {};
+      bitmap.width = this.width;
+      bitmap.height = this.height;
+      return bitmap;
+    }
   };
 }
 
@@ -19474,6 +21570,27 @@ if (typeof FontFace === 'undefined') {
     return out;
   };
 
+  const _localFontAvailable = name => {
+    const normalized = String(name).trim().replace(/^(['"])(.*)\1$/, '$2').toLowerCase();
+    if (!normalized) return false;
+    const families = _identityFontFamilies();
+    if (families.has(normalized)) return true;
+    for (const family of families) {
+      if (normalized.startsWith(family + ' ')) return true;
+    }
+    return false;
+  };
+  const _fontFaceSourceAvailable = source => {
+    const text = String(source || '');
+    const locals = [];
+    const pattern = /local\(\s*(?:"([^"]+)"|'([^']+)'|([^)]+))\)/gi;
+    let match;
+    while ((match = pattern.exec(text))) locals.push(match[1] || match[2] || match[3]);
+    if (!locals.length) return true;
+    if (locals.some(name => _localFontAvailable(name))) return true;
+    return /url\(/i.test(text);
+  };
+
   globalThis.FontFace = class FontFace {
     constructor(family, source, descriptors={}) {
       if (arguments.length < 2) throw new TypeError('FontFace requires family and source');
@@ -19543,6 +21660,12 @@ if (typeof FontFace === 'undefined') {
       const loaded = this.loaded;
       Promise.resolve().then(() => {
         if (this._status !== 'loading') return;
+        if (!_fontFaceSourceAvailable(this._source)) {
+          this._status = 'error';
+          this._rejectLoaded?.(new DOMException('A network error occurred.', 'NetworkError'));
+          this._changed();
+          return;
+        }
         this._status = 'loaded';
         this._resolveLoaded?.(this);
         this._changed();
@@ -20045,7 +22168,7 @@ globalThis.__obscura_init = (function(skipFrames) {
     _realmFrameId);
   _browserPostedTaskWakePending = false;
   for (const queue of _browserPostedTaskQueues) _browserPostedTaskDiscardQueue(queue);
-  _fpSeed = Date.now() ^ (Math.random() * 0xFFFFFFFF >>> 0);
+  _fpSeed = _fpSeedFromIdentity();
   _fpCache = null;
   // A real navigation just completed (this runs after set_url), so drop any
   // URL a location setter previewed synchronously and let document_url drive
@@ -20066,7 +22189,7 @@ globalThis.__obscura_init = (function(skipFrames) {
   // Materialize only parser images whose HTML handlers observe completion.
   document.querySelectorAll('img[onload],img[onerror]');
 
-  const scr = _fp('screen');
+  const scr = _identityScreen() || _fp('screen');
   const sw = Number.isFinite(globalThis.__obscura_screen_w) && globalThis.__obscura_screen_w > 0
     ? globalThis.__obscura_screen_w : scr[0];
   const sh = Number.isFinite(globalThis.__obscura_screen_h) && globalThis.__obscura_screen_h > 0
@@ -20081,17 +22204,33 @@ globalThis.__obscura_init = (function(skipFrames) {
     ? globalThis.__obscura_viewport_h : sh - 80;
   _applyScreenSize(sw, sh, !!globalThis.__obscura_screen_emulated);
   globalThis.visualViewport = { width:vw, height:vh, offsetLeft:0, offsetTop:0, scale:1, addEventListener(){}, removeEventListener(){} };
-  // Screen dimensions do not determine the output device scale. The embedding
-  // browser applies an explicit device metric after page initialization; the
-  // standalone runtime has the same 1x default as Obscura's render surface.
-  globalThis.devicePixelRatio = 1;
+  // Screen dimensions do not determine the output device scale. The
+  // devicePixelRatio getter is native (installed by the runtime) and reads
+  // __obscura_dpr only as its no-identity fallback.
   globalThis.innerWidth = vw; globalThis.innerHeight = vh;
-  globalThis.outerWidth = sw; globalThis.outerHeight = sh - 40;
+  // The window frame tracks the viewport: outer size is the inner size plus
+  // browser chrome (tab strip and omnibox), capped by the available screen.
+  // A fullscreen outer size around a small viewport is a bot signal.
+  Object.defineProperty(globalThis, 'outerWidth', {
+    configurable: true, enumerable: true,
+    get() { const avail = globalThis.screen ? globalThis.screen.availWidth : sw; return Math.min(globalThis.innerWidth, avail); },
+  });
+  Object.defineProperty(globalThis, 'outerHeight', {
+    configurable: true, enumerable: true,
+    get() { const avail = globalThis.screen ? globalThis.screen.availHeight : sh - 40; return Math.min(globalThis.innerHeight + 85, avail); },
+  });
 
-  var hwValues = globalThis.__obscura_stealth ? [4, 6, 8, 12, 16] : [2, 4, 6, 8, 12, 16];
-  globalThis.__obscura_hw = hwValues[Math.floor(_fpRand(400) * hwValues.length)];
-  var memValues = globalThis.__obscura_stealth ? [4, 8] : [0.25, 0.5, 1, 2, 4, 8];
-  globalThis.__obscura_mem = memValues[Math.floor(_fpRand(401) * memValues.length)];
+  // Identity values set by the runtime win; the randomized pools are only a
+  // fallback for runtimes with no identity applied. Per-trait randomization
+  // produces combinations no real device has.
+  if (!globalThis.__obscura_hw) {
+    var hwValues = globalThis.__obscura_stealth ? [4, 6, 8, 12, 16] : [2, 4, 6, 8, 12, 16];
+    globalThis.__obscura_hw = hwValues[Math.floor(_fpRand(400) * hwValues.length)];
+  }
+  if (!globalThis.__obscura_mem) {
+    var memValues = globalThis.__obscura_stealth ? [4, 8] : [0.25, 0.5, 1, 2, 4, 8];
+    globalThis.__obscura_mem = memValues[Math.floor(_fpRand(401) * memValues.length)];
+  }
 
   const timing = {};
   for (const name of Object.keys(JSON.parse(_dom('performance_timing')))) {

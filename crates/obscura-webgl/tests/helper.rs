@@ -199,7 +199,7 @@ fn webgl_context_options_preserve_depth_and_stencil_through_resize() {
                 let mut session = Session::start_webgl_with_options(
                     std::path::Path::new(env!("CARGO_BIN_EXE_obscura-webgl-helper")),
                     std::path::Path::new(&runtime), 1, 1, timeout,
-                    WebGlAttributes { alpha, depth, stencil },
+                    WebGlAttributes { alpha, depth, stencil, version: 1 },
                 ).unwrap();
                 for width in [1, 2] {
                     if width == 2 { session.resize(width, 1, timeout).unwrap(); }

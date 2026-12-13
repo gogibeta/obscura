@@ -633,6 +633,101 @@ impl Drop for ObscuraJsRuntime {
     }
 }
 
+/// Replaces the bootstrap's JS identity getters with native V8 accessors
+/// (see `ops::identity_getter_callback`). Runs at realm creation, before
+/// page script; if a surface is missing the JS getter stays as fallback.
+fn install_native_identity_accessors(
+    scope: &mut v8::PinScope<'_, '_, ()>,
+    context: v8::Local<v8::Context>,
+) {
+    let scope = &mut v8::ContextScope::new(scope, context);
+    let global = context.global(scope);
+    define_native_identity_getter(scope, global, "devicePixelRatio", "devicePixelRatio", true);
+    if let Some(navigator) = child_object(scope, global, "navigator") {
+        if let Some(nav_proto) = navigator
+            .get_prototype(scope)
+            .and_then(|prototype| prototype.to_object(scope))
+        {
+            for name in [
+                "webdriver",
+                "userAgent",
+                "appVersion",
+                "platform",
+                "language",
+                "languages",
+                "hardwareConcurrency",
+                "deviceMemory",
+                "maxTouchPoints",
+            ] {
+                define_native_identity_getter(scope, nav_proto, name, name, false);
+            }
+        }
+        if let Some(user_agent_data) = child_object(scope, navigator, "userAgentData") {
+            define_native_identity_getter(scope, user_agent_data, "platform", "uaPlatform", true);
+        }
+    }
+    if let Some(screen) = child_object(scope, global, "Screen") {
+        if let Some(screen_proto) = child_object(scope, screen, "prototype") {
+            for (property, identity_name) in [
+                ("width", "screenWidth"),
+                ("height", "screenHeight"),
+                ("availWidth", "screenAvailWidth"),
+                ("availHeight", "screenAvailHeight"),
+                ("colorDepth", "screenColorDepth"),
+                ("pixelDepth", "screenColorDepth"),
+                ("availTop", "screenAvailTop"),
+                ("availLeft", "screenAvailLeft"),
+            ] {
+                define_native_identity_getter(scope, screen_proto, property, identity_name, false);
+            }
+        }
+    }
+}
+
+fn child_object<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    object: v8::Local<'s, v8::Object>,
+    name: &str,
+) -> Option<v8::Local<'s, v8::Object>> {
+    let key = v8::String::new(scope, name)?;
+    object.get(scope, key.into())?.to_object(scope)
+}
+
+fn define_native_identity_getter(
+    scope: &mut v8::PinScope,
+    holder: v8::Local<v8::Object>,
+    property: &str,
+    identity_name: &str,
+    allow_self: bool,
+) {
+    let Some(name_value) = v8::String::new(scope, identity_name) else {
+        return;
+    };
+    let data = v8::Array::new(scope, 3);
+    data.set_index(scope, 0, name_value.into());
+    data.set_index(scope, 1, holder.into());
+    data.set_index(scope, 2, v8::Boolean::new(scope, allow_self).into());
+    let Some(getter) = v8::Function::builder(crate::ops::identity_getter_callback)
+        .data(data.into())
+        .length(0)
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .build(scope)
+    else {
+        return;
+    };
+    if let Some(getter_name) = v8::String::new(scope, &format!("get {property}")) {
+        getter.set_name(getter_name);
+    }
+    let Some(key) = v8::String::new(scope, property) else {
+        return;
+    };
+    let mut descriptor =
+        v8::PropertyDescriptor::new_from_get_set(getter.into(), v8::undefined(scope).into());
+    descriptor.set_enumerable(true);
+    descriptor.set_configurable(true);
+    holder.define_property(scope, key.into(), &descriptor);
+}
+
 impl ObscuraJsRuntime {
     /// The V8 runtime, with its isolate entered for as long as the returned
     /// guard lives. Every path that touches V8 goes through here; see
@@ -756,12 +851,25 @@ impl ObscuraJsRuntime {
             });
 
             {
+                let realms = Rc::new(RefCell::new(crate::ops::RealmStates::default()));
                 let op_state = runtime.op_state();
                 let mut op_state = op_state.borrow_mut();
-                op_state.put(state_clone);
+                op_state.put(state_clone.clone());
                 // Empty until a frame realm exists, which is what keeps the
                 // lookup free for pages that have no frames.
-                op_state.put(Rc::new(RefCell::new(crate::ops::RealmStates::default())));
+                op_state.put(realms.clone());
+                drop(op_state);
+                // Native identity accessors reach the same state through an
+                // isolate slot; install them before any page script can run.
+                let main = runtime.main_context();
+                let isolate = runtime.v8_isolate();
+                deno_core::v8::scope!(let scope, isolate);
+                scope.set_slot(Rc::new(crate::ops::IdentityAccessorState {
+                    page: state_clone,
+                    realms,
+                }));
+                let context = deno_core::v8::Local::new(scope, main);
+                install_native_identity_accessors(scope, context);
             }
 
             let isolate_handle = runtime.v8_isolate().thread_safe_handle();
@@ -851,6 +959,7 @@ impl ObscuraJsRuntime {
                     deno_core::v8::ContextOptions::default(),
                 )
             })?;
+            install_native_identity_accessors(scope, context);
             deno_core::v8::Global::new(scope, context)
         };
         Some(context)
@@ -1076,7 +1185,7 @@ impl ObscuraJsRuntime {
     ) {
         use deno_core::v8;
 
-        const IDENTITY_GLOBALS: [&str; 7] = [
+        const IDENTITY_GLOBALS: [&str; 16] = [
             "__obscura_ua",
             "__obscura_platform",
             "__obscura_ua_platform",
@@ -1084,6 +1193,15 @@ impl ObscuraJsRuntime {
             "__obscura_stealth",
             "__obscura_geo_lat",
             "__obscura_geo_lon",
+            "__obscura_hw",
+            "__obscura_mem",
+            "__obscura_language",
+            "__obscura_identity_screen_w",
+            "__obscura_identity_screen_h",
+            "__obscura_identity_avail_w",
+            "__obscura_identity_avail_h",
+            "__obscura_dpr",
+            "__obscura_touch",
         ];
 
         let main = self.runtime().main_context();
@@ -1696,6 +1814,7 @@ impl ObscuraJsRuntime {
     }
 
     pub fn set_user_agent(&mut self, ua: &str) {
+        self.state.borrow_mut().identity_user_agent = Some(ua.to_string());
         let _ = self.execute_runtime_script(
             "<set-ua>",
             format!("globalThis.__obscura_ua = {};", js_string_literal(ua)),
@@ -1703,6 +1822,7 @@ impl ObscuraJsRuntime {
     }
 
     pub fn set_locale(&mut self, locale: &str) {
+        self.state.borrow_mut().identity_language = Some(locale.to_string());
         let _ = self.execute_runtime_script(
             "<set-locale>",
             format!(
@@ -1713,6 +1833,12 @@ impl ObscuraJsRuntime {
     }
 
     pub fn set_platform(&mut self, platform: &str, ua_platform: &str, ua_platform_version: &str) {
+        {
+            let mut state = self.state.borrow_mut();
+            state.identity_platform = Some(platform.to_string());
+            state.identity_ua_platform = Some(ua_platform.to_string());
+            state.identity_ua_platform_version = Some(ua_platform_version.to_string());
+        }
         let _ = self.execute_runtime_script(
             "<set-platform>",
             format!(
@@ -1728,6 +1854,42 @@ impl ObscuraJsRuntime {
         let _ = self.execute_runtime_script(
             "<set-stealth>",
             format!("globalThis.__obscura_stealth = {};", enabled),
+        );
+    }
+
+    /// Apply a coherence-validated identity to the page surfaces that read
+    /// per-page globals: hardware concurrency, device memory, language,
+    /// screen geometry, device pixel ratio, and touch points. Must run
+    /// before `run_page_init`, which consumes these instead of its
+    /// randomized fingerprint fallbacks.
+    pub fn set_identity(&mut self, identity: &'static obscura_identity::Identity) {
+        {
+            let mut state = self.state.borrow_mut();
+            state.identity = Some(identity);
+            state.identity_language = Some(identity.locale.to_string());
+        }
+        let mem = identity.device_memory_milli as f64 / 1000.0;
+        let dpr = identity.device_pixel_ratio_milli as f64 / 1000.0;
+        let _ = self.execute_runtime_script(
+            "<set-identity>",
+            format!(
+                "globalThis.__obscura_hw={};globalThis.__obscura_mem={};\
+                 globalThis.__obscura_language={};\
+                 globalThis.__obscura_identity_screen_w={};\
+                 globalThis.__obscura_identity_screen_h={};\
+                 globalThis.__obscura_identity_avail_w={};\
+                 globalThis.__obscura_identity_avail_h={};\
+                 globalThis.__obscura_dpr={};globalThis.__obscura_touch={};",
+                identity.hardware_concurrency,
+                mem,
+                js_string_literal(identity.locale),
+                identity.screen.width,
+                identity.screen.height,
+                identity.screen.avail_width,
+                identity.screen.avail_height,
+                dpr,
+                identity.max_touch_points,
+            ),
         );
     }
 
@@ -1803,7 +1965,31 @@ impl ObscuraJsRuntime {
     /// Unlike the CSS viewport, CDP only changes these when both optional
     /// screen dimensions are supplied. Passing `None` restores the native
     /// screen surface while keeping the viewport override intact.
+    /// CDP device-scale override backing the native `devicePixelRatio`
+    /// getter. Non-positive or non-finite values clear the override.
+    pub fn set_device_pixel_ratio(&mut self, ratio: f64) {
+        let ratio = if ratio.is_finite() && ratio > 0.0 {
+            Some(ratio)
+        } else {
+            None
+        };
+        self.state.borrow_mut().device_pixel_ratio_override = ratio;
+        let script = match ratio {
+            Some(ratio) => format!("globalThis.__obscura_dpr={ratio};"),
+            None => "globalThis.__obscura_dpr=undefined;".to_string(),
+        };
+        let _ = self.execute_runtime_script("<set-device-pixel-ratio>", script);
+    }
+
     pub fn set_screen_size_override(&mut self, size: Option<(f64, f64)>, emulated: bool) {
+        self.state.borrow_mut().screen_override = match size {
+            Some((width, height))
+                if width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0 =>
+            {
+                Some((width, height, emulated))
+            }
+            _ => None,
+        };
         let script = match size {
             Some((width, height))
                 if width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0 =>
@@ -6201,6 +6387,86 @@ mod tests {
             assert_eq!(rt.evaluate("[__obscura_screen_w, __obscura_screen_h].every(value => value === undefined)").unwrap(),
                 serde_json::json!(true));
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn identity_surfaces_reach_navigator_and_screen() {
+        let mut rt = ObscuraJsRuntime::new();
+        rt.set_identity(&obscura_identity::IDENTITIES[2]);
+        rt.set_dom(parse_html("<p>Identity surfaces</p>"));
+        rt.set_url("http://example.com/test");
+        rt.run_page_init();
+        assert_eq!(rt.evaluate(
+            "[navigator.hardwareConcurrency, navigator.deviceMemory, navigator.language, \
+              screen.width, screen.height, screen.availWidth, screen.availHeight, \
+              devicePixelRatio, navigator.maxTouchPoints]"
+        ).unwrap(), serde_json::json!([16, 8, "en-US", 2560, 1440, 2560, 1392, 1, 0]));
+        assert_eq!(rt.evaluate(
+            "['__obscura_identity_screen_w', '__obscura_dpr', '__obscura_touch']\
+             .every(name => !Reflect.ownKeys(window).includes(name))"
+        ).unwrap(), serde_json::json!(true));
+        // Native identity values survive tampering with the legacy globals,
+        // and maxTouchPoints is a prototype getter, not an own data prop.
+        assert_eq!(rt.evaluate(
+            "(() => { globalThis.__obscura_hw = 999; globalThis.__obscura_ua = 'tampered'; \
+             return [navigator.hardwareConcurrency, navigator.userAgent.includes('Chrome/145'), \
+             navigator.hasOwnProperty('maxTouchPoints'), navigator.maxTouchPoints]; })()"
+        ).unwrap(), serde_json::json!([16, true, false, 0]));
+        // The getters are native V8 accessors: Chrome-shaped names and
+        // toString, WebIDL descriptor flags, illegal-invocation brand checks.
+        assert_eq!(rt.evaluate(
+            "(() => { \
+             const nav = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(navigator), 'userAgent'); \
+             const scr = Object.getOwnPropertyDescriptor(Screen.prototype, 'width'); \
+             let illegal = 'no-throw'; \
+             try { nav.get.call({}); } catch (e) { illegal = e.name; } \
+             screen._w = 1; \
+             return [nav.get.name, Function.prototype.toString.call(nav.get).includes('[native code]'), \
+             nav.enumerable, nav.configurable, scr.get.name, illegal, screen.width]; })()"
+        ).unwrap(), serde_json::json!(["get userAgent", true, true, true, "get width", "TypeError", 2560]));
+        // Audio and battery surfaces come from the identity, not per-load
+        // randomization; compressor defaults are the spec values.
+        assert_eq!(rt.evaluate(
+            "(() => { const ctx = new AudioContext(); const comp = ctx.createDynamicsCompressor(); \
+             return [ctx.sampleRate, ctx.baseLatency, ctx.destination.maxChannelCount, \
+             comp.threshold.value, comp.knee.value, comp.ratio.value]; })()"
+        ).unwrap(), serde_json::json!([48000, 0.01, 2, -24, 30, 12]));
+        let _ = rt.evaluate(
+            "navigator.getBattery().then(b => { globalThis.__battery = [b.charging, b.level]; })"
+        );
+        rt.run_event_loop_bounded(100).await.unwrap();
+        assert_eq!(rt.evaluate("globalThis.__battery").unwrap(), serde_json::json!([true, 1]));
+        // devicePixelRatio is a native getter: tampering with the legacy
+        // global or assigning to the property cannot change it.
+        assert_eq!(rt.evaluate(
+            "(() => { const d = Object.getOwnPropertyDescriptor(window, 'devicePixelRatio'); \
+             globalThis.__obscura_dpr = 3; devicePixelRatio = 5; \
+             return [d.get.name, devicePixelRatio]; })()"
+        ).unwrap(), serde_json::json!(["get devicePixelRatio", 1]));
+        // UA-CH brands come from the identity (Chromium GREASE for 145),
+        // high-entropy values appear only when hinted, and the PDF plugin
+        // graph is internally linked like Chrome's.
+        assert_eq!(rt.evaluate(
+            "(() => [navigator.userAgentData.brands.map(b => b.brand + '/' + b.version).join(','), \
+             navigator.hasOwnProperty('vendor'), navigator.vendor, navigator.productSub, \
+             navigator.plugins.length, navigator.plugins[0].length, \
+             navigator.mimeTypes[0].enabledPlugin.name, \
+             navigator.plugins === navigator.plugins])()"
+        ).unwrap(), serde_json::json!(["Not:A-Brand/99,Google Chrome/145,Chromium/145", false, "Google Inc.", "20030107", 5, 2, "PDF Viewer", true]));
+        let _ = rt.evaluate(
+            "navigator.userAgentData.getHighEntropyValues(['architecture', 'platformVersion', 'uaFullVersion']) \
+             .then(v => { globalThis.__uahe = [v.architecture, v.platformVersion, v.uaFullVersion, \
+             'bitness' in v, 'wow64' in v, v.brands.length]; })"
+        );
+        rt.run_event_loop_bounded(100).await.unwrap();
+        assert_eq!(rt.evaluate("globalThis.__uahe").unwrap(),
+            serde_json::json!(["x86", "15.0.0", "145.0.0.0", false, false, 3]));
+        // The window frame tracks the viewport instead of reporting the
+        // full screen around a smaller inner size.
+        assert_eq!(rt.evaluate(
+            "[outerWidth - innerWidth, outerHeight - innerHeight <= 85, \
+             outerHeight <= screen.availHeight, outerWidth <= screen.availWidth]"
+        ).unwrap(), serde_json::json!([0, true, true, true]));
     }
 
     #[test]
@@ -29144,7 +29410,7 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_media_capabilities_and_readiness_are_honest() {
+    fn media_capabilities_match_chrome_and_readiness_is_honest() {
         let mut rt = setup_runtime(
             r#"<video id="media" src="https://example.test/movie.mp4"
                 poster="https://example.test/poster.png"></video>"#,
@@ -29170,8 +29436,8 @@ mod tests {
         assert_eq!(
             result,
             serde_json::json!([
-                "",
-                "",
+                "maybe",
+                "probably",
                 0,
                 0,
                 0,

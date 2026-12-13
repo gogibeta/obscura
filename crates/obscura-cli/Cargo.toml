@@ -16,7 +16,7 @@ path = "src/worker.rs"
 [features]
 default = []
 stealth = ["obscura-browser/stealth", "obscura-net/stealth", "obscura-mcp/stealth"]
-render = ["obscura-browser/render", "obscura-cdp/render", "obscura-mcp/render"]
+render = ["obscura-browser/render", "obscura-cdp/render", "obscura-mcp/render", "obscura-browser/native-webgl"]
 native-webgl = ["render", "obscura-browser/native-webgl"]
 
 [dependencies]
