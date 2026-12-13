@@ -4286,8 +4286,25 @@ function _collectInnerText(node, items, inheritedVisibility = 'visible') {
     ? (node.tagName === 'P' ? 2 : (_innerTextBlockDisplays.has(display) ? 1 : 0))
     : 0;
   if (breaks) items.push(breaks);
-  for (const child of node.childNodes) {
-    _collectInnerText(child, items, visibility);
+  // Rendered text includes shadow-tree content (YouTube/Bing/Spotify
+  // custom elements keep visible text there) and slot-assigned nodes.
+  const shadow = typeof _shadowRootForHost === 'function'
+    ? _shadowRootForHost(node, true) : null;
+  if (shadow) {
+    for (const child of shadow.childNodes) {
+      _collectInnerText(child, items, visibility);
+    }
+  } else if (node.tagName === 'SLOT' && typeof node.assignedNodes === 'function') {
+    const assigned = node.assignedNodes({ flatten: true });
+    if (assigned.length) {
+      for (const child of assigned) _collectInnerText(child, items, visibility);
+    } else {
+      for (const child of node.childNodes) _collectInnerText(child, items, visibility);
+    }
+  } else {
+    for (const child of node.childNodes) {
+      _collectInnerText(child, items, visibility);
+    }
   }
   if (visibility !== 'visible') return;
   if (display === 'table-cell') items.push('\t');

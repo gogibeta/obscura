@@ -808,6 +808,35 @@ fn handle_tools_list(id: Value) -> RpcResponse {
         }));
     }
 
+    // Compact discovery: per-property descriptions cost ~5k tokens on
+    // every MCP session start. Tool names, tool descriptions, types,
+    // enums and required fields stay; property prose is opt-in verbose.
+    if std::env::var("OBSCURA_MCP_VERBOSE_TOOLS").ok().as_deref() != Some("1") {
+        fn strip(v: &mut Value) {
+            match v {
+                Value::Object(map) => {
+                    map.remove("description");
+                    for child in map.values_mut() {
+                        strip(child);
+                    }
+                }
+                Value::Array(items) => {
+                    for child in items {
+                        strip(child);
+                    }
+                }
+                _ => {}
+            }
+        }
+        {
+            for tool in tools.iter_mut() {
+                if let Some(schema) = tool.get_mut("inputSchema") {
+                    strip(schema);
+                }
+            }
+        }
+    }
+
     RpcResponse::ok(id, json!({ "tools": tools }))
 }
 

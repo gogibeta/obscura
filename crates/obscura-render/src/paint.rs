@@ -8423,9 +8423,15 @@ fn http_get_bytes(url: &str) -> Option<Vec<u8>> {
         let res = image_agent().get(url).set("Accept", IMAGE_ACCEPT).call();
         match res {
             Ok(resp) => {
-                let mut buf = Vec::new();
+                // Capped reader: a huge image URL must not OOM before the
+                // cache cap applies. 32 MB matches the render cache budget.
                 use std::io::Read;
-                return resp.into_reader().read_to_end(&mut buf).ok().map(|_| buf);
+                let mut buf = Vec::new();
+                let mut limited = resp.into_reader().take(32 * 1024 * 1024 + 1);
+                return match limited.read_to_end(&mut buf) {
+                    Ok(_) if buf.len() <= 32 * 1024 * 1024 => Some(buf),
+                    _ => None,
+                };
             }
             // 429 (rate limit) and 5xx are transient: a short backoff clears a
             // brief blip. A sustained limit (Wikimedia 429s a 60-image burst

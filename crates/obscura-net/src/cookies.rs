@@ -4,6 +4,56 @@ use url::Url;
 
 const DEFAULT_SAME_SITE: &str = "Lax";
 
+/// Chrome-like store bounds: a hostile site must not grow the jar without
+/// limit in a long agent session.
+const MAX_COOKIES_TOTAL: usize = 3000;
+const MAX_COOKIES_PER_DOMAIN: usize = 180;
+const MAX_COOKIE_BYTES: usize = 4096;
+
+/// Evict expired first, then oldest-expiring, until caps hold.
+fn enforce_caps(jar: &mut HashMap<String, HashMap<(String, String), CookieEntry>>) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    for domain_cookies in jar.values_mut() {
+        domain_cookies.retain(|_, e| e.expires.is_none_or(|exp| exp > now));
+        while domain_cookies.len() > MAX_COOKIES_PER_DOMAIN {
+            let victim = domain_cookies
+                .iter()
+                .min_by_key(|(_, e)| e.expires.unwrap_or(u64::MAX))
+                .map(|(k, _)| k.clone());
+            match victim {
+                Some(k) => {
+                    domain_cookies.remove(&k);
+                }
+                None => break,
+            }
+        }
+    }
+    jar.retain(|_, d| !d.is_empty());
+    let mut total: usize = jar.values().map(|d| d.len()).sum();
+    while total > MAX_COOKIES_TOTAL {
+        let victim = jar
+            .iter()
+            .flat_map(|(domain, d)| {
+                d.iter()
+                    .map(move |(k, e)| (e.expires.unwrap_or(u64::MAX), domain.clone(), k.clone()))
+            })
+            .min();
+        match victim {
+            Some((_, domain, k)) => {
+                if let Some(d) = jar.get_mut(&domain) {
+                    d.remove(&k);
+                    total -= 1;
+                }
+            }
+            None => break,
+        }
+    }
+    jar.retain(|_, d| !d.is_empty());
+}
+
 /// SameSite is case-insensitive per RFC 6265bis; normalize a present value to
 /// title-case so stored cookies compare equal regardless of how they were sent.
 /// Unrecognized values fall back to Lax per spec.
@@ -190,7 +240,11 @@ impl CookieJar {
             same_site,
         };
 
+        if name.len() + entry.value.len() > MAX_COOKIE_BYTES {
+            return;
+        }
         cookies.entry(domain).or_default().insert((name, path), entry);
+        enforce_caps(&mut cookies);
     }
 
     /// Return cookies for a same-site request.
@@ -365,6 +419,7 @@ impl CookieJar {
             };
             jar.entry(domain).or_default().insert((cookie.name, cookie.path), entry);
         }
+        enforce_caps(&mut jar);
     }
 
     pub fn get_js_visible_cookies(&self, url: &Url) -> String {
@@ -534,6 +589,7 @@ impl CookieJar {
             return;
         }
         domain_cookies.insert((name, path), entry);
+        enforce_caps(&mut cookies);
     }
 
     pub fn delete_cookie(&self, name: &str, domain: &str) {
