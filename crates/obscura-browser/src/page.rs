@@ -1555,7 +1555,7 @@ impl Page {
                     message.source_frame_id,
                     message.source_context_id.map_or(-1i64, i64::from),
                 );
-                if let Err(error) = js.execute_script("<frame-message>", &script) {
+                if let Err(error) = js.execute_script("<anonymous>", &script) {
                     tracing::debug!("message to the page failed: {error}");
                 }
                 continue;
@@ -1603,7 +1603,7 @@ impl Page {
                 "delete globalThis.__obscura_frameObjects[{frame_id}];"
             );
             if let Some(js) = self.js.as_mut() {
-                if let Err(error) = js.execute_script("<frame-detach>", &page_script) {
+                if let Err(error) = js.execute_script("<anonymous>", &page_script) {
                     tracing::debug!("releasing page frame reference failed: {error}");
                 }
             }
@@ -1615,7 +1615,7 @@ impl Page {
     fn execute_frame_owner_script(&mut self, parent_frame_id: u32, script: &str) {
         if parent_frame_id == 0 {
             if let Some(js) = self.js.as_mut() {
-                if let Err(error) = js.execute_script("<frame-owner>", script) {
+                if let Err(error) = js.execute_script("<anonymous>", script) {
                     tracing::debug!("frame owner script failed: {error}");
                 }
             }
@@ -1788,7 +1788,7 @@ impl Page {
         if self.frames.is_empty() { return false; }
         let pending = match &self.js { Some(js) => js.take_pending_frame_navigations(), None => return false };
         let changed = !pending.is_empty();
-        for (id, url, method, body) in pending {
+        for (id, url, method, body, _user) in pending {
             let Some(frame) = self.frames.iter().find(|frame| frame.frame_id() == id) else { continue; };
             let owner = frame.parent_frame_id();
             let script = format!("(function(){{const frame=globalThis.__obscura_frameElements[{id}];                if(frame && frame._frameId==={id} && frame.isConnected) frame._loadIframeSrc({},{{method:{},body:{}}});}})()",
@@ -1941,7 +1941,7 @@ impl Page {
             .unwrap_or([255, 255, 255, 255])
     }
 
-    async fn intercept_navigation(&self, url: &Url, method: &str, body: &str, initiator: Option<&Url>) -> Result<Option<Response>, PageError> {
+    async fn intercept_navigation(&self, url: &Url, method: &str, body: &str, initiator: Option<&Url>, user_initiated: bool) -> Result<Option<Response>, PageError> {
         use obscura_js::ops::{InterceptedRequest, InterceptResolution};
         if !self.intercept_enabled || !matches!(url.scheme(), "http" | "https")
             || (!self.intercept_block_patterns.is_empty() && !self.intercept_block_patterns.iter().any(|pattern| url_matches_cdp_pattern(pattern, url.as_str()))) {
@@ -1994,7 +1994,7 @@ impl Page {
                 DocumentProgress::mark_intercepted((target != *url).then_some(url));
                 let method = changed_method.as_deref().unwrap_or(method);
                 let body = changed_body.or_else(|| (method == "POST" || !body.is_empty()).then(|| body.as_bytes().to_vec()));
-                self.fetch_navigation_from_document(&target, method, body, headers, initiator).await
+                self.fetch_navigation_from_document(&target, method, body, headers, initiator, user_initiated).await
                     .map_err(|error| PageError::NetworkError(error.to_string()))?
             }
             Ok(InterceptResolution::Fail {reason}) => {
@@ -2100,12 +2100,13 @@ impl Page {
     async fn fetch_navigation_from_document(
         &self, url: &Url, method: &str, body: Option<Vec<u8>>,
         headers: Option<std::collections::HashMap<String, String>>, initiator: Option<&Url>,
+        user_initiated: bool,
     ) -> Result<Response, ObscuraNetError> {
         #[cfg(feature = "stealth")]
         if let Some(client) = &self.stealth_client {
-            return client.fetch_navigation_request_from_document(url, method, body, headers, initiator, Some(&self.callbacks)).await;
+            return client.fetch_navigation_request_from_document(url, method, body, headers, initiator, user_initiated, Some(&self.callbacks)).await;
         }
-        self.http_client.fetch_navigation_request_from_document(url, method, body, headers, initiator, Some(&self.callbacks)).await
+        self.http_client.fetch_navigation_request_from_document(url, method, body, headers, initiator, user_initiated, Some(&self.callbacks)).await
     }
 
     async fn do_fetch(&self, url: &Url) -> Result<Response, ObscuraNetError> {
@@ -2878,7 +2879,7 @@ impl Page {
                 .collect::<Vec<_>>()
                 .join(",");
             let _ = js.execute_script(
-                "<parser-scripts>",
+                "<anonymous>",
                 &format!("globalThis.__markParserScripts([{}]);", ids),
             );
         }
@@ -3064,7 +3065,7 @@ impl Page {
         // listeners instead of calling their callback immediately.
         if let Some(js) = &mut self.js {
             let _ = js.execute_script(
-                "<ready-state>",
+                "<anonymous>",
                 "globalThis.__documentReadyState__ = 'loading';",
             );
         }
@@ -3077,12 +3078,12 @@ impl Page {
         let preload_sources = self.preload_scripts.clone();
         if let Some(js) = &mut self.js {
             for source in &preload_sources {
-                if let Err(e) = js.execute_script_guarded("<preload>", source.as_str()) {
+                if let Err(e) = js.execute_script_guarded("<anonymous>", source.as_str()) {
                     tracing::debug!("Preload script error: {}", e);
                 }
             }
             if !preload_sources.is_empty() {
-                let _ = js.execute_script_with_timeout("<frame-init>", "globalThis.__obscura_init_frames();",
+                let _ = js.execute_script_with_timeout("<anonymous>", "globalThis.__obscura_init_frames();",
                     std::time::Duration::from_secs(5));
             }
         }
@@ -3189,14 +3190,14 @@ impl Page {
                         ); }
                         if let Some(js) = &mut page.js {
                             let _ = js.execute_script(
-                                "<current-script>",
+                                "<anonymous>",
                                 &format!("globalThis.__currentScriptNid={};", script.nid),
                             );
                             if let Err(error) = js.execute_script_guarded(&execution_url, &code) {
                                 tracing::warn!("Script error ({}): {}", execution_url, error);
                             }
                             let _ = js.execute_script(
-                                "<current-script>",
+                                "<anonymous>",
                                 "globalThis.__currentScriptNid=0;",
                             );
                         }
@@ -3204,7 +3205,7 @@ impl Page {
                 } else if !script.inline.is_empty() {
                     if let Some(js) = &mut page.js {
                         let _ = js.execute_script(
-                            "<current-script>",
+                            "<anonymous>",
                             &format!("globalThis.__currentScriptNid={};", script.nid),
                         );
                         if let Err(error) =
@@ -3213,7 +3214,7 @@ impl Page {
                             tracing::warn!("Inline script error: {}", error);
                         }
                         let _ = js
-                            .execute_script("<current-script>", "globalThis.__currentScriptNid=0;");
+                            .execute_script("<anonymous>", "globalThis.__currentScriptNid=0;");
                     }
                 }
             };
@@ -3414,7 +3415,7 @@ impl Page {
                         };
                         tracing::debug!(
                             phase = "module-graph",
-                            module = "<inline>",
+                            module = "<anonymous>",
                             elapsed_ms = prepare_started.elapsed().as_millis(),
                             budget_ms = prepare_budget_ms,
                             success = result.is_ok(),
@@ -3432,7 +3433,7 @@ impl Page {
                     let remaining_active_ms = module_budget_ms.saturating_sub(graph_elapsed_ms);
                     if remaining_active_ms == 0 {
                         tracing::warn!(
-                            module = module_url.as_deref().unwrap_or("<inline>"),
+                            module = module_url.as_deref().unwrap_or("<anonymous>"),
                             graph_elapsed_ms,
                             active_budget_ms = module_budget_ms,
                             "ES module exhausted its active budget during graph preparation",
@@ -3460,7 +3461,7 @@ impl Page {
                         let Some(evaluation_budget_ms) = evaluation_budget_ms(remaining_active_ms)
                         else {
                             tracing::warn!(
-                                module = url.as_deref().unwrap_or("<inline>"),
+                                module = url.as_deref().unwrap_or("<anonymous>"),
                                 graph_elapsed_ms,
                                 queue_wait_ms = queued_at.elapsed().as_millis(),
                                 "ES module exhausted the page budget before evaluation",
@@ -3478,7 +3479,7 @@ impl Page {
                         };
                         tracing::debug!(
                             phase = "module-evaluation",
-                            module = url.as_deref().unwrap_or("<inline>"),
+                            module = url.as_deref().unwrap_or("<anonymous>"),
                             elapsed_ms = evaluation_started.elapsed().as_millis(),
                             graph_elapsed_ms,
                             queue_wait_ms,
@@ -3505,7 +3506,7 @@ impl Page {
         if let Some(js) = &mut self.js {
             js.record_navigation_timing("domInteractive");
             let _ = js.execute_script(
-                "<ready-state-interactive>",
+                "<anonymous>",
                 "globalThis.__documentReadyState__ = 'interactive';",
             );
         }
@@ -3541,7 +3542,7 @@ impl Page {
                     let Some(evaluation_budget_ms) = evaluation_budget_ms(remaining_active_ms)
                     else {
                         tracing::warn!(
-                            module = url.as_deref().unwrap_or("<inline>"),
+                            module = url.as_deref().unwrap_or("<anonymous>"),
                             graph_elapsed_ms,
                             queue_wait_ms = queued_at.elapsed().as_millis(),
                             "ES module exhausted the page budget before post-parse evaluation",
@@ -3559,7 +3560,7 @@ impl Page {
                     };
                     tracing::debug!(
                         phase = "module-evaluation",
-                        module = url.as_deref().unwrap_or("<inline>"),
+                        module = url.as_deref().unwrap_or("<anonymous>"),
                         elapsed_ms = evaluation_started.elapsed().as_millis(),
                         graph_elapsed_ms,
                         queue_wait_ms,
@@ -3584,7 +3585,7 @@ impl Page {
             // a DOMContentLoaded listener.
             js.record_navigation_timing("domContentLoadedEventStart");
             let completed = js.execute_script(
-                "<dom-content-loaded>",
+                "<anonymous>",
                 "try { document.dispatchEvent(new Event('DOMContentLoaded', {bubbles:false,cancelable:false})); } catch(e) {}\n\
                  try { window.dispatchEvent(new Event('DOMContentLoaded', {bubbles:false,cancelable:false})); } catch(e) {}",
             );
@@ -3642,7 +3643,7 @@ impl Page {
             js.record_navigation_timing("domComplete");
             js.record_navigation_timing("loadEventStart");
             let completed = js.execute_script(
-                "<load-event>",
+                "<anonymous>",
                 "globalThis.__documentReadyState__ = 'complete';\n\
                  try {\n\
                    const loadEvent = new Event('load', {bubbles:false,cancelable:false});\n\
@@ -3703,7 +3704,7 @@ impl Page {
         // one slow primary GET plus one slow JS-redirect chain step. Override
         // with `OBSCURA_NAV_TIMEOUT_MS=NN`, or set a page-scoped deadline when
         // the automation request already has an explicit timeout.
-        let result = self.within_navigation_deadline(url_str, wait_until, method, body, "", None).await;
+        let result = self.within_navigation_deadline(url_str, wait_until, method, body, "", None, true).await;
         if result.is_ok() {
             self.push_history(self.url_string());
         }
@@ -3712,13 +3713,13 @@ impl Page {
 
     async fn within_navigation_deadline(
         &mut self, url: &str, wait: crate::lifecycle::WaitUntil, method: &str, body: &str,
-        referrer: &str, initiator: Option<&Url>,
+        referrer: &str, initiator: Option<&Url>, user_initiated: bool,
     ) -> Result<(), PageError> {
         self.navigation_blocked = false;
         let timeout = self.navigation_timeout();
         let progress = DocumentProgress::default();
         let outcome = tokio::time::timeout(timeout,
-            self.navigate_with_wait_post_inner(url, wait, method, body, referrer, initiator, &progress)).await;
+            self.navigate_with_wait_post_inner(url, wait, method, body, referrer, initiator, user_initiated, &progress)).await;
         let expired = outcome.is_err();
         let mut result = outcome.unwrap_or_else(|_| {
             self.lifecycle = LifecycleState::Failed;
@@ -4045,7 +4046,7 @@ impl Page {
         if self.history.is_empty() {
             let url = self.url_string();
             if let Some(js) = self.js.as_mut() {
-                let _ = js.execute_script("<reset-history>", &format!(
+                let _ = js.execute_script("<anonymous>", &format!(
                     "globalThis.__obscuraHistory.reset({})", serde_json::to_string(&url).unwrap_or_default()));
             }
         }
@@ -4099,6 +4100,7 @@ impl Page {
         body: &str,
         initial_referrer: &str,
         initial_initiator: Option<&Url>,
+        initial_user_initiated: bool,
         progress: &DocumentProgress,
     ) -> Result<(), PageError> {
         self.sync_history_updates();
@@ -4123,6 +4125,7 @@ impl Page {
         let mut current_body = body.to_string();
         let mut document_referrer = initial_referrer.to_string();
         let mut document_initiator = initial_initiator.cloned();
+        let mut user_initiated = initial_user_initiated;
         let chain_limit = self.navigation_chain_limit();
         for chain in 0..chain_limit {
             self.navigate_single(
@@ -4132,11 +4135,12 @@ impl Page {
                 &current_body,
                 &document_referrer,
                 document_initiator.as_ref(),
+                user_initiated,
                 deadline,
                 progress,
             )
             .await?;
-            if let Some((next_url, next_method, next_body)) = self.take_pending_navigation() {
+            if let Some((next_url, next_method, next_body, next_user)) = self.take_pending_navigation() {
                 if cross_scheme_to_file(&current_url, &next_url) {
                     // SOP gate. A web page must not be able to drive
                     // a navigation to file:// and then read the loaded
@@ -4170,6 +4174,10 @@ impl Page {
                 current_url = next_url;
                 current_method = next_method;
                 current_body = next_body;
+                // A chained navigation inherits the gesture that queued it,
+                // not the one that loaded the current document: the guard's
+                // script hop after a typed URL sends no Sec-Fetch-User.
+                user_initiated = next_user;
                 if chain + 1 == chain_limit {
                     // Hit the cap and the page still wants to keep
                     // chaining. Surface that as an error instead of
@@ -4192,6 +4200,7 @@ impl Page {
         body: &str,
         referrer: &str,
         initiator: Option<&Url>,
+        user_initiated: bool,
         deadline: tokio::time::Instant,
         progress: &DocumentProgress,
     ) -> Result<(), PageError> {
@@ -4251,12 +4260,12 @@ impl Page {
             let preload_sources = self.preload_scripts.clone();
             if let Some(js) = &mut self.js {
                 for source in &preload_sources {
-                    if let Err(e) = js.execute_script_guarded("<preload>", source.as_str()) {
+                    if let Err(e) = js.execute_script_guarded("<anonymous>", source.as_str()) {
                         tracing::debug!("Preload script error on about:blank: {}", e);
                     }
                 }
                 if !preload_sources.is_empty() {
-                    let _ = js.execute_script_with_timeout("<frame-init>", "globalThis.__obscura_init_frames();",
+                    let _ = js.execute_script_with_timeout("<anonymous>", "globalThis.__obscura_init_frames();",
                         std::time::Duration::from_secs(5));
                 }
             }
@@ -4265,7 +4274,7 @@ impl Page {
 
         self.navigation_timing.record("fetchStart");
         let response = progress.scope(async {
-            let intercepted = self.intercept_navigation(&url, method, body, initiator).await.map_err(|error| {
+            let intercepted = self.intercept_navigation(&url, method, body, initiator, user_initiated).await.map_err(|error| {
                 self.lifecycle = LifecycleState::Failed; error
             })?;
             let was_intercepted = intercepted.is_some();
@@ -4292,6 +4301,7 @@ impl Page {
                 self.fetch_navigation_from_document(
                     &url, if method == "POST" { "POST" } else { "GET" },
                     (method == "POST").then(|| body.as_bytes().to_vec()), None, initiator,
+                    user_initiated,
                 ).await
             } else {
                 self.do_fetch(&url).await
@@ -4424,7 +4434,7 @@ impl Page {
             js.reset_animation_timeline();
         }
         if let Some(js) = &mut self.js {
-            let _ = js.execute_script("<iframe-load>",
+            let _ = js.execute_script("<anonymous>",
                 "(function() { var iframes = document.querySelectorAll('iframe[src]'); for (var i = 0; i < iframes.length; i++) { var src = iframes[i].getAttribute('src'); if (src && src !== 'about:blank') iframes[i]._loadIframeSrc(src); } })()");
         }
 
@@ -5632,7 +5642,7 @@ impl Page {
 
     pub fn execute_preload_script(&mut self, source: &str) -> Result<(), String> {
         if let Some(js) = &mut self.js {
-            js.execute_script("<preload>", source)
+            js.execute_script("<anonymous>", source)
         } else {
             Err("No JS runtime".to_string())
         }
@@ -5732,7 +5742,7 @@ impl Page {
         }
     }
 
-    pub fn take_pending_navigation(&self) -> Option<(String, String, String)> {
+    pub fn take_pending_navigation(&self) -> Option<(String, String, String, bool)> {
         let js = self.js.as_ref()?;
         let navigation = js.take_pending_navigation()?;
         if let Ok(mut traversal) = self.pending_history_traversal.lock() {
@@ -5875,7 +5885,7 @@ impl Page {
     pub async fn process_pending_navigation_outcome(
         &mut self,
     ) -> Result<PendingNavigationOutcome, PageError> {
-        if let Some((url, method, body)) = self.take_pending_navigation() {
+        if let Some((url, method, body, user_initiated)) = self.take_pending_navigation() {
             // SOP gate for navigations the page queued itself (a timer or
             // handler assigning location, a link click, a form submit). They
             // arrive here as a fresh first URL, so the chain gate in
@@ -5885,7 +5895,7 @@ impl Page {
             if self.reject_page_initiated_file_navigation(&url) {
                 return Ok(PendingNavigationOutcome::None);
             }
-            self.navigate_from_document(&url, &method, &body).await?;
+            self.navigate_from_document(&url, &method, &body, user_initiated).await?;
             Ok(PendingNavigationOutcome::Document)
         } else {
             // Fork: a page that routed itself through history has still
@@ -5905,6 +5915,7 @@ impl Page {
         url: &str,
         method: &str,
         body: &str,
+        user_initiated: bool,
     ) -> Result<(), PageError> {
         self.sync_history_updates();
         let initiator = self.url.clone();
@@ -5912,7 +5923,7 @@ impl Page {
             Url::parse(url).ok().map(|target| navigation_referrer(source, &target))
         }).unwrap_or_default();
         self.within_navigation_deadline(url, crate::lifecycle::WaitUntil::Load,
-            method, body, &source_url, initiator.as_ref()).await?;
+            method, body, &source_url, initiator.as_ref(), user_initiated).await?;
         self.push_history(self.url_string());
         Ok(())
     }
@@ -6333,7 +6344,7 @@ mod tests {
             .expect("live DOM");
         runtime
             .execute_script(
-                "<linked-sheet>",
+                "<anonymous>",
                 &register_linked_stylesheet_script(link_nid, response_url),
             )
             .expect("register linked sheet");
@@ -6373,7 +6384,7 @@ mod tests {
         );
 
         rt.execute_script(
-            "<linked-sheet>",
+            "<anonymous>",
             &register_linked_stylesheet_script(b_nid, "http://example.com/b.css"),
         )
         .expect("register linked sheet");

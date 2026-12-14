@@ -234,6 +234,14 @@ impl Default for NavigationTiming {
 }
 
 impl NavigationTiming {
+    /// Monotonic milliseconds since `time_origin`, fractional. This is the
+    /// clock behind `performance.now()`; the wall clock (Date.now) is only
+    /// the anchor, so readings advance during synchronous work and never
+    /// freeze on an integer millisecond.
+    pub fn now_ms(&self) -> f64 {
+        self.origin.elapsed().as_secs_f64() * 1_000.0
+    }
+
     pub fn record(&mut self, name: &str) {
         if let Some(index) = NAVIGATION_TIMING_FIELDS.iter().position(|field| *field == name) {
             // document.open/close and synthetic events must not replace the
@@ -569,7 +577,10 @@ pub struct ObscuraState {
     /// hints instead of the rustls ClientHello op_fetch_url would otherwise send.
     #[cfg(feature = "stealth")]
     pub stealth_client: Option<Arc<StealthHttpClient>>,
-    pub pending_navigation: Option<(String, String, String)>,
+    /// (url, method, body, user_initiated). The flag drives Sec-Fetch-User:
+    /// only a real user gesture (trusted link/form activation) sets it;
+    /// script navigations leave it false, matching Chrome.
+    pub pending_navigation: Option<(String, String, String, bool)>,
     /// The tab's session history as the owning page sees it: entry URLs, the
     /// index of this document's first entry, and the current index. Empty
     /// for frames and for runtimes outside a page, where `history` only
@@ -1736,9 +1747,10 @@ impl RealmStates {
         self.entries.iter().any(|(_, _, state)| state.borrow().pending_navigation.is_some())
     }
 
-    pub(crate) fn take_pending_navigations(&self) -> Vec<(u32, String, String, String)> {
+    pub(crate) fn take_pending_navigations(&self) -> Vec<(u32, String, String, String, bool)> {
         self.entries.iter().filter_map(|(_, id, state)| {
-            state.borrow_mut().pending_navigation.take().map(|(url, method, body)| (*id, url, method, body))
+            state.borrow_mut().pending_navigation.take()
+                .map(|(url, method, body, user)| (*id, url, method, body, user))
         }).collect()
     }
 
@@ -3129,6 +3141,43 @@ pub(crate) fn identity_getter_callback(
                 scope.throw_exception(exception);
             }
         }
+    }
+}
+
+/// Native `performance.now()`: real monotonic fractional time, coarsened to
+/// Chrome's 100-microsecond resolution for non-cross-origin-isolated pages.
+/// The function data is the realm's performance object, for the brand check.
+pub(crate) fn performance_now_callback(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let performance = args.data().to_object(scope).ok_or("invalid now data")?;
+        if !args.this().strict_equals(performance.into()) {
+            return Err("illegal invocation");
+        }
+        let slot = scope.get_slot::<Rc<IdentityAccessorState>>().cloned();
+        let ms = slot
+            .map(|slot| realm_state_from(scope, &slot.page, &slot.realms))
+            .and_then(|shared| {
+                shared
+                    .try_borrow()
+                    .ok()
+                    .map(|state| state.navigation_timing.now_ms())
+            })
+            .unwrap_or(0.0);
+        Ok::<f64, &'static str>((ms * 10.0).floor() / 10.0)
+    }));
+    match result {
+        Ok(Ok(ms)) => rv.set(v8::Number::new(scope, ms).into()),
+        Ok(Err("illegal invocation")) => {
+            if let Some(message) = v8::String::new(scope, "Illegal invocation") {
+                let exception = v8::Exception::type_error(scope, message);
+                scope.throw_exception(exception);
+            }
+        }
+        _ => rv.set(v8::Number::new(scope, 0.0).into()),
     }
 }
 
@@ -8072,7 +8121,7 @@ fn op_history_traverse(state: &OpState, index: u32, frame_id: u32) -> bool {
     let Some(url) = gs.session_history.urls.get(index).cloned() else {
         return false;
     };
-    gs.pending_navigation = Some((url, "GET".to_string(), String::new()));
+    gs.pending_navigation = Some((url, "GET".to_string(), String::new(), false));
     gs.pending_history_traversal = Some(index);
     true
 }
@@ -8089,6 +8138,7 @@ fn op_navigate(
     #[string] method: &str,
     #[string] body: &str,
     frame_id: u32,
+    user_initiated: bool,
 ) {
     let Some(gs) = navigation_state(state, frame_id) else { return; };
     let mut gs = gs.borrow_mut();
@@ -8097,7 +8147,7 @@ fn op_navigate(
     // Moving it early let synchronous JS run between two navigations read and
     // write another origin's cookies through document.cookie, whose ops derive
     // the cookie domain from this URL (SOP bypass, #940).
-    gs.pending_navigation = Some((url.to_string(), method.to_string(), body.to_string()));
+    gs.pending_navigation = Some((url.to_string(), method.to_string(), body.to_string(), user_initiated));
 }
 
 fn frame_message_queue_entry_limit() -> usize {

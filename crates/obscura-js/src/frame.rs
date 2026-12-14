@@ -257,7 +257,7 @@ impl FrameRealm {
         self.execute_script(
             parent,
             &format!(
-                "globalThis.innerWidth={width};globalThis.innerHeight={height};\
+                "globalThis.__obscura_setViewportSize({width},{height});\
                  if(typeof globalThis.__obscura_visualViewportNotify==='function'){{\
                    globalThis.__obscura_visualViewportNotify('resize');\
                  }}"
@@ -1596,7 +1596,7 @@ mod tests {
             serde_json::to_string(&queued[0].origin).unwrap(),
             queued[0].source_frame_id,
         );
-        parent.execute_script("<frame-message>", &script).unwrap();
+        parent.execute_script("<anonymous>", &script).unwrap();
 
         assert_eq!(
             parent.evaluate("globalThis.got").unwrap(),
@@ -1636,7 +1636,7 @@ mod tests {
                 m.source_frame_id,
                 serde_json::to_string(&m.target_origin).unwrap(),
             );
-            parent.execute_script("<frame-message>", &script).unwrap();
+            parent.execute_script("<anonymous>", &script).unwrap();
         };
 
         // Restricted to an origin the parent does NOT have -> must be dropped.

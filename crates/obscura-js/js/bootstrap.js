@@ -31,7 +31,7 @@ const __obscuraCore = globalThis.Deno.core;
     '__obscura_frameObjects', '__obscura_frameElements', '__obscura_deliverMessage',
     '__obscura_liveFrameIds', '__obscura_forgetFrame',
     '__obscuraHistory',
-    '__obscura_registerLinkedStylesheet', '__obscura_activateLabel',
+    '__obscura_registerLinkedStylesheet', '__obscura_activateLabel', '__obscura_withUserNavigation', '__obscura_setViewportSize',
     '__obscura_isDisabled', '__obscura_labeledControl', '__obscura_interactiveHost',
     '__obscura_inputChecked', '__obscura_setInputChecked',
     '__obscura_inputIndeterminate', '__obscura_setInputIndeterminate',
@@ -292,17 +292,15 @@ _nativeFnAdd(_functionToString);
   } catch(e) {}
 });
 
-const _stackCache = new WeakMap();
-const _origStackDesc = Object.getOwnPropertyDescriptor(Error.prototype, 'stack');
-if (_origStackDesc && _origStackDesc.get) {
-  Object.defineProperty(Error.prototype, 'stack', {
-    configurable: false, enumerable: false,
-    get: function() {
-      if (!_stackCache.has(this)) _stackCache.set(this, _origStackDesc.get.call(this));
-      return _stackCache.get(this);
-    }
-  });
+// A navigation queued while this depth is raised came from a real user
+// gesture (trusted link/form activation driven by the embedder), so it may
+// carry Sec-Fetch-User. Script navigations run at depth 0 and must not.
+let _userNavigationDepth = 0;
+function _withUserNavigation(fn) {
+  _userNavigationDepth++;
+  try { return fn(); } finally { _userNavigationDepth--; }
 }
+globalThis.__obscura_withUserNavigation = _withUserNavigation;
 
 let _fpSeed = 0;
 // Dynamic module/in-order script queue. Module evaluation remains serialized
@@ -1171,7 +1169,7 @@ const _runTimerTask = (nestingLevel, fn) => {
   finally { _timerTaskNestingLevel = previous; }
 };
 
-globalThis.setTimeout = (fn, delay = 0, ...args) => {
+globalThis.setTimeout = { setTimeout(fn) { const delay = arguments[1] === undefined ? 0 : arguments[1]; const args = Array.prototype.slice.call(arguments, 2);
   const f = _coerceTimerFn(fn);
   if (f === null) return ++_tid;
   const id = ++_tid;
@@ -1198,7 +1196,7 @@ globalThis.setTimeout = (fn, delay = 0, ...args) => {
     __obscuraPendingTimeoutDeadlines.set(id, performance.now() + scheduledDelay);
   }
   return id;
-};
+} }.setTimeout;
 
 globalThis.clearTimeout = (id) => {
   const state = _timerStates.get(id);
@@ -1377,7 +1375,7 @@ function _runAnimationFrameBatch() {
   }
 }
 
-globalThis.requestAnimationFrame = (fn) => {
+globalThis.requestAnimationFrame = { requestAnimationFrame(fn) {
   if (typeof fn !== "function") {
     throw new TypeError(
       "Failed to execute 'requestAnimationFrame' on 'Window': parameter 1 is not of type 'Function'."
@@ -1387,7 +1385,7 @@ globalThis.requestAnimationFrame = (fn) => {
   _rafPending.set(id, fn);
   _scheduleAnimationFrame();
   return id;
-};
+} }.requestAnimationFrame;
 
 globalThis.cancelAnimationFrame = (id) => {
   _rafPending.delete(id);
@@ -5036,7 +5034,8 @@ class Element extends Node {
       if (link) {
         const href = link.getAttribute('href');
         if (href && !href.startsWith('javascript:')) {
-          location.assign(href);
+          if (_trusted) _withUserNavigation(function() { location.assign(href); });
+          else location.assign(href);
           return;
         }
       }
@@ -5046,13 +5045,17 @@ class Element extends Node {
       // submit button.
       if (_isSubmitButton(this)) {
         const form = this.form;
-        // A real submit-button click fires the cancelable submit event, so use
-        // requestSubmit() (not the plain submit() method, which now bypasses it).
-        if (form && typeof form.requestSubmit === 'function') {
-          form.requestSubmit(this);
-        } else if (form && typeof form.submit === 'function') {
-          form.submit(this);
-        }
+        const submitter = this;
+        const submit = function() {
+          // A real submit-button click fires the cancelable submit event, so use
+          // requestSubmit() (not the plain submit() method, which now bypasses it).
+          if (form && typeof form.requestSubmit === 'function') {
+            form.requestSubmit(submitter);
+          } else if (form && typeof form.submit === 'function') {
+            form.submit(submitter);
+          }
+        };
+        if (_trusted) _withUserNavigation(submit); else submit();
       }
     }
   }
@@ -5904,9 +5907,9 @@ class Element extends Node {
       }
     }
     if (method === 'POST') {
-      __obscuraCore.ops.op_navigate(targetUrl, 'POST', encoded, _realmFrameId);
+      __obscuraCore.ops.op_navigate(targetUrl, 'POST', encoded, _realmFrameId, _userNavigationDepth > 0);
     } else {
-      __obscuraCore.ops.op_navigate(targetUrl, 'GET', '', _realmFrameId);
+      __obscuraCore.ops.op_navigate(targetUrl, 'GET', '', _realmFrameId, _userNavigationDepth > 0);
     }
   }
   reset() {
@@ -8609,7 +8612,7 @@ function __locationNavigate(url, replace) {
   // Location keeps describing the current document until the new one
   // commits (Chrome reads the old URL right after `location.href = x`), so a
   // navigation that fails never leaves location on a URL that did not load.
-  __obscuraCore.ops.op_navigate(r, 'GET', '', _realmFrameId);
+  __obscuraCore.ops.op_navigate(r, 'GET', '', _realmFrameId, _userNavigationDepth > 0);
 }
 // Location setters (HTML spec): change one component of a copy of the current
 // URL, then navigate to it. Only the fragment setter can stay in-document.
@@ -8646,7 +8649,7 @@ globalThis.location = {
   set port(v) { __locationSetPart('port', v); },
   toString() { return this.href; },
   assign(url) { __locationNavigate(url, false); },
-  reload() { var r = _resolveUrl(this.href); __obscuraCore.ops.op_navigate(r, 'GET', '', _realmFrameId); },
+  reload() { var r = _resolveUrl(this.href); __obscuraCore.ops.op_navigate(r, 'GET', '', _realmFrameId, _userNavigationDepth > 0); },
   replace(url) { __locationNavigate(url, true); },
 };
 const _locationObj = globalThis.location;
@@ -9072,81 +9075,149 @@ if (typeof globalThis.trustedTypes === 'undefined') {
     emptyHTML: '', emptyScript: '', defaultPolicy: null,
   };
 }
-globalThis.navigator = {
-  serviceWorker: { ready: Promise.resolve(_swRegistration()), register(){return Promise.resolve(_swRegistration());}, getRegistration(){return Promise.resolve(undefined);}, getRegistrations(){return Promise.resolve([]);}, controller: null, oncontrollerchange: null, onmessage: null, addEventListener(){}, removeEventListener(){}, dispatchEvent(event){_demoteAuthorEvent(event);return true;} },
-  mediaDevices: {
-    enumerateDevices() {
-      return Promise.resolve([
-        {deviceId:"default",kind:"audioinput",label:"",groupId:"default"},
-        {deviceId:"default",kind:"audiooutput",label:"",groupId:"default"},
-        {deviceId:"",kind:"videoinput",label:"",groupId:""},
-      ]);
-    },
-    getUserMedia() { return Promise.reject(new DOMException("NotAllowedError")); },
-    getDisplayMedia() { return Promise.reject(new DOMException("NotAllowedError")); },
-    addEventListener(){}, removeEventListener(){},
+// Chrome's navigator has no own properties: every member is an accessor or
+// operation on Navigator.prototype, and the chain is
+// navigator -> Navigator.prototype -> Object.prototype. Own enumerable
+// props (and an extra prototype hop) are a one-read bot tell, so the
+// instance stays empty and everything below defines onto the prototype.
+globalThis.navigator = {};
+Object.setPrototypeOf(globalThis.navigator, Navigator.prototype);
+Object.defineProperty(Navigator.prototype, Symbol.toStringTag, {
+  value: 'Navigator', configurable: true,
+});
+function _markObjectMethods(obj) {
+  if (!obj || typeof obj !== 'object') return obj;
+  var keys = Object.getOwnPropertyNames(obj);
+  for (var i = 0; i < keys.length; i++) {
+    var v;
+    try { v = obj[keys[i]]; } catch (e) { continue; }
+    if (typeof v === 'function') _markNative(v);
+  }
+  return obj;
+}
+// Define a singleton-valued Navigator attribute (mediaDevices, storage, ...)
+// as a prototype getter, WebIDL-shaped: enumerable + configurable.
+function _navDefineGetter(key, value) {
+  _markObjectMethods(value);
+  var getter = { get: function() { return value; } }.get;
+  try { Object.defineProperty(getter, 'name', { value: 'get ' + key, configurable: true }); } catch (e) {}
+  _markNativeAs(getter, 'function get ' + key + '() { [native code] }');
+  Object.defineProperty(Navigator.prototype, key, {
+    get: getter, set: undefined, enumerable: true, configurable: true,
+  });
+  return value;
+}
+
+var _serviceWorker = { ready: Promise.resolve(_swRegistration()), register(){return Promise.resolve(_swRegistration());}, getRegistration(){return Promise.resolve(undefined);}, getRegistrations(){return Promise.resolve([]);}, controller: null, oncontrollerchange: null, onmessage: null, addEventListener(){}, removeEventListener(){}, dispatchEvent(event){_demoteAuthorEvent(event);return true;} };
+var _mediaDevices = {
+  enumerateDevices() {
+    return Promise.resolve([
+      {deviceId:"default",kind:"audioinput",label:"",groupId:"default"},
+      {deviceId:"default",kind:"audiooutput",label:"",groupId:"default"},
+      {deviceId:"",kind:"videoinput",label:"",groupId:""},
+    ]);
   },
-  clipboard: { writeText(){return Promise.resolve();}, readText(){return Promise.resolve("");} },
-  permissions: { query(params){
-    var n = params && params.name;
-    // Chrome defaults privacy-sensitive permissions to "prompt", not "granted";
-    // returning "granted" for camera/microphone is a bot tell.
-    if (n === 'notifications') return Promise.resolve({state: (globalThis.Notification && Notification.permission === 'granted') ? 'granted' : 'prompt', onchange: null});
-    if (n === 'geolocation' || n === 'camera' || n === 'microphone' || n === 'midi') return Promise.resolve({state: 'prompt', onchange: null});
-    return Promise.resolve({state: 'granted', onchange: null});
-  } },
-  getBattery() { return Promise.resolve({ charging: _fp('batteryCharging'), chargingTime: _fp('batteryCharging') ? 0 : Infinity, dischargingTime: _fp('batteryCharging') ? Infinity : Math.floor(3600 + _fpRand(250) * 7200), level: _fp('batteryLevel'), addEventListener(){} }); },
-  getGamepads() { return []; },
-  sendBeacon() { return true; },
-  javaEnabled() { return false; },
-  geolocation: {
-    getCurrentPosition(success, error) {
+  getUserMedia() { return Promise.reject(new DOMException("NotAllowedError")); },
+  getDisplayMedia() { return Promise.reject(new DOMException("NotAllowedError")); },
+  getSupportedConstraints() {
+    return { width: true, height: true, aspectRatio: true, frameRate: true,
+      facingMode: true, resizeMode: true, volume: true, sampleRate: true,
+      sampleSize: true, echoCancellation: true, autoGainControl: true,
+      noiseSuppression: true, latency: true, channelCount: true,
+      deviceId: true, groupId: true, displaySurface: true, logicalSurface: true,
+      cursor: true, suppressLocalAudioPlayback: true, restrictOwnAudio: true };
+  },
+  ondevicechange: null,
+  addEventListener(){}, removeEventListener(){},
+  dispatchEvent(event){_demoteAuthorEvent(event);return true;},
+};
+var _clipboard = {
+  writeText(){return Promise.resolve();},
+  readText(){return Promise.resolve("");},
+  read(){return Promise.resolve([]);},
+  write(){return Promise.resolve();},
+  addEventListener(){}, removeEventListener(){},
+  dispatchEvent(event){_demoteAuthorEvent(event);return true;},
+};
+// Fresh-origin Chrome defaults: powerful permissions prompt, a few
+// low-risk ones are granted, unknown names are not a PermissionName.
+var _permissionDefaults = {
+  geolocation: 'prompt', notifications: 'prompt', push: 'prompt',
+  camera: 'prompt', microphone: 'prompt', midi: 'prompt',
+  'clipboard-read': 'prompt', 'clipboard-write': 'granted',
+  'persistent-storage': 'prompt', 'storage-access': 'prompt',
+  'top-level-storage-access': 'prompt', 'window-management': 'prompt',
+  'local-fonts': 'prompt', 'idle-detection': 'prompt', bluetooth: 'prompt',
+  nfc: 'prompt', 'display-capture': 'prompt', 'speaker-selection': 'prompt',
+  'keyboard-lock': 'prompt', 'screen-wake-lock': 'prompt',
+  'periodic-background-sync': 'prompt', 'background-fetch': 'prompt',
+  'compute-pressure': 'prompt', 'web-printing': 'prompt', 'smart-card': 'prompt',
+  'captured-surface-control': 'prompt', 'otp-credentials': 'prompt',
+  'private-state-token-issuance': 'prompt', 'private-state-token-redemption': 'prompt',
+  'background-sync': 'granted', 'ambient-light-sensor': 'granted',
+  accelerometer: 'granted', gyroscope: 'granted', magnetometer: 'granted',
+  'pointer-lock': 'granted', fullscreen: 'granted', 'payment-handler': 'granted',
+};
+var _permissions = { query(params){
+  var n = params && params.name;
+  if (typeof n !== 'string' || !(n in _permissionDefaults)) {
+    throw new TypeError("Failed to execute 'query' on 'Permissions': The provided value '" +
+      String(n) + "' is not a valid enum value of type PermissionName.");
+  }
+  var state = _permissionDefaults[n];
+  if (n === 'notifications' && globalThis.Notification && Notification.permission === 'granted') {
+    state = 'granted';
+  }
+  return Promise.resolve({ name: n, state: state, onchange: null,
+    addEventListener(){}, removeEventListener(){},
+    dispatchEvent(event){_demoteAuthorEvent(event);return true;} });
+} };
+var _geolocation = {
+  getCurrentPosition(success, error) {
+    const coords = {
+      latitude: (globalThis.__obscura_geo_lat ?? 50.1109) + (_fpRand(500) - 0.5) * 0.1,
+      longitude: (globalThis.__obscura_geo_lon ?? 8.6821) + (_fpRand(501) - 0.5) * 0.1,
+      accuracy: 10 + _fpRand(502) * 40,
+      altitude: null,
+      altitudeAccuracy: null,
+      heading: null,
+      speed: null,
+    };
+    const pos = { coords, timestamp: Date.now() };
+    if (typeof success === 'function') success(pos);
+  },
+  watchPosition(success, error) {
+    if (typeof success === 'function') {
       const coords = {
-        latitude: (globalThis.__obscura_geo_lat ?? 50.1109) + (_fpRand(500) - 0.5) * 0.1,
-        longitude: (globalThis.__obscura_geo_lon ?? 8.6821) + (_fpRand(501) - 0.5) * 0.1,
-        accuracy: 10 + _fpRand(502) * 40,
+        latitude: (globalThis.__obscura_geo_lat ?? 50.1109) + (_fpRand(503) - 0.5) * 0.1,
+        longitude: (globalThis.__obscura_geo_lon ?? 8.6821) + (_fpRand(504) - 0.5) * 0.1,
+        accuracy: 10 + _fpRand(505) * 40,
         altitude: null,
         altitudeAccuracy: null,
         heading: null,
         speed: null,
       };
-      const pos = { coords, timestamp: Date.now() };
-      if (typeof success === 'function') success(pos);
-    },
-    watchPosition(success, error) {
-      if (typeof success === 'function') {
-        const coords = {
-          latitude: (globalThis.__obscura_geo_lat ?? 50.1109) + (_fpRand(503) - 0.5) * 0.1,
-          longitude: (globalThis.__obscura_geo_lon ?? 8.6821) + (_fpRand(504) - 0.5) * 0.1,
-          accuracy: 10 + _fpRand(505) * 40,
-          altitude: null,
-          altitudeAccuracy: null,
-          heading: null,
-          speed: null,
-        };
-        success({ coords, timestamp: Date.now() });
-      }
-      return 0;
-    },
-    clearWatch() {},
+      success({ coords, timestamp: Date.now() });
+    }
+    return 0;
   },
-  storage: {
-    estimate() {
-      var usage = Math.floor(_fpRand(640) * 50000000);
-      return Promise.resolve({ quota: usage + 10737418240, usage: usage,
-        usageDetails: { indexedDB: usage, caches: 0, serviceWorkerRegistrations: 0 } });
-    },
-    persist() { return Promise.resolve(false); },
-    persisted() { return Promise.resolve(false); },
-    getDirectory() { return Promise.reject(new DOMException('The operation is not supported.', 'NotSupportedError')); },
+  clearWatch() {},
+};
+var _storageManager = {
+  estimate() {
+    var usage = Math.floor(_fpRand(640) * 1024);
+    return Promise.resolve({ quota: 10737418240, usage: usage,
+      usageDetails: { indexedDB: usage, caches: 0, serviceWorkerRegistrations: 0 } });
   },
+  persist() { return Promise.resolve(false); },
+  persisted() { return Promise.resolve(false); },
+  getDirectory() { return Promise.reject(new DOMException('The operation is not supported.', 'NotSupportedError')); },
 };
 
-// Put spoofed navigator props on a thin prototype above Navigator.prototype
-// so hasOwnProperty/getOwnPropertyDescriptor on the instance match Chrome.
+// Navigator members live directly on Navigator.prototype (no extra hop).
 // Getters read __obscura_* lazily (snapshot vs per-page) and are _markNative'd.
 (function() {
-  var _navProto = Object.create(Navigator.prototype);
+  var _navProto = Navigator.prototype;
 
   function defGetter(key, fn) {
     try { Object.defineProperty(fn, 'name', { value: 'get ' + key, configurable: true }); } catch (e) {}
@@ -9155,6 +9226,37 @@ globalThis.navigator = {
       get: fn, set: undefined, enumerable: true, configurable: true,
     });
   }
+
+  function defMethod(key, fn) {
+    _markNative(fn);
+    Object.defineProperty(_navProto, key, {
+      value: fn, writable: true, enumerable: true, configurable: true,
+    });
+  }
+
+  defGetter('appName', function() { return 'Netscape'; });
+  defGetter('appCodeName', function() { return 'Mozilla'; });
+  defGetter('vendorSub', function() { return ''; });
+  _navDefineGetter('serviceWorker', _serviceWorker);
+  _navDefineGetter('mediaDevices', _mediaDevices);
+  _navDefineGetter('clipboard', _clipboard);
+  _navDefineGetter('permissions', _permissions);
+  _navDefineGetter('geolocation', _geolocation);
+  _navDefineGetter('storage', _storageManager);
+  defMethod('getBattery', function getBattery() {
+    return Promise.resolve({ charging: _fp('batteryCharging'),
+      chargingTime: _fp('batteryCharging') ? 0 : Infinity,
+      dischargingTime: _fp('batteryCharging') ? Infinity : Math.floor(3600 + _fpRand(250) * 7200),
+      level: _fp('batteryLevel'), addEventListener(){}, removeEventListener(){},
+      dispatchEvent(event){_demoteAuthorEvent(event);return true;},
+      onchargingchange: null, onchargingtimechange: null,
+      ondischargingtimechange: null, onlevelchange: null });
+  });
+  defMethod('getGamepads', function getGamepads() { return [null, null, null, null]; });
+  defMethod('sendBeacon', function sendBeacon() { return true; });
+  defMethod('javaEnabled', function javaEnabled() { return false; });
+  defMethod('vibrate', function vibrate() { return true; });
+  defMethod('taintEnabled', function taintEnabled() { return false; });
 
   defGetter('webdriver', function() {
     var v = _identityValue('webdriver');
@@ -9271,7 +9373,7 @@ globalThis.navigator = {
   _markNative(_userAgentData.toJSON);
   defGetter('userAgentData', function() { return _userAgentData; });
 
-  _navProto.canShare = _markNative(function canShare(data) {
+  defMethod('canShare', function canShare(data) {
     if (!data || typeof data !== 'object') return false;
     if (data.files !== undefined) {
       if (!Array.isArray(data.files) || !data.files.length) return false;
@@ -9279,13 +9381,13 @@ globalThis.navigator = {
     }
     return !!(data.url || data.text || data.title || data.files);
   });
-  _navProto.share = _markNative(function share(data) {
+  defMethod('share', function share(data) {
     if (!this.canShare(data)) {
       return Promise.reject(new TypeError("Failed to execute 'share' on 'Navigator': Must provide at least one of title, text, url or files."));
     }
     return Promise.reject(new DOMException('Must be handling a user gesture to perform a share request.', 'NotAllowedError'));
   });
-  _navProto.requestMediaKeySystemAccess = _markNative(function requestMediaKeySystemAccess(keySystem, configs) {
+  defMethod('requestMediaKeySystemAccess', function requestMediaKeySystemAccess(keySystem, configs) {
     if (typeof globalThis.__obscura_requestMediaKeySystemAccess === 'function') {
       return globalThis.__obscura_requestMediaKeySystemAccess(keySystem, configs);
     }
@@ -9367,36 +9469,55 @@ globalThis.navigator = {
   };
   defGetter('storageBuckets', function() { return _storageBuckets; });
 
-  Object.setPrototypeOf(globalThis.navigator, _navProto);
 })();
 
+// A normal web page sees chrome = { loadTimes, csi, app }; chrome.runtime
+// exists only in extension contexts, so its presence here is a tell.
 globalThis.chrome = {
-  app: { isInstalled: false, InstallState: { DISABLED: "disabled", INSTALLED: "installed", NOT_INSTALLED: "not_installed" }, RunningState: { CANNOT_RUN: "cannot_run", READY_TO_RUN: "ready_to_run", RUNNING: "running" } },
-  runtime: { OnInstalledReason: {}, OnRestartRequiredReason: {}, PlatformArch: {}, PlatformNaclArch: {}, PlatformOs: {}, RequestUpdateCheckStatus: {}, connect() { throw new Error("Could not establish connection. Receiving end does not exist."); }, sendMessage() { throw new Error("Could not establish connection. Receiving end does not exist."); } },
-  csi() {
-    const t = Date.now();
-    return { onloadT: t, startE: t - Math.floor(100 + _fpRand(610) * 200), pageT: 0, tran: 5, flashVersion: "" };
-  },
   loadTimes() {
-    const t = Date.now() / 1000;
-    const request = t - 0.5 - _fpRand(611) * 0.5;
-    const startLoad = request + 0.05 + _fpRand(612) * 0.02;
-    const commit = request + 0.3 + _fpRand(613) * 0.4;
-    const finishDoc = commit + 0.1 + _fpRand(614) * 0.2;
-    const finish = finishDoc + 0.05 + _fpRand(615) * 0.1;
-    const firstPaint = commit + 0.03 + _fpRand(616) * 0.1;
-    const navTypes = ["BackForward","Reload","Link","Other"];
+    var perf = globalThis.performance || {};
+    var timing = perf.timing || {};
+    var origin = perf.timeOrigin || timing.navigationStart || Date.now();
+    var sec = function(ms, fallback) { return (ms || fallback) / 1000; };
+    var request = sec(timing.fetchStart, origin);
+    var startLoad = sec(timing.navigationStart, origin);
+    var commit = sec(timing.responseEnd, origin + 300);
+    var finishDoc = sec(timing.domContentLoadedEventEnd, origin + 500);
+    var finish = sec(timing.loadEventEnd, origin + 600);
+    var https = false;
+    try { https = location.protocol === 'https:'; } catch (e) {}
     return {
-      requestTime: request, startLoadTime: startLoad * 1000, commitLoadTime: commit * 1000,
-      finishDocumentLoadTime: finishDoc * 1000, finishLoadTime: finish * 1000,
-      firstPaintTime: firstPaint * 1000, firstPaintAfterLoadTime: 0,
-      navigationType: navTypes[Math.floor(_fpRand(617) * 4)],
-      wasFetchedViaSpdy: false, wasNpnNegotiated: false,
-      npnNegotiatedProtocol: "http/1.1",
-      wasAlternateProtocolAvailable: false, connectionInfo: "http/1.1",
+      requestTime: request, startLoadTime: startLoad, commitLoadTime: commit,
+      finishDocumentLoadTime: finishDoc, finishLoadTime: finish,
+      firstPaintTime: commit + 0.03, firstPaintAfterLoadTime: 0,
+      navigationType: 'Other',
+      wasFetchedViaSpdy: https, wasNpnNegotiated: https,
+      npnNegotiatedProtocol: https ? 'h2' : 'http/1.1',
+      wasAlternateProtocolAvailable: false,
+      connectionInfo: https ? 'h2' : 'http/1.1',
     };
   },
+  csi() {
+    var perf = globalThis.performance || {};
+    var timing = perf.timing || {};
+    var startE = Math.floor(perf.timeOrigin || timing.navigationStart || Date.now());
+    var now = Date.now();
+    return { onloadT: timing.loadEventEnd || now, startE: startE,
+      pageT: Math.max(1, now - startE), tran: 15, flashVersion: '' };
+  },
+  app: {
+    isInstalled: false,
+    InstallState: { DISABLED: 'disabled', INSTALLED: 'installed', NOT_INSTALLED: 'not_installed' },
+    RunningState: { CANNOT_RUN: 'cannot_run', READY_TO_RUN: 'ready_to_run', RUNNING: 'running' },
+    getDetails() { return null; },
+    getIsInstalled() { return false; },
+    installState(callback) { if (typeof callback === 'function') callback('not_installed'); },
+    runningState() { return 'cannot_run'; },
+  },
 };
+_markNative(globalThis.chrome.loadTimes);
+_markNative(globalThis.chrome.csi);
+_markObjectMethods(globalThis.chrome.app);
 
 globalThis.Notification = class Notification {
   static permission = "default";
@@ -9473,8 +9594,135 @@ globalThis.__obscura_set_screen_override = function(w, h, emulated) {
 };
 globalThis.visualViewport = { width:1920, height:1000, offsetLeft:0, offsetTop:0, scale:1, addEventListener(){}, removeEventListener(){} };
 globalThis.devicePixelRatio = 1;
-globalThis.innerWidth = 1920; globalThis.innerHeight = 1000;
-globalThis.outerWidth = 1920; globalThis.outerHeight = 1080;
+// Window geometry and the WindowOrWorkerGlobalScope scalars live on
+// Window.prototype in Chrome (enumerable, configurable getters), not as
+// own data properties on the window. Backing values stay in this closure;
+// the host updates them through __obscura_setViewportSize.
+var _innerWidth = 1920;
+var _innerHeight = 1000;
+var _windowStatus = '';
+var _windowDefaultStatus = '';
+globalThis.__obscura_setViewportSize = function(w, h) {
+  if (Number.isFinite(w) && w > 0) _innerWidth = w;
+  if (Number.isFinite(h) && h > 0) _innerHeight = h;
+};
+function _isSecureContextValue() {
+  var url;
+  try { url = new URL(__currentUrl()); } catch (e) { return false; }
+  if (url.protocol === 'https:' || url.protocol === 'wss:' || url.protocol === 'file:') return true;
+  if (url.protocol === 'about:') return true;
+  var host = url.hostname;
+  return host === 'localhost' || host.endsWith('.localhost') ||
+    host === '127.0.0.1' || host.startsWith('127.') || host === '[::1]' || host === '::1';
+}
+var _cookieStore = {
+  get(name) {
+    var key = typeof name === 'object' && name ? name.name : name;
+    var pairs = (globalThis.document && document.cookie || '').split('; ');
+    for (var i = 0; i < pairs.length; i++) {
+      var eq = pairs[i].indexOf('=');
+      if (eq > 0 && pairs[i].slice(0, eq) === key) {
+        return Promise.resolve({ name: key, value: pairs[i].slice(eq + 1) });
+      }
+    }
+    return Promise.resolve(null);
+  },
+  getAll() {
+    var pairs = (globalThis.document && document.cookie || '').split('; ').filter(Boolean);
+    return Promise.resolve(pairs.map(function(pair) {
+      var eq = pair.indexOf('=');
+      return eq > 0 ? { name: pair.slice(0, eq), value: pair.slice(eq + 1) }
+        : { name: pair, value: '' };
+    }));
+  },
+  set(name, value) {
+    var cookie = typeof name === 'object' && name
+      ? name.name + '=' + (name.value || '') : String(name) + '=' + String(value || '');
+    if (globalThis.document) document.cookie = cookie + '; path=/';
+    return Promise.resolve();
+  },
+  delete(name) {
+    var key = typeof name === 'object' && name ? name.name : name;
+    if (globalThis.document) {
+      document.cookie = String(key) + '=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/';
+    }
+    return Promise.resolve();
+  },
+  onchange: null,
+  addEventListener(){}, removeEventListener(){},
+  dispatchEvent(event){_demoteAuthorEvent(event);return true;},
+};
+_markObjectMethods(_cookieStore);
+(function() {
+  var proto = globalThis.Window && Window.prototype;
+  if (!proto) return;
+  function defWindowGetter(key, fn, replaceable) {
+    try { Object.defineProperty(fn, 'name', { value: 'get ' + key, configurable: true }); } catch (e) {}
+    _markNativeAs(fn, 'function get ' + key + '() { [native code] }');
+    var setter;
+    if (replaceable) {
+      // [Replaceable] readonly attributes: assignment shadows with an own
+      // data property instead of throwing or changing the real value.
+      setter = function(v) {
+        Object.defineProperty(this, key, {
+          value: v, writable: true, enumerable: true, configurable: true,
+        });
+      };
+      try { Object.defineProperty(setter, 'name', { value: 'set ' + key, configurable: true }); } catch (e) {}
+      _markNativeAs(setter, 'function set ' + key + '() { [native code] }');
+    }
+    Object.defineProperty(proto, key, {
+      get: fn, set: setter, enumerable: true, configurable: true,
+    });
+  }
+  defWindowGetter('innerWidth', function() { return _innerWidth; }, true);
+  defWindowGetter('innerHeight', function() { return _innerHeight; }, true);
+  // The window frame tracks the viewport: outer size is the inner size plus
+  // browser chrome (tab strip and omnibox), capped by the available screen.
+  defWindowGetter('outerWidth', function() {
+    var avail = globalThis.screen ? globalThis.screen.availWidth : _innerWidth;
+    return Math.min(_innerWidth, avail);
+  }, true);
+  defWindowGetter('outerHeight', function() {
+    var avail = globalThis.screen ? globalThis.screen.availHeight : _innerHeight + 85;
+    return Math.min(_innerHeight + 85, avail);
+  }, true);
+  // A windowed Chrome sits inside the available screen area; report a
+  // centered position coherent with outer size instead of a 0,0 corner.
+  function windowLeft() {
+    var avail = globalThis.screen ? globalThis.screen.availWidth : _innerWidth;
+    var left = globalThis.screen ? (globalThis.screen.availLeft || 0) : 0;
+    return left + Math.max(0, Math.floor((avail - globalThis.outerWidth) / 2));
+  }
+  function windowTop() {
+    var avail = globalThis.screen ? globalThis.screen.availHeight : _innerHeight + 85;
+    var top = globalThis.screen ? (globalThis.screen.availTop || 0) : 0;
+    return top + Math.max(0, Math.floor((avail - globalThis.outerHeight) / 2));
+  }
+  defWindowGetter('screenX', windowLeft, true);
+  defWindowGetter('screenLeft', windowLeft, true);
+  defWindowGetter('screenY', windowTop, true);
+  defWindowGetter('screenTop', windowTop, true);
+  defWindowGetter('isSecureContext', function() { return _isSecureContextValue(); });
+  defWindowGetter('crossOriginIsolated', function() { return false; });
+  defWindowGetter('originAgentCluster', function() { return false; });
+  defWindowGetter('clientInformation', function() { return globalThis.navigator; }, true);
+  defWindowGetter('cookieStore', function() { return _cookieStore; });
+  for (const [key, read, write] of [
+    ['status', function() { return _windowStatus; },
+      function(v) { _windowStatus = String(v); }],
+    ['defaultStatus', function() { return _windowDefaultStatus; },
+      function(v) { _windowDefaultStatus = String(v); }],
+  ]) {
+    try { Object.defineProperty(read, 'name', { value: 'get ' + key, configurable: true }); } catch (e) {}
+    try { Object.defineProperty(write, 'name', { value: 'set ' + key, configurable: true }); } catch (e) {}
+    _markNativeAs(read, 'function get ' + key + '() { [native code] }');
+    _markNativeAs(write, 'function set ' + key + '() { [native code] }');
+    Object.defineProperty(proto, key, {
+      get: read, set: write, enumerable: true, configurable: true,
+    });
+  }
+})();
 globalThis.scrollX = 0; globalThis.scrollY = 0;
 globalThis.pageXOffset = 0; globalThis.pageYOffset = 0;
 
@@ -9781,7 +10029,7 @@ const _fetch = (async function _fetch(input, init = {}, resourceType = "Fetch") 
   }
   return response;
 });
-globalThis.fetch = (input, init = {}) => _fetch(input, init);
+globalThis.fetch = { fetch(input) { return _fetch(input, arguments[1] === undefined ? {} : arguments[1]); } }.fetch;
 
 if (typeof Headers === "undefined") {
   globalThis.Headers = class Headers {
@@ -13928,19 +14176,12 @@ globalThis.XMLSerializer = class XMLSerializer {
   }
 };
 globalThis.performance = globalThis.performance || {
-  now: (function() {
-    // Monotonically non-decreasing: return the wall-clock offset, but never a
-    // value below the last one. Equal readings are allowed, and avoiding a
-    // synthetic per-call increment keeps tight loops from advancing the clock
-    // faster than real elapsed time.
-    var _last = -Infinity;
-    return function() {
-      var ms = Date.now() - (globalThis.performance.timeOrigin || 0);
-      if (ms < _last) return _last;
-      _last = ms;
-      return _last;
-    };
-  })(),
+  // Fallback only: the host replaces this with a native monotonic clock on
+  // Performance.prototype before page script runs.
+  now() {
+    var ms = Date.now() - (globalThis.performance.timeOrigin || 0);
+    return ms < 0 ? 0 : ms;
+  },
   clearResourceTimings(){},
   setResourceTimingBufferSize(){},
   timeOrigin: 0,
@@ -13952,6 +14193,7 @@ globalThis.performance = globalThis.performance || {
     usedJSHeapSize: 16781520,
   },
 };
+_markNative(globalThis.performance.now);
 
 // User Timing entries belong to this realm. The registry gives marks/measures
 // an unlimited timeline: retain them until clearMarks/clearMeasures or teardown,
@@ -14974,8 +15216,6 @@ globalThis.atob = globalThis.atob || ((s) => {
   globalThis.navigation = nav;
 })();
 
-globalThis.screenX = 0; globalThis.screenY = 0;
-globalThis.screenLeft = 0; globalThis.screenTop = 0;
 globalThis.pageXOffset = 0; globalThis.pageYOffset = 0;
 globalThis.scrollX = 0; globalThis.scrollY = 0;
 
@@ -21115,15 +21355,15 @@ Object.defineProperty(PublicKeyCredential.prototype, Symbol.toStringTag, { value
 _markNative(PublicKeyCredential);
 globalThis.PublicKeyCredential = PublicKeyCredential;
 if (typeof navigator.credentials === 'undefined') {
-  navigator.credentials = {
+  _navDefineGetter('credentials', {
     get() { return Promise.reject(new DOMException('The operation either timed out or was not allowed.', 'NotAllowedError')); },
     create() { return Promise.reject(new DOMException('The operation either timed out or was not allowed.', 'NotAllowedError')); },
     store() { return Promise.resolve(); },
     preventSilentAccess() { return Promise.resolve(); },
-  };
+  });
 }
 
-navigator.mediaCapabilities = {
+_navDefineGetter('mediaCapabilities', {
   decodingInfo(cfg) {
     var supported = true;
     if (cfg && cfg.video && cfg.video.contentType) supported = supported && _mseTypeSupported(cfg.video.contentType);
@@ -21152,22 +21392,23 @@ navigator.mediaCapabilities = {
     if (cfg && cfg.audio && cfg.audio.contentType) supported = supported && _mseTypeSupported(cfg.audio.contentType);
     return Promise.resolve({ supported: supported, smooth: supported, powerEfficient: supported, configuration: cfg });
   },
-};
-navigator.locks = {
+});
+_navDefineGetter('locks', {
   request(name, opts, cb) {
     if (typeof opts === 'function') { cb = opts; opts = {}; }
     if (typeof cb === 'function') return Promise.resolve(cb({ name, mode: (opts && opts.mode) || 'exclusive' }));
     return Promise.resolve(null);
   },
   query() { return Promise.resolve({ held: [], pending: [] }); },
-};
-navigator.keyboard = {
+});
+_navDefineGetter('keyboard', {
   getLayoutMap() { return Promise.resolve(new Map()); },
   lock() { return Promise.resolve(); },
   unlock() {},
-};
-navigator.gpu = { requestAdapter() { return Promise.resolve(null); } };
-navigator.wakeLock = { request() { return Promise.reject(new DOMException('Not allowed', 'NotAllowedError')); } };
+});
+_navDefineGetter('gpu', { requestAdapter() { return Promise.resolve(null); },
+  getPreferredCanvasFormat() { return 'bgra8unorm'; }, wgslLanguageFeatures: new Set() });
+_navDefineGetter('wakeLock', { request() { return Promise.reject(new DOMException('Not allowed', 'NotAllowedError')); } });
 globalThis.getScreenDetails = _markNative(function getScreenDetails() {
   var scr = globalThis.screen || {};
   var detail = {
@@ -21692,15 +21933,15 @@ for (const [name, offset] of [
     get() { const root = _scrollRoot(); return root ? (root[offset] || 0) : 0; },
   });
 }
-globalThis.focus = function() {}; _markNative(globalThis.focus);
-globalThis.blur = function() {}; _markNative(globalThis.blur);
-globalThis.print = function() {}; _markNative(globalThis.print);
-globalThis.alert = function() {}; _markNative(globalThis.alert);
-globalThis.confirm = function() { return false; }; _markNative(globalThis.confirm);
-globalThis.prompt = function() { return null; }; _markNative(globalThis.prompt);
-globalThis.open = function() { return null; }; _markNative(globalThis.open);
-globalThis.close = function() {}; _markNative(globalThis.close);
-globalThis.stop = function() {}; _markNative(globalThis.stop);
+globalThis.focus = { focus() {  } }.focus; _markNative(globalThis.focus);
+globalThis.blur = { blur() {  } }.blur; _markNative(globalThis.blur);
+globalThis.print = { print() {  } }.print; _markNative(globalThis.print);
+globalThis.alert = { alert() {  } }.alert; _markNative(globalThis.alert);
+globalThis.confirm = { confirm() { return false; } }.confirm; _markNative(globalThis.confirm);
+globalThis.prompt = { prompt() { return null; } }.prompt; _markNative(globalThis.prompt);
+globalThis.open = { open() { return null; } }.open; _markNative(globalThis.open);
+globalThis.close = { close() {  } }.close; _markNative(globalThis.close);
+globalThis.stop = { stop() {  } }.stop; _markNative(globalThis.stop);
 // `window.postMessage` targets this same window. It was a no-op, so a page
 // that posted to itself and waited for the `message` event waited forever.
 // Same realm, so this needs no host round trip; it is queued as a task because
@@ -23698,41 +23939,7 @@ globalThis.__obscura_init = (function(skipFrames) {
   // Screen dimensions do not determine the output device scale. The
   // devicePixelRatio getter is native (installed by the runtime) and reads
   // __obscura_dpr only as its no-identity fallback.
-  globalThis.innerWidth = vw; globalThis.innerHeight = vh;
-  // The window frame tracks the viewport: outer size is the inner size plus
-  // browser chrome (tab strip and omnibox), capped by the available screen.
-  // A fullscreen outer size around a small viewport is a bot signal.
-  Object.defineProperty(globalThis, 'outerWidth', {
-    configurable: true, enumerable: true,
-    get() { const avail = globalThis.screen ? globalThis.screen.availWidth : sw; return Math.min(globalThis.innerWidth, avail); },
-  });
-  Object.defineProperty(globalThis, 'outerHeight', {
-    configurable: true, enumerable: true,
-    get() { const avail = globalThis.screen ? globalThis.screen.availHeight : sh - 40; return Math.min(globalThis.innerHeight + 85, avail); },
-  });
-  // A windowed (non-maximized) Chrome window sits inside the available
-  // screen area; report a centered position coherent with outer size and
-  // avail geometry instead of a pinned 0,0 corner.
-  const _windowLeft = () => {
-    const avail = globalThis.screen ? globalThis.screen.availWidth : sw;
-    const left = globalThis.screen ? (globalThis.screen.availLeft || 0) : 0;
-    return left + Math.max(0, Math.floor((avail - globalThis.outerWidth) / 2));
-  };
-  const _windowTop = () => {
-    const avail = globalThis.screen ? globalThis.screen.availHeight : sh - 40;
-    const top = globalThis.screen ? (globalThis.screen.availTop || 0) : 0;
-    return top + Math.max(0, Math.floor((avail - globalThis.outerHeight) / 2));
-  };
-  for (const name of ['screenX', 'screenLeft']) {
-    Object.defineProperty(globalThis, name, {
-      configurable: true, enumerable: true, get: _windowLeft,
-    });
-  }
-  for (const name of ['screenY', 'screenTop']) {
-    Object.defineProperty(globalThis, name, {
-      configurable: true, enumerable: true, get: _windowTop,
-    });
-  }
+  globalThis.__obscura_setViewportSize(vw, vh);
 
   // Identity values set by the runtime win; the randomized pools are only a
   // fallback for runtimes with no identity applied. Per-trait randomization
@@ -23774,6 +23981,34 @@ globalThis.__obscura_init = (function(skipFrames) {
   // a document decides it is top-level, and one script taking that branch
   // wrongly changes everything after it.
   _installFramingRelationships();
+
+  // Meta refresh is a script-class navigation: it queues through
+  // location.replace at user-navigation depth 0, so it carries no
+  // Sec-Fetch-User, matching Chrome.
+  try {
+    var _refreshContent = null;
+    var _metas = document.getElementsByTagName('meta');
+    for (var _mi = 0; _mi < _metas.length; _mi++) {
+      if ((_metas[_mi].getAttribute('http-equiv') || '').toLowerCase() === 'refresh') {
+        _refreshContent = _metas[_mi].getAttribute('content');
+        break;
+      }
+    }
+    if (_refreshContent) {
+      var _refreshMatch = /^\s*(\d+(?:\.\d+)?)\s*(?:[;,]\s*(?:url\s*=\s*)?(.+?))?\s*$/i.exec(_refreshContent);
+      if (_refreshMatch) {
+        var _refreshDelay = Math.min(parseFloat(_refreshMatch[1]) || 0, 86400) * 1000;
+        var _refreshUrl = (_refreshMatch[2] || '').replace(/^['"]|['"]$/g, '');
+        if (_refreshDelay <= 0) {
+          location.replace(_refreshUrl || location.href);
+        } else {
+          setTimeout(function() {
+            location.replace(_refreshUrl || location.href);
+          }, _refreshDelay);
+        }
+      }
+    }
+  } catch (e) {}
 
   if (!skipFrames && JSON.parse(__obscuraCore.ops.op_frame_preload_scripts()).length === 0) globalThis.__obscura_init_frames();
 
@@ -24401,6 +24636,9 @@ if (typeof Response !== 'undefined' && Response.prototype && !Response.prototype
     'ResizeObserver',
     'PerformanceObserver',
     'FileReader',
+    // Document attributes/operations are enumerable in Chrome too
+    // (document.cookie included); class syntax made them non-enumerable.
+    'Document',
   ];
   for (var i = 0; i < INTERFACES.length; i++) {
     var ctor;
@@ -24414,14 +24652,21 @@ if (typeof Response !== 'undefined' && Response.prototype && !Response.prototype
       var d;
       try { d = Object.getOwnPropertyDescriptor(proto, key); } catch (e) { continue; }
       if (!d || d.enumerable || !d.configurable) { continue; }
-      if (typeof d.value !== 'function') { continue; }
       try {
-        Object.defineProperty(proto, key, {
-          value: d.value,
-          writable: d.writable,
-          enumerable: true,
-          configurable: true,
-        });
+        if (typeof d.value === 'function') {
+          Object.defineProperty(proto, key, {
+            value: d.value,
+            writable: d.writable,
+            enumerable: true,
+            configurable: true,
+          });
+        } else if (d.get || d.set) {
+          Object.defineProperty(proto, key, {
+            get: d.get, set: d.set,
+            enumerable: true,
+            configurable: true,
+          });
+        }
       } catch (e) {}
     }
   }
@@ -24553,6 +24798,7 @@ globalThis.__obscura_expose_platform = function _exposePlatformConstructors() {
       } catch (e) {}
     }
   }
+  expose('CookieStore', inst(function () { return cookieStore; }), eventTargetProto);
   expose('VisualViewport',
     inst(function () { return visualViewport; }), eventTargetProto);
   expose('ScreenOrientation',

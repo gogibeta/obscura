@@ -625,17 +625,19 @@ impl StealthHttpClient {
         &self, url: &Url, method: &str, body: Option<Vec<u8>>,
         headers: Option<HashMap<String, String>>, callbacks: Option<&CallbackRegistry>,
     ) -> Result<Response, ObscuraNetError> {
-        self.fetch_navigation_request_from_document(url, method, body, headers, None, callbacks).await
+        self.fetch_navigation_request_from_document(url, method, body, headers, None, true, callbacks).await
     }
 
     /// Fetch a navigation with an optional owning document, retaining it across redirects.
     pub async fn fetch_navigation_request_from_document(
         &self, url: &Url, method: &str, body: Option<Vec<u8>>,
         headers: Option<HashMap<String, String>>, initiator: Option<&Url>,
+        user_initiated: bool,
         callbacks: Option<&CallbackRegistry>,
     ) -> Result<Response, ObscuraNetError> {
         let request = initiator.map(ResourceRequest::navigation_from_document)
-            .unwrap_or_else(ResourceRequest::navigation);
+            .unwrap_or_else(ResourceRequest::navigation)
+            .with_user_initiated(user_initiated);
         self.fetch_request(url, request, callbacks, method, body, headers).await
     }
 
@@ -688,9 +690,12 @@ impl StealthHttpClient {
                 .header("sec-fetch-mode", request.mode.header_value())
                 .header("sec-fetch-dest", request.destination());
             if request.mode == RequestMode::Navigate {
-                req = req
-                    .header("upgrade-insecure-requests", "1")
-                    .header("sec-fetch-user", "?1");
+                req = req.header("upgrade-insecure-requests", "1");
+                // Sec-Fetch-User is user-activation only; a script-driven
+                // navigation (the Google guard's sei hop) must not carry it.
+                if request.user_initiated {
+                    req = req.header("sec-fetch-user", "?1");
+                }
             }
             let referer = request_referrer(referrer.as_ref(), &current_url);
             if let Some(referer) = &referer {
@@ -766,6 +771,10 @@ impl StealthHttpClient {
             }
             for (k, v) in effective_headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("user-agent")) {
                 if k.eq_ignore_ascii_case("origin") {
+                    continue;
+                }
+                if k.eq_ignore_ascii_case("sec-fetch-user")
+                    && !(request.mode == RequestMode::Navigate && request.user_initiated) {
                     continue;
                 }
                 req = req.header(k.as_str(), v.as_str());

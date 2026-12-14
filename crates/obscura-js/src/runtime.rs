@@ -676,6 +676,7 @@ fn install_native_identity_accessors(
     let scope = &mut v8::ContextScope::new(scope, context);
     let global = context.global(scope);
     define_native_identity_getter(scope, global, "devicePixelRatio", "devicePixelRatio", true);
+    install_native_performance_now(scope, global);
     if let Some(navigator) = child_object(scope, global, "navigator") {
         if let Some(nav_proto) = navigator
             .get_prototype(scope)
@@ -714,6 +715,37 @@ fn install_native_identity_accessors(
                 define_native_identity_getter(scope, screen_proto, property, identity_name, false);
             }
         }
+    }
+}
+
+/// Replace the bootstrap `performance.now` shim with a native monotonic
+/// clock on Performance.prototype, where Chrome exposes it. The own shim
+/// property is deleted so the descriptor shape matches too.
+fn install_native_performance_now<'s>(scope: &mut v8::PinScope<'s, '_>, global: v8::Local<'s, v8::Object>) {
+    let Some(performance) = child_object(scope, global, "performance") else {
+        return;
+    };
+    let Some(proto) = performance
+        .get_prototype(scope)
+        .and_then(|prototype| prototype.to_object(scope))
+    else {
+        return;
+    };
+    let Some(now) = v8::Function::builder(crate::ops::performance_now_callback)
+        .data(performance.into())
+        .length(0)
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .build(scope)
+    else {
+        return;
+    };
+    if let Some(name) = v8::String::new(scope, "now") {
+        now.set_name(name);
+        let mut descriptor = v8::PropertyDescriptor::new_from_value_writable(now.into(), true);
+        descriptor.set_enumerable(true);
+        descriptor.set_configurable(true);
+        proto.define_property(scope, name.into(), &descriptor);
+        performance.delete(scope, name.into());
     }
 }
 
@@ -797,7 +829,7 @@ impl ObscuraJsRuntime {
     fn deliver_visual_consumer_note(&mut self) {
         if self.visual_consumer_pending.take() {
             let _ = self.execute_script(
-                "<obscura:visual-consumer>",
+                "<anonymous>",
                 "if (typeof globalThis.__obscura_noteVisualConsumer === 'function') \
                  globalThis.__obscura_noteVisualConsumer(2000);",
             );
@@ -942,7 +974,7 @@ impl ObscuraJsRuntime {
 
             runtime
                 .execute_script(
-                    "<obscura:init>",
+                    "<anonymous>",
                     "globalThis.__obscura_objects = {}; globalThis.__obscura_oid = 0; if (typeof _installWasmStreamingFallback === 'function') _installWasmStreamingFallback();".to_string(),
                 )
                 .expect("init should not fail");
@@ -1454,7 +1486,7 @@ impl ObscuraJsRuntime {
     }
 
     #[doc(hidden)]
-    pub fn take_pending_frame_navigations(&self) -> Vec<(u32, String, String, String)> {
+    pub fn take_pending_frame_navigations(&self) -> Vec<(u32, String, String, String, bool)> {
         self.realm_states().borrow().take_pending_navigations()
     }
 
@@ -1679,7 +1711,7 @@ impl ObscuraJsRuntime {
         self.state.borrow_mut().blocked_urls = patterns;
     }
 
-    pub fn take_pending_navigation(&self) -> Option<(String, String, String)> {
+    pub fn take_pending_navigation(&self) -> Option<(String, String, String, bool)> {
         self.state.borrow_mut().pending_navigation.take()
     }
 
@@ -1878,7 +1910,7 @@ impl ObscuraJsRuntime {
     pub fn set_user_agent(&mut self, ua: &str) {
         self.state.borrow_mut().identity_user_agent = Some(ua.to_string());
         let _ = self.execute_runtime_script(
-            "<set-ua>",
+            "<anonymous>",
             format!("globalThis.__obscura_ua = {};", js_string_literal(ua)),
         );
     }
@@ -1886,7 +1918,7 @@ impl ObscuraJsRuntime {
     pub fn set_locale(&mut self, locale: &str) {
         self.state.borrow_mut().identity_language = Some(locale.to_string());
         let _ = self.execute_runtime_script(
-            "<set-locale>",
+            "<anonymous>",
             format!(
                 "globalThis.__obscura_language = {};",
                 js_string_literal(locale)
@@ -1902,7 +1934,7 @@ impl ObscuraJsRuntime {
             state.identity_ua_platform_version = Some(ua_platform_version.to_string());
         }
         let _ = self.execute_runtime_script(
-            "<set-platform>",
+            "<anonymous>",
             format!(
                 "globalThis.__obscura_platform={};globalThis.__obscura_ua_platform={};globalThis.__obscura_ua_platform_version={};",
                 js_string_literal(platform),
@@ -1914,7 +1946,7 @@ impl ObscuraJsRuntime {
 
     pub fn set_stealth(&mut self, enabled: bool) {
         let _ = self.execute_runtime_script(
-            "<set-stealth>",
+            "<anonymous>",
             format!("globalThis.__obscura_stealth = {};", enabled),
         );
     }
@@ -1933,7 +1965,7 @@ impl ObscuraJsRuntime {
         let mem = identity.device_memory_milli as f64 / 1000.0;
         let dpr = identity.device_pixel_ratio_milli as f64 / 1000.0;
         let _ = self.execute_runtime_script(
-            "<set-identity>",
+            "<anonymous>",
             format!(
                 "globalThis.__obscura_hw={};globalThis.__obscura_mem={};\
                  globalThis.__obscura_language={};\
@@ -1965,11 +1997,11 @@ impl ObscuraJsRuntime {
         #[cfg(feature = "render")]
         self.state.borrow_mut().set_viewport(width, height);
         let _ = self.execute_runtime_script(
-            "<set-viewport>",
+            "<anonymous>",
             format!(
                 "globalThis.__obscura_viewport_w={width};\
                  globalThis.__obscura_viewport_h={height};\
-                 globalThis.innerWidth={width};globalThis.innerHeight={height};\
+                 globalThis.__obscura_setViewportSize({width},{height});\
                  globalThis.__obscura_recompute_media_queries();\
                  if(typeof globalThis.__obscura_visualViewportNotify==='function'){{\
                    globalThis.__obscura_visualViewportNotify('resize');\
@@ -2005,7 +2037,7 @@ impl ObscuraJsRuntime {
             }
         }
         let script = "globalThis.__obscura_update_media_preferences();";
-        let _ = self.execute_runtime_script("<media-preferences>", script.into());
+        let _ = self.execute_runtime_script("<anonymous>", script.into());
         for (context, _) in realms {
             let _ = self.eval_in_realm(&context, script, true);
         }
@@ -2039,7 +2071,7 @@ impl ObscuraJsRuntime {
             Some(ratio) => format!("globalThis.__obscura_dpr={ratio};"),
             None => "globalThis.__obscura_dpr=undefined;".to_string(),
         };
-        let _ = self.execute_runtime_script("<set-device-pixel-ratio>", script);
+        let _ = self.execute_runtime_script("<anonymous>", script);
     }
 
     pub fn set_screen_size_override(&mut self, size: Option<(f64, f64)>, emulated: bool) {
@@ -2059,7 +2091,7 @@ impl ObscuraJsRuntime {
             }
             _ => format!("globalThis.__obscura_set_screen_override(null,null,{emulated});"),
         };
-        let _ = self.execute_runtime_script("<set-screen-size>", script);
+        let _ = self.execute_runtime_script("<anonymous>", script);
     }
 
     /// Current clamped root scroll offset shared by CSSOM geometry and paint.
@@ -2990,7 +3022,7 @@ impl ObscuraJsRuntime {
     pub fn run_page_init(&mut self) {
         self.state.borrow_mut().navigation_timing.record("domLoading");
         let _ = self.execute_script_with_timeout(
-            "<obscura:page-init>",
+            "<anonymous>",
             "globalThis.__obscura_init();",
             std::time::Duration::from_secs(5),
         );
@@ -2999,7 +3031,7 @@ impl ObscuraJsRuntime {
     /// An interrupted document can expose its DOM without starting author frames.
     pub fn run_incomplete_page_init(&mut self) {
         let _ = self.execute_script_with_timeout(
-            "<obscura:page-init>",
+            "<anonymous>",
             "globalThis.__documentReadyState__='loading';globalThis.__obscura_init(true);",
             std::time::Duration::from_secs(5),
         );
@@ -3026,7 +3058,7 @@ impl ObscuraJsRuntime {
     /// keeps the built-in default. Callers validate the range before calling.
     pub fn set_geolocation(&mut self, latitude: f64, longitude: f64) {
         let _ = self.execute_runtime_script(
-            "<set-geo>",
+            "<anonymous>",
             format!(
                 "globalThis.__obscura_geo_lat={};globalThis.__obscura_geo_lon={};",
                 latitude, longitude
@@ -3040,7 +3072,7 @@ impl ObscuraJsRuntime {
         self.begin_javascript_task();
         let wrapped = Self::wrap_expression(expression);
         let result = self
-            .execute_runtime_script("<eval>", wrapped)
+            .execute_runtime_script("<anonymous>", wrapped)
             .map_err(|e| format!("JS error: {}", e))?;
         self.v8_to_json(result)
     }
@@ -3050,7 +3082,7 @@ impl ObscuraJsRuntime {
         #[cfg(feature = "render")]
         self.service_render_resources();
         self.begin_javascript_task();
-        let result = self.execute_runtime_script("<eval-script>", script.to_owned())?;
+        let result = self.execute_runtime_script("<anonymous>", script.to_owned())?;
         self.v8_to_json(result)
     }
 
@@ -3059,7 +3091,7 @@ impl ObscuraJsRuntime {
         #[cfg(feature = "render")]
         self.service_render_resources();
         self.begin_javascript_task();
-        let result = self.execute_runtime_script("<history-update>",
+        let result = self.execute_runtime_script("<anonymous>",
             "(() => { const update = globalThis.__obscuraHistory.take(); if (update) return update; const url = globalThis.__virtualUrl; return typeof url === 'string' ? url : ''; })()".to_owned())?;
         let document_start = self.state.borrow().session_history.document_start;
         let mut entered = self.runtime();
@@ -3139,7 +3171,7 @@ impl ObscuraJsRuntime {
             v8::scope_with_context!(scope, entered.v8_isolate(), context.clone());
             v8::tc_scope!(let scope, scope);
             let source = v8::String::new(scope, expression).ok_or("CDP source allocation failed")?;
-            let name = v8::String::new(scope, "<eval-remote>").ok_or("CDP origin allocation failed")?;
+            let name = v8::String::new(scope, "<anonymous>").ok_or("CDP origin allocation failed")?;
             let origin = v8::ScriptOrigin::new(
                 scope, name.into(), 0, 0, false, 0, None, false, false, false, None,
             );
@@ -3242,7 +3274,7 @@ impl ObscuraJsRuntime {
         self.begin_javascript_task();
         let receiver = if object_id.is_some() {
             let this_expr = self.resolve_this(object_id)?;
-            self.execute_runtime_script("<cdp-receiver>", this_expr)
+            self.execute_runtime_script("<anonymous>", this_expr)
                 .map_err(|error| format!("JS error: {error}"))?
         } else {
             let mut entered = self.runtime();
@@ -3460,7 +3492,7 @@ impl ObscuraJsRuntime {
             "globalThis.__obscura_objects[{}] = ({});",
             js_string_literal(&oid), js_expression,
         );
-        self.execute_runtime_script("<store>", code)
+        self.execute_runtime_script("<anonymous>", code)
             .map_err(|e| format!("Store error: {}", e))?;
         self.object_store.insert(
             oid.clone(),
@@ -3489,7 +3521,7 @@ impl ObscuraJsRuntime {
             meta_fn = Self::meta_extract_js("__result"),
         );
         let result = self
-            .execute_runtime_script("<store-meta>", code)
+            .execute_runtime_script("<anonymous>", code)
             .map_err(|e| format!("Store error: {}", e))?;
         let meta_str = self.v8_to_json(result)?;
         let meta_json = if let serde_json::Value::String(s) = &meta_str {
@@ -3539,7 +3571,7 @@ impl ObscuraJsRuntime {
         self.evaluation_recipes.remove(object_id);
         if let Some(record) = self.object_store.remove(object_id) {
             let code = format!("delete ({});", record.retrieval);
-            let _ = self.execute_runtime_script("<release>", code);
+            let _ = self.execute_runtime_script("<anonymous>", code);
         }
     }
 
@@ -4534,7 +4566,7 @@ impl ObscuraJsRuntime {
         self.begin_javascript_task();
         let wrapped = Self::wrap_expression(expression);
         let token = self.arm_watchdog(timeout);
-        let result = self.runtime().execute_script("<eval>", wrapped);
+        let result = self.runtime().execute_script("<anonymous>", wrapped);
         let fired = self.disarm_watchdog(token);
         if self.recover_heap_limit() {
             return Err("JavaScript heap limit exceeded; execution terminated".to_string());
@@ -4715,7 +4747,7 @@ impl ObscuraJsRuntime {
         inspect: impl FnOnce(&DomTree, NodeId, u32, &str, &str) -> R) -> Result<R, String> {
         self.begin_javascript_task();
         let retrieval = self.cdp_object_expression(object_id)?;
-        let receiver = self.execute_runtime_script("<cdp-dom-node>", retrieval)
+        let receiver = self.execute_runtime_script("<anonymous>", retrieval)
             .map_err(|error| format!("Could not resolve remote node: {error}"))?;
         let watchdog = self.arm_watchdog(std::time::Duration::from_secs(5));
         let reference = (|| {
@@ -4929,7 +4961,7 @@ impl ObscuraJsRuntime {
         let object_id_literal = js_string_literal(object_id);
         let code =
             format!("globalThis.__obscura_objects[{object_id_literal}] = (\n{expression}\n);");
-        self.execute_runtime_script("<restore-cdp-object>", code)
+        self.execute_runtime_script("<anonymous>", code)
             .ok()?;
         let retrieval = format!("globalThis.__obscura_objects[{object_id_literal}]");
         self.object_store.insert(object_id.to_string(), CdpObjectRecord {
@@ -4982,13 +5014,13 @@ impl ObscuraJsRuntime {
             if &object_context != context {
                 return Err("Object belongs to a different execution context".into());
             }
-            return self.execute_runtime_script("<cdp-argument>", expression)
+            return self.execute_runtime_script("<anonymous>", expression)
                 .map_err(|error| format!("JS error: {error}"));
         }
         if argument.get("value").is_none() {
             if let Some(value) = argument.get("unserializableValue").and_then(|value| value.as_str()) {
                 if is_cdp_unserializable_value(value) {
-                    return self.execute_runtime_script("<cdp-argument>", value.to_string())
+                    return self.execute_runtime_script("<anonymous>", value.to_string())
                         .map_err(|error| format!("JS error: {error}"));
                 }
             }
@@ -6319,7 +6351,7 @@ mod tests {
             runtime.set_url("https://code-cache.test/page");
             runtime.execute_script(url, &source).unwrap();
             assert_eq!(runtime.evaluate("[answer,runs]").unwrap(), serde_json::json!([137,1]));
-            runtime.execute_script("<mutate>", "answer=999;runs=99;").unwrap();
+            runtime.execute_script("<anonymous>", "answer=999;runs=99;").unwrap();
         }
         assert_eq!(super::CLASSIC_CODE_CACHE_ACCEPTED.load(Ordering::Relaxed), 1,
             "fresh isolate should consume compiled data for identical source");
@@ -6713,7 +6745,7 @@ mod tests {
     #[test]
     fn native_metadata_does_not_retain_removed_methods() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        let value = rt.execute_runtime_script("<removed-native-method>", r#"(() => {
+        let value = rt.execute_runtime_script("<anonymous>", r#"(() => {
             const fn = AudioBuffer.prototype.copyToChannel;
             if (Function.prototype.toString.call(fn) !== 'function copyToChannel() { [native code] }') {
                 throw new Error('Live method lost its native source');
@@ -6732,7 +6764,7 @@ mod tests {
     #[test]
     fn native_metadata_does_not_retain_removed_accessors() {
         let mut rt = setup_runtime("<html><body></body></html>");
-        let value = rt.execute_runtime_script("<removed-native-accessor>", r#"(() => {
+        let value = rt.execute_runtime_script("<anonymous>", r#"(() => {
             const fn = Object.getOwnPropertyDescriptor(MouseEvent.prototype, 'x').get;
             if (Function.prototype.toString.call(fn) !== 'function get x() { [native code] }') {
                 throw new Error('Live accessor lost its native source');
@@ -9165,6 +9197,55 @@ mod tests {
     }
 
     #[test]
+    fn navigator_and_window_surfaces_match_chrome_shape() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(r#"(() => {
+            const navProto = Object.getPrototypeOf(navigator);
+            const cookieDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'cookie');
+            const innerDesc = Object.getOwnPropertyDescriptor(Window.prototype, 'innerWidth');
+            const mdDesc = Object.getOwnPropertyDescriptor(Navigator.prototype, 'mediaDevices');
+            const start = performance.now();
+            let spin = 0;
+            while (performance.now() - start < 2) { spin++; }
+            const advanced = performance.now() > start;
+            let stack = '';
+            try { navigator.permissions.query({name: 'bogus'}); } catch (e) { stack = e.stack || ''; }
+            return [
+                Object.keys(navigator).length,
+                navProto === Navigator.prototype,
+                Object.getPrototypeOf(navProto) === Object.prototype,
+                navigator.appName, navigator.appCodeName, navigator.vendorSub,
+                !!mdDesc && typeof mdDesc.get === 'function' && mdDesc.enumerable && mdDesc.configurable,
+                cookieDesc.enumerable,
+                !!innerDesc && typeof innerDesc.get === 'function' && innerDesc.enumerable,
+                Object.getOwnPropertyDescriptor(window, 'innerWidth') === undefined,
+                Object.keys(chrome).join(','),
+                'runtime' in chrome,
+                chrome.loadTimes().navigationType,
+                chrome.loadTimes().finishLoadTime < 1e11,
+                chrome.csi().pageT > 0,
+                performance.now.toString(),
+                navigator.mediaDevices.enumerateDevices.toString(),
+                fetch.name, alert.name, setTimeout.name, requestAnimationFrame.name,
+                advanced,
+                Math.abs(performance.timeOrigin + performance.now() - Date.now()) < 1000,
+                isSecureContext, crossOriginIsolated, status,
+                clientInformation === navigator,
+                typeof cookieStore.get,
+                stack.includes('obscura'),
+            ];
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!([
+            0, true, true, "Netscape", "Mozilla", "", true, true, true, true,
+            "loadTimes,csi,app", false, "Other", true, true,
+            "function now() { [native code] }",
+            "function enumerateDevices() { [native code] }",
+            "fetch", "alert", "setTimeout", "requestAnimationFrame",
+            true, true, false, false, "", true, "function", false
+        ]));
+    }
+
+    #[test]
     fn performance_now_is_monotonic_under_bursty_calls() {
         let mut rt = setup_runtime("<html><body></body></html>");
         // Hammer performance.now() so many calls land in the same millisecond and
@@ -9331,12 +9412,12 @@ mod tests {
         rt.evaluate("location.search = 'q=1'").unwrap();
         assert_eq!(
             rt.take_pending_navigation(),
-            Some(("http://example.com/test?q=1".into(), "GET".into(), String::new())),
+            Some(("http://example.com/test?q=1".into(), "GET".into(), String::new(), false)),
         );
         let mut rt = setup_runtime("<html><body></body></html>");
         rt.evaluate("location.pathname = '/other'").unwrap();
         assert_eq!(
-            rt.take_pending_navigation().map(|(url, _, _)| url),
+            rt.take_pending_navigation().map(|(url, _, _, _)| url),
             Some("http://example.com/other".into()),
         );
     }
@@ -9465,7 +9546,7 @@ mod tests {
         rt.evaluate("history.back()").unwrap();
         assert_eq!(
             rt.take_pending_navigation(),
-            Some(("http://example.com/one".into(), "GET".into(), String::new())),
+            Some(("http://example.com/one".into(), "GET".into(), String::new(), false)),
         );
         assert_eq!(rt.take_pending_history_traversal(), Some(0));
     }
@@ -19526,7 +19607,7 @@ mod tests {
         let owner = rt.state.borrow().dom.as_ref().unwrap().get_element_by_id("sheet").unwrap();
         let css = (0..512).map(|i| format!(".r{i} {{ width: {i}px }}")).collect::<Vec<_>>().join("\n");
         assert!(rt.state.borrow().dom.as_ref().unwrap().replace_external_stylesheet(owner, css, true));
-        rt.execute_script("<linked-sheet>", "globalThis.__obscura_registerLinkedStylesheet(document.getElementById('sheet'), 'http://example.com/rules.css')").unwrap();
+        rt.execute_script("<anonymous>", "globalThis.__obscura_registerLinkedStylesheet(document.getElementById('sheet'), 'http://example.com/rules.css')").unwrap();
         let result = rt.evaluate(r#"
             (() => {
                 globalThis.linkedSheet = document.getElementById('sheet').sheet;
@@ -22417,7 +22498,8 @@ mod tests {
             Some((
                 "http://example.com/next".to_string(),
                 "GET".to_string(),
-                "".to_string()
+                "".to_string(),
+                false
             ))
         );
     }
@@ -22435,7 +22517,7 @@ mod tests {
             rt.evaluate(&format!("(() => {{ {call}; }})()")).unwrap();
             assert_eq!(
                 rt.take_pending_navigation(),
-                Some((format!("http://example.com{path}"), "GET".to_string(), "".to_string())),
+                Some((format!("http://example.com{path}"), "GET".to_string(), "".to_string(), false)),
                 "{call}"
             );
             assert_eq!(rt.evaluate("location.href").unwrap(), serde_json::json!("http://example.com/test"));
@@ -22467,7 +22549,8 @@ mod tests {
             Some((
                 "http://example.com/submitted".to_string(),
                 "GET".to_string(),
-                "".to_string()
+                "".to_string(),
+                false
             ))
         );
     }
@@ -22757,7 +22840,7 @@ mod tests {
             }
         });
         rt.execute_script(
-            "<register>",
+            "<anonymous>",
             "for (const l of document.querySelectorAll('link')) \
                  globalThis.__obscura_registerLinkedStylesheet(l, 'http://x/' + l.getAttribute('href'));",
         )
@@ -22787,7 +22870,7 @@ mod tests {
         for await_promise in [false, true] {
             let mut rt = setup_runtime("<body></body>");
             let receiver = rt.evaluate_for_cdp("({base:40})", false, false).await.unwrap();
-            rt.execute_script("<override-call>",
+            rt.execute_script("<anonymous>",
                 "Function.prototype.call=function(){throw new Error('page call override');};").unwrap();
             for declaration in [
                 "function(value){return this.base+value;}",
@@ -22813,7 +22896,7 @@ mod tests {
     async fn cdp_call_json_arguments_preserve_proto_data_properties() {
         for await_promise in [false, true] {
             let mut rt = setup_runtime("<body></body>");
-            rt.execute_script("<override-json>",
+            rt.execute_script("<anonymous>",
                 "JSON.parse=function(){throw new Error('page JSON override');};").unwrap();
             let argument = serde_json::from_str(r#"{"value":{"__proto__":{"sentinel":42},"marker":7,"nested":[{"__proto__":null}]}}"#).unwrap();
             let result = rt.call_function_on_for_cdp(r#"function(value){
@@ -24592,7 +24675,7 @@ mod tests {
         let mut rt = setup_runtime_at_deep_url(BASE_HREF_PAGE);
         rt.evaluate("location.href = 'users/42'").unwrap();
 
-        let (landed, _, _) = rt.take_pending_navigation().unwrap();
+        let (landed, _, _, _) = rt.take_pending_navigation().unwrap();
         assert_eq!(landed, "http://example.com/app/users/42");
     }
 

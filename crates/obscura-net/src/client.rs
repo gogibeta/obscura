@@ -201,15 +201,27 @@ pub struct ResourceRequest {
     pub referrer: Option<Url>,
     pub mode: RequestMode,
     pub credentials: RequestCredentials,
+    /// Chrome sends `Sec-Fetch-User: ?1` only on navigations the user
+    /// initiated (typed URL, link/form activation with a real gesture,
+    /// embedder navigate). Script-driven navigations (location.assign,
+    /// meta refresh, history traversal) and iframe loads omit it.
+    pub user_initiated: bool,
     /// Hard limit for the decoded response body retained by this request.
     /// Callers can lower it for especially constrained resource consumers.
     pub max_response_bytes: usize,
 }
 
 impl ResourceRequest {
-    /// Navigate with metadata and cookie context derived from the owning document.
+    /// Navigate with metadata and cookie context derived from the owning
+    /// document. Defaults to script-initiated; callers that know a real user
+    /// gesture caused it opt in with `with_user_initiated(true)`.
     pub fn navigation_from_document(initiator: &Url) -> Self {
         Self::subresource(ResourceType::Document, initiator)
+    }
+
+    pub fn with_user_initiated(mut self, user_initiated: bool) -> Self {
+        self.user_initiated = user_initiated;
+        self
     }
 
     pub fn navigation() -> Self {
@@ -219,6 +231,8 @@ impl ResourceRequest {
             referrer: None,
             mode: RequestMode::Navigate,
             credentials: RequestCredentials::Include,
+            // A bare navigation request is the embedder/typed-URL path.
+            user_initiated: true,
             max_response_bytes: 64 * 1024 * 1024,
         }
     }
@@ -249,6 +263,7 @@ impl ResourceRequest {
             referrer: Some(initiator.clone()),
             mode,
             credentials,
+            user_initiated: false,
             max_response_bytes: match resource_type {
                 ResourceType::Stylesheet | ResourceType::Font => 16 * 1024 * 1024,
                 ResourceType::Script | ResourceType::Other => 32 * 1024 * 1024,
@@ -272,6 +287,7 @@ impl ResourceRequest {
             referrer: Some(referrer.clone()),
             mode: RequestMode::Cors,
             credentials: RequestCredentials::SameOrigin,
+            user_initiated: false,
             // OBSCURA_FETCH_MAX_BODY_BYTES (the fetch()/XHR override from #581)
             // also raises this cap: a large SPA bundle otherwise dies silently
             // at 32 MiB while fetch() of the same URL succeeds (#849).
@@ -1657,19 +1673,21 @@ impl ObscuraHttpClient {
         &self, url: &Url, method: &str, body: Option<Vec<u8>>,
         headers: Option<HashMap<String, String>>, callbacks: Option<&CallbackRegistry>,
     ) -> Result<Response, ObscuraNetError> {
-        self.fetch_navigation_request_from_document(url, method, body, headers, None, callbacks).await
+        self.fetch_navigation_request_from_document(url, method, body, headers, None, true, callbacks).await
     }
 
     /// Fetch a navigation with an optional owning document, retaining it across redirects.
     pub async fn fetch_navigation_request_from_document(
         &self, url: &Url, method: &str, body: Option<Vec<u8>>,
         headers: Option<HashMap<String, String>>, initiator: Option<&Url>,
+        user_initiated: bool,
         callbacks: Option<&CallbackRegistry>,
     ) -> Result<Response, ObscuraNetError> {
         let method = Method::from_bytes(method.as_bytes())
             .map_err(|error| ObscuraNetError::Network(error.to_string()))?;
         let request = initiator.map(ResourceRequest::navigation_from_document)
-            .unwrap_or_else(ResourceRequest::navigation);
+            .unwrap_or_else(ResourceRequest::navigation)
+            .with_user_initiated(user_initiated);
         self.fetch_request_uncached(method, url, body, callbacks, request, headers).await
     }
 
@@ -1801,7 +1819,7 @@ impl ObscuraHttpClient {
                 HeaderName::from_static("sec-fetch-mode"),
                 HeaderValue::from_static(request.mode.header_value()),
             );
-            if request.mode == RequestMode::Navigate {
+            if request.mode == RequestMode::Navigate && request.user_initiated {
                 headers.insert(HeaderName::from_static("sec-fetch-user"), HeaderValue::from_static("?1"));
             }
             headers.insert(
@@ -1878,6 +1896,9 @@ impl ObscuraHttpClient {
                 ) {
                     headers.insert(name, val);
                 }
+            }
+            if !(request.mode == RequestMode::Navigate && request.user_initiated) {
+                headers.remove(HeaderName::from_static("sec-fetch-user"));
             }
             // Origin is a forbidden browser request header. Keep it derived
             // from the initiator even when callers supplied extra headers.
@@ -2823,16 +2844,23 @@ mod ssrf_tests {
         stealth: bool, target: &Url, source: Option<&Url>, method: &str,
         body: Option<Vec<u8>>, jar: Arc<CookieJar>,
     ) -> Response {
+        form_navigation_probe_user(stealth, target, source, method, body, jar, true).await
+    }
+
+    async fn form_navigation_probe_user(
+        stealth: bool, target: &Url, source: Option<&Url>, method: &str,
+        body: Option<Vec<u8>>, jar: Arc<CookieJar>, user_initiated: bool,
+    ) -> Response {
         let headers = Some([("Origin".into(), "http://forged.example".into())].into());
         #[cfg(feature = "stealth")]
         if stealth {
             return crate::StealthHttpClient::with_proxy(jar, None, true)
-                .fetch_navigation_request_from_document(target, method, body, headers, source, None)
+                .fetch_navigation_request_from_document(target, method, body, headers, source, user_initiated, None)
                 .await.unwrap();
         }
         assert!(!stealth);
         ObscuraHttpClient::with_full_options(jar, None, true)
-            .fetch_navigation_request_from_document(target, method, body, headers, source, None)
+            .fetch_navigation_request_from_document(target, method, body, headers, source, user_initiated, None)
             .await.unwrap()
     }
 
@@ -2920,6 +2948,36 @@ mod ssrf_tests {
     #[tokio::test]
     async fn form_navigation_metadata_and_redirects() {
         assert_form_navigation_metadata_and_redirects(false).await;
+    }
+
+    async fn assert_sec_fetch_user_only_on_user_navigation(stealth: bool) {
+        let (target, mut received) = http_fixture(vec![
+            ok_response("", "script"), ok_response("", "user"),
+        ]).await;
+        let source = target.join("/guard").unwrap();
+        // Script-driven hop (location.replace): no Sec-Fetch-User, but the
+        // document priority header stays, as in Chrome.
+        form_navigation_probe_user(stealth, &target, Some(&source), "GET", None,
+            Arc::new(CookieJar::new()), false).await;
+        let script = received.recv().await.unwrap().to_ascii_lowercase();
+        assert!(!script.contains("sec-fetch-user"), "{script}");
+        assert!(script.contains("priority: u=0, i\r\n"), "{script}");
+        assert!(script.contains("sec-fetch-mode: navigate\r\n"), "{script}");
+        form_navigation_probe_user(stealth, &target, Some(&source), "GET", None,
+            Arc::new(CookieJar::new()), true).await;
+        let user = received.recv().await.unwrap().to_ascii_lowercase();
+        assert!(user.contains("sec-fetch-user: ?1\r\n"), "{user}");
+    }
+
+    #[tokio::test]
+    async fn sec_fetch_user_only_on_user_navigation() {
+        assert_sec_fetch_user_only_on_user_navigation(false).await;
+    }
+
+    #[cfg(feature = "stealth")]
+    #[tokio::test]
+    async fn sec_fetch_user_only_on_user_navigation_in_stealth() {
+        assert_sec_fetch_user_only_on_user_navigation(true).await;
     }
 
     #[tokio::test]

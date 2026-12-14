@@ -1588,14 +1588,14 @@ fn mouse_release_js(x: f64, y: f64) -> String {
                 var href = link.getAttribute('href');\
                 if (href && !href.startsWith('javascript:')) {{\
                     if (href.startsWith('#')) history.pushState(null, '', href);\
-                    else location.assign(href);\
+                    else globalThis.__obscura_withUserNavigation(function() {{ location.assign(href); }});\
                 }}\
             }} else if (submitButton && submitButtonType !== 'button' && submitButtonType !== 'reset' && !globalThis.__obscura_isDisabled(submitButton)) {{\
                 var form = submitButton.form;\
-                if (form) {{ try {{ if (typeof form.requestSubmit === 'function') form.requestSubmit(submitButton); else form.submit(submitButton); }} catch(e) {{}} }}\
+                if (form) {{ try {{ globalThis.__obscura_withUserNavigation(function() {{ if (typeof form.requestSubmit === 'function') form.requestSubmit(submitButton); else form.submit(submitButton); }}); }} catch(e) {{}} }}\
             }} else if (tag === 'INPUT' && (type === 'submit' || type === 'image')) {{\
                 var form2 = clickTarget.form;\
-                if (form2) {{ try {{ if (typeof form2.requestSubmit === 'function') form2.requestSubmit(clickTarget); else form2.submit(clickTarget); }} catch(e) {{}} }}\
+                if (form2) {{ try {{ globalThis.__obscura_withUserNavigation(function() {{ if (typeof form2.requestSubmit === 'function') form2.requestSubmit(clickTarget); else form2.submit(clickTarget); }}); }} catch(e) {{}} }}\
             }}\
         }})()",
         x = x,
@@ -1827,7 +1827,7 @@ const ENTER_ACTION_JS: &str = "(function() {\
         globalThis.__obscura_dispatchDomEvent(target, globalThis.__obscura_markTrusted(new Event('input', {bubbles:true})));\
     } else {\
         var form = target.form;\
-        if (form) { try { if (typeof form.requestSubmit === 'function') form.requestSubmit(); else form.submit(); } catch(e) {} }\
+        if (form) { try { globalThis.__obscura_withUserNavigation(function() { if (typeof form.requestSubmit === 'function') form.requestSubmit(); else form.submit(); }); } catch(e) {} }\
     }\
 })()";
 

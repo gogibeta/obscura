@@ -87,7 +87,7 @@ fn main() {
                 extension_transpiler: None,
                 with_runtime_cb: Some(Box::new(move |runtime| {
                     runtime
-                        .execute_script("<obscura:bootstrap>", host_bootstrap.clone())
+                        .execute_script("<anonymous>", host_bootstrap.clone())
                         .expect("bootstrap.js should not fail during snapshot creation");
                 })),
             },
@@ -210,7 +210,7 @@ Object.defineProperty(globalThis, '__obscura_snapshot_compile', {
             extensions: vec![deno_core::Extension {
                 name: "obscura_bootstrap",
                 js_files: vec![deno_core::ExtensionFileSource::new_computed(
-                    "<obscura:bootstrap>", bootstrap_js.into(),
+                    "<anonymous>", bootstrap_js.into(),
                 )].into(),
                 ..Default::default()
             }],
