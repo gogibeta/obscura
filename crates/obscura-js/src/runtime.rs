@@ -29744,6 +29744,146 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn mse_eme_and_missing_api_bundle() {
+        let mut rt = setup_runtime(
+            r#"<video id="media"></video>"#,
+        );
+        rt.execute_script(
+            "bundle-a",
+            r#"
+            globalThis.__bundleA = { events: [] };
+            const out = globalThis.__bundleA;
+            const video = document.getElementById("media");
+            out.connectionType = String(navigator.connection.type);
+            out.canShareEmpty = navigator.canShare({});
+            out.canShareText = navigator.canShare({ text: "hi" });
+            out.hasApis = [
+                typeof navigator.bluetooth, typeof navigator.usb,
+                typeof navigator.serial, typeof navigator.hid,
+                typeof navigator.storageBuckets, typeof navigator.userActivation,
+                typeof navigator.scheduling, typeof getScreenDetails,
+                typeof PublicKeyCredential,
+            ];
+            out.userActivation = [
+                navigator.userActivation.hasBeenActive,
+                navigator.userActivation.isActive,
+            ];
+            navigator.storage.estimate().then((e) => {
+                out.quotaDelta = e.quota - e.usage;
+            });
+            navigator.mediaDevices.enumerateDevices().then((d) => {
+                out.devices = d.map((x) => x.kind + ":" + x.label);
+            });
+            PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()
+                .then((v) => { out.platformAuth = v; });
+            getScreenDetails().then((d) => {
+                out.screens = [d.screens.length, d.currentScreen.isPrimary,
+                    d.currentScreen.width === screen.width];
+            });
+            const ms = new MediaSource();
+            out.msInitial = [ms.readyState, MediaSource.isTypeSupported("video/mp4"),
+                MediaSource.isTypeSupported('video/mp4; codecs="avc1.640028, mp4a.40.2"'),
+                MediaSource.isTypeSupported('video/mp4; codecs="hvc1.1.6"')];
+            try { ms.addSourceBuffer("video/mp4"); out.earlyAdd = "no-throw"; }
+            catch (e) { out.earlyAdd = e.name; }
+            ms.addEventListener("sourceopen", () => {
+                out.events.push("sourceopen");
+                const sb = ms.addSourceBuffer('video/mp4; codecs="avc1.640028, mp4a.40.2"');
+                out.buffers = [ms.sourceBuffers.length, ms.activeSourceBuffers.length,
+                    sb instanceof SourceBuffer, ms.sourceBuffers[0] === sb];
+                sb.addEventListener("updateend", () => {
+                    out.events.push("updateend");
+                    out.buffered = [video.buffered.length, video.buffered.start(0),
+                        video.buffered.end(0) > 0, video.readyState];
+                    ms.duration = 120;
+                    out.duration = video.duration;
+                    video.play().then(() => {
+                        out.playing = [!video.paused, video.readyState];
+                        setTimeout(() => {
+                            out.clock = video.currentTime > 0;
+                            video.pause();
+                            out.pausedAfter = video.paused;
+                            ms.endOfStream();
+                            out.msEnded = ms.readyState;
+                        }, 300);
+                    });
+                });
+                sb.appendBuffer(new Uint8Array(250000));
+                out.updatingDuring = sb.updating;
+            });
+            video.src = URL.createObjectURL(ms);
+            navigator.requestMediaKeySystemAccess("org.w3.clearkey", [{
+                initDataTypes: ["keyids"],
+                videoCapabilities: [{ contentType: 'video/mp4; codecs="avc1.640028"' }],
+            }]).then((access) => {
+                out.eme = [access.keySystem, access.getConfiguration().sessionTypes];
+                return access.createMediaKeys();
+            }).then((keys) => {
+                const session = keys.createSession();
+                session.addEventListener("message", (e) => {
+                    out.emeMessage = [e.messageType, session.sessionId.length > 0];
+                });
+                return session.generateRequest("keyids",
+                    new TextEncoder().encode(JSON.stringify({ kids: ["AAECAwQFBgcICQoLDA0ODw"] })));
+            }).catch((e) => { out.emeError = e.name; });
+            navigator.requestMediaKeySystemAccess("com.widevine.alpha", [{
+                initDataTypes: ["cenc"],
+                videoCapabilities: [{ contentType: 'video/mp4; codecs="avc1.640028"', robustness: "SW_SECURE_DECODE" }],
+                sessionTypes: ["temporary", "persistent-license"],
+            }]).then((access) => { out.widevine = access.keySystem; })
+              .catch((e) => { out.widevineError = e.name; });
+            navigator.requestMediaKeySystemAccess("com.example.drm", [{}])
+                .then(() => { out.unknownDrm = "resolved"; },
+                      (e) => { out.unknownDrm = e.name; });
+            "#,
+        )
+        .unwrap();
+        rt.run_event_loop_bounded(900).await.unwrap();
+        let result = rt.evaluate("__bundleA").unwrap();
+        assert_eq!(result["connectionType"], serde_json::json!("undefined"));
+        assert_eq!(result["canShareEmpty"], serde_json::json!(false));
+        assert_eq!(result["canShareText"], serde_json::json!(true));
+        assert_eq!(
+            result["hasApis"],
+            serde_json::json!(["object", "object", "object", "object", "object",
+                "object", "object", "function", "function"])
+        );
+        assert_eq!(result["userActivation"], serde_json::json!([false, false]));
+        assert_eq!(result["quotaDelta"], serde_json::json!(10737418240u64));
+        assert_eq!(
+            result["devices"],
+            serde_json::json!(["audioinput:", "audiooutput:", "videoinput:"])
+        );
+        assert_eq!(result["platformAuth"], serde_json::json!(true));
+        assert_eq!(result["screens"], serde_json::json!([1, true, true]));
+        assert_eq!(
+            result["msInitial"],
+            serde_json::json!(["closed", true, true, false])
+        );
+        assert_eq!(result["earlyAdd"], serde_json::json!("InvalidStateError"));
+        assert_eq!(
+            result["buffers"],
+            serde_json::json!([1, 1, true, true])
+        );
+        assert_eq!(result["updatingDuring"], serde_json::json!(true));
+        assert_eq!(result["buffered"][0], serde_json::json!(1));
+        assert_eq!(result["buffered"][2], serde_json::json!(true));
+        assert_eq!(result["buffered"][3], serde_json::json!(4));
+        assert_eq!(result["duration"], serde_json::json!(120));
+        assert_eq!(result["playing"], serde_json::json!([true, 4]));
+        assert_eq!(result["clock"], serde_json::json!(true));
+        assert_eq!(result["pausedAfter"], serde_json::json!(true));
+        assert_eq!(result["msEnded"], serde_json::json!("ended"));
+        assert_eq!(
+            result["eme"],
+            serde_json::json!(["org.w3.clearkey", ["temporary"]])
+        );
+        assert_eq!(result["emeMessage"], serde_json::json!(["license-request", true]));
+        assert_eq!(result["widevine"], serde_json::json!("com.widevine.alpha"));
+        assert_eq!(result["unknownDrm"], serde_json::json!("NotSupportedError"));
+    }
+
     #[test]
     fn html_string_scripts_remain_inert_when_connected() {
         let mut rt = setup_runtime("<html><head></head><body><div id=target></div></body></html>");

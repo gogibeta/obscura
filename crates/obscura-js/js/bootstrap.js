@@ -7993,6 +7993,88 @@ _markNative(HTMLImageElement.prototype.decode);
 
 // Report only capabilities backed by a real decoder. Poster rendering is an
 // image operation and does not make any audio/video container playable.
+
+// Media playback is a virtual clock: no decoder, but the element state
+// machine (paused/ended/currentTime/readyState/events) advances in real
+// time so players that gate on play()/timeupdate/canplay proceed.
+class TimeRanges {
+  constructor(ranges) { this._ranges = ranges || []; }
+  get length() { return this._ranges.length; }
+  start(i) {
+    if (i < 0 || i >= this._ranges.length) throw new DOMException("Failed to execute 'start' on 'TimeRanges': The index provided (" + i + ") is greater than or equal to the maximum bound (" + this._ranges.length + ").", 'IndexSizeError');
+    return this._ranges[i][0];
+  }
+  end(i) {
+    if (i < 0 || i >= this._ranges.length) throw new DOMException("Failed to execute 'end' on 'TimeRanges': The index provided (" + i + ") is greater than or equal to the maximum bound (" + this._ranges.length + ").", 'IndexSizeError');
+    return this._ranges[i][1];
+  }
+}
+Object.defineProperty(TimeRanges.prototype, Symbol.toStringTag, { value: 'TimeRanges', configurable: true });
+_markNative(TimeRanges);
+globalThis.TimeRanges = TimeRanges;
+const _mediaState = new WeakMap();
+function _media(el) {
+  var st = _mediaState.get(el);
+  if (!st) {
+    st = { paused: true, ended: false, baseTime: 0, startedAt: 0, rate: 1,
+      defaultRate: 1, volume: 1, muted: false, readyState: 0, networkState: 0,
+      mediaSource: null, mediaKeys: null, srcObject: null, timer: null,
+      seeking: false, error: null, playedEnd: 0, rvfc: new Map(), rvfcSeq: 0 };
+    _mediaState.set(el, st);
+  }
+  return st;
+}
+function _mediaDuration(el) {
+  var st = _media(el);
+  if (st.mediaSource) {
+    var d = st.mediaSource.duration;
+    if (typeof d === 'number' && !Number.isNaN(d)) return d;
+    var end = st.mediaSource._bufferedEnd();
+    if (end > 0 && st.mediaSource.readyState === 'ended') return end;
+    return Infinity;
+  }
+  return NaN;
+}
+function _mediaCurrentTime(el) {
+  var st = _media(el);
+  if (st.paused) return st.baseTime;
+  var t = st.baseTime + ((Date.now() - st.startedAt) / 1000) * st.rate;
+  var d = _mediaDuration(el);
+  if (Number.isFinite(d) && t > d) t = d;
+  return t;
+}
+function _mediaFire(el, type) {
+  try { el.dispatchEvent(new Event(type)); } catch (e) {}
+}
+function _mediaStopClock(el) {
+  var st = _media(el);
+  st.baseTime = _mediaCurrentTime(el);
+  if (st.timer !== null) { clearInterval(st.timer); st.timer = null; }
+}
+function _mediaTick(el) {
+  var st = _media(el);
+  if (st.paused) return;
+  var t = _mediaCurrentTime(el);
+  st.playedEnd = Math.max(st.playedEnd, t);
+  var d = _mediaDuration(el);
+  var bufferedEnd = st.mediaSource ? st.mediaSource._bufferedEnd() : Infinity;
+  if (Number.isFinite(d) && t >= d && d > 0) {
+    _mediaStopClock(el);
+    st.paused = true; st.ended = true; st.baseTime = d;
+    _mediaFire(el, 'timeupdate'); _mediaFire(el, 'ended');
+    return;
+  }
+  if (st.mediaSource && bufferedEnd > 0 && t >= bufferedEnd - 0.05 &&
+      st.mediaSource.readyState !== 'ended') {
+    // Starved: hold at the buffered edge until more is appended.
+    st.baseTime = Math.max(0, bufferedEnd - 0.05);
+    st.startedAt = Date.now();
+    _mediaFire(el, 'waiting');
+    return;
+  }
+  _mediaFire(el, 'timeupdate');
+}
+
 class HTMLMediaElement extends Element {
   static NETWORK_EMPTY = 0;
   static NETWORK_IDLE = 1;
@@ -8036,14 +8118,109 @@ class HTMLMediaElement extends Element {
       default: return '';
     }
   }
-  load() {}
-  play() {
-    return Promise.reject(new DOMException(
-      "The element has no supported sources.",
-      "NotSupportedError",
-    ));
+  _hasSource() {
+    var st = _media(this);
+    if (st.mediaSource || st.srcObject) return true;
+    if (this.getAttribute("src")) return true;
+    try { return !!this.querySelector("source[src]"); } catch (e) { return false; }
   }
-  pause() {}
+  _attachMediaSource(ms) {
+    var st = _media(this);
+    if (st.mediaSource === ms) return;
+    st.mediaSource = ms;
+    st.networkState = HTMLMediaElement.NETWORK_LOADING;
+    if (ms && typeof ms._attach === 'function') ms._attach(this);
+  }
+  load() {
+    var st = _media(this);
+    _mediaStopClock(this);
+    st.paused = true; st.ended = false; st.baseTime = 0; st.playedEnd = 0;
+    st.readyState = 0; st.error = null;
+    var raw = this.getAttribute("src");
+    var ms = raw && typeof globalThis.__obscura_mediaSourceForUrl === 'function'
+      ? globalThis.__obscura_mediaSourceForUrl(raw) : null;
+    if (ms) this._attachMediaSource(ms);
+    st.networkState = this._hasSource()
+      ? HTMLMediaElement.NETWORK_LOADING : HTMLMediaElement.NETWORK_NO_SOURCE;
+    _mediaFire(this, 'loadstart');
+    if (st.mediaSource && st.mediaSource._bufferedEnd() > 0) {
+      st.readyState = HTMLMediaElement.HAVE_ENOUGH_DATA;
+      st.networkState = HTMLMediaElement.NETWORK_IDLE;
+      _mediaFire(this, 'loadedmetadata'); _mediaFire(this, 'canplay');
+    }
+  }
+  play() {
+    var st = _media(this);
+    if (!this._hasSource()) {
+      return Promise.reject(new DOMException(
+        "The element has no supported sources.", "NotSupportedError"));
+    }
+    if (st.ended) { st.ended = false; st.baseTime = 0; }
+    if (!st.paused) return Promise.resolve();
+    st.paused = false;
+    st.startedAt = Date.now();
+    if (st.readyState < HTMLMediaElement.HAVE_FUTURE_DATA) {
+      st.readyState = HTMLMediaElement.HAVE_FUTURE_DATA;
+    }
+    st.networkState = HTMLMediaElement.NETWORK_IDLE;
+    if (st.timer === null) {
+      var el = this;
+      st.timer = setInterval(function() { _mediaTick(el); }, 250);
+    }
+    _mediaFire(this, 'play');
+    var self = this;
+    return Promise.resolve().then(function() { _mediaFire(self, 'playing'); });
+  }
+  pause() {
+    var st = _media(this);
+    if (st.paused) return;
+    _mediaStopClock(this);
+    st.paused = true;
+    _mediaFire(this, 'pause');
+  }
+  fastSeek(t) { this.currentTime = t; }
+  setMediaKeys(keys) {
+    _media(this).mediaKeys = keys || null;
+    return Promise.resolve();
+  }
+  get mediaKeys() { return _media(this).mediaKeys; }
+  captureStream() { return new MediaStream(); }
+  getVideoPlaybackQuality() {
+    var frames = Math.floor(_mediaCurrentTime(this) * 30);
+    return { totalVideoFrames: frames, droppedVideoFrames: 0,
+      corruptedVideoFrames: 0, creationTime: performance.now() };
+  }
+  requestVideoFrameCallback(cb) {
+    var st = _media(this);
+    var id = ++st.rvfcSeq;
+    var el = this;
+    var handle = setTimeout(function() {
+      st.rvfc.delete(id);
+      try {
+        cb(performance.now(), { presentationTime: performance.now(),
+          expectedDisplayTime: performance.now() + 16,
+          mediaTime: _mediaCurrentTime(el), presentedFrames: Math.floor(_mediaCurrentTime(el) * 30),
+          width: el.videoWidth || 0, height: el.videoHeight || 0 });
+      } catch (e) {}
+    }, 33);
+    st.rvfc.set(id, handle);
+    return id;
+  }
+  cancelVideoFrameCallback(id) {
+    var st = _media(this);
+    if (st.rvfc.has(id)) { clearTimeout(st.rvfc.get(id)); st.rvfc.delete(id); }
+  }
+  get remote() {
+    if (!this._remote) {
+      this._remote = { state: 'disconnected', onconnecting: null,
+        onconnect: null, ondisconnect: null,
+        watchAvailability() { return Promise.resolve(-1); },
+        cancelWatchAvailability() { return Promise.resolve(); },
+        prompt() { return Promise.reject(new DOMException('No remote playback devices available.', 'NotFoundError')); },
+        addEventListener() {}, removeEventListener() {} };
+    }
+    return this._remote;
+  }
   get NETWORK_EMPTY() { return HTMLMediaElement.NETWORK_EMPTY; }
   get NETWORK_IDLE() { return HTMLMediaElement.NETWORK_IDLE; }
   get NETWORK_LOADING() { return HTMLMediaElement.NETWORK_LOADING; }
@@ -8053,27 +8230,109 @@ class HTMLMediaElement extends Element {
   get HAVE_CURRENT_DATA() { return HTMLMediaElement.HAVE_CURRENT_DATA; }
   get HAVE_FUTURE_DATA() { return HTMLMediaElement.HAVE_FUTURE_DATA; }
   get HAVE_ENOUGH_DATA() { return HTMLMediaElement.HAVE_ENOUGH_DATA; }
-  get paused() { return true; }
-  get ended() { return false; }
-  get networkState() { return HTMLMediaElement.NETWORK_EMPTY; }
-  get readyState() { return HTMLMediaElement.HAVE_NOTHING; }
-  get error() { return null; }
-  get seeking() { return false; }
-  get currentTime() { return 0; }
-  set currentTime(v) {}
-  get duration() { return NaN; }
-  get volume() { return 1; }
-  set volume(v) {}
-  get muted() { return false; }
-  set muted(v) {}
+  get paused() { return _media(this).paused; }
+  get ended() { return _media(this).ended; }
+  get networkState() { return _media(this).networkState; }
+  get readyState() {
+    var st = _media(this);
+    if (st.mediaSource && st.mediaSource._bufferedEnd() > 0) {
+      return HTMLMediaElement.HAVE_ENOUGH_DATA;
+    }
+    return st.readyState;
+  }
+  get error() { return _media(this).error; }
+  get seeking() { return _media(this).seeking; }
+  get currentTime() { return _mediaCurrentTime(this); }
+  set currentTime(v) {
+    var st = _media(this);
+    var t = Number(v);
+    if (!Number.isFinite(t) || t < 0) t = 0;
+    var d = _mediaDuration(this);
+    if (Number.isFinite(d) && t > d) t = d;
+    st.seeking = true;
+    st.baseTime = t;
+    st.startedAt = Date.now();
+    if (t < d) st.ended = false;
+    var el = this;
+    _mediaFire(el, 'seeking');
+    queueMicrotask(function() { st.seeking = false; _mediaFire(el, 'seeked'); _mediaFire(el, 'timeupdate'); });
+  }
+  get duration() { return _mediaDuration(this); }
+  get buffered() {
+    var st = _media(this);
+    if (st.mediaSource) return st.mediaSource._bufferedRanges();
+    return new TimeRanges([]);
+  }
+  get seekable() {
+    var d = _mediaDuration(this);
+    return new TimeRanges(Number.isFinite(d) && d > 0 ? [[0, d]] : []);
+  }
+  get played() {
+    var st = _media(this);
+    return new TimeRanges(st.playedEnd > 0 ? [[0, st.playedEnd]] : []);
+  }
+  get playbackRate() { return _media(this).rate; }
+  set playbackRate(v) {
+    var st = _media(this);
+    var r = Number(v);
+    if (!Number.isFinite(r) || r === 0) return;
+    st.baseTime = _mediaCurrentTime(this);
+    st.startedAt = Date.now();
+    st.rate = r;
+    _mediaFire(this, 'ratechange');
+  }
+  get defaultPlaybackRate() { return _media(this).defaultRate; }
+  set defaultPlaybackRate(v) { _media(this).defaultRate = Number(v) || 1; }
+  get volume() { return _media(this).volume; }
+  set volume(v) {
+    var st = _media(this);
+    var vol = Number(v);
+    if (!Number.isFinite(vol) || vol < 0 || vol > 1) {
+      throw new DOMException("Failed to set the 'volume' property on 'HTMLMediaElement': The volume provided (" + v + ") is outside the range [0, 1].", 'IndexSizeError');
+    }
+    st.volume = vol;
+    _mediaFire(this, 'volumechange');
+  }
+  get muted() { return _media(this).muted; }
+  set muted(v) { _media(this).muted = !!v; _mediaFire(this, 'volumechange'); }
+  get defaultMuted() { return this.hasAttribute('muted'); }
+  set defaultMuted(v) { v ? this.setAttribute('muted', '') : this.removeAttribute('muted'); }
+  get loop() { return this.hasAttribute('loop'); }
+  set loop(v) { v ? this.setAttribute('loop', '') : this.removeAttribute('loop'); }
+  get controls() { return this.hasAttribute('controls'); }
+  set controls(v) { v ? this.setAttribute('controls', '') : this.removeAttribute('controls'); }
+  get autoplay() { return this.hasAttribute('autoplay'); }
+  set autoplay(v) { v ? this.setAttribute('autoplay', '') : this.removeAttribute('autoplay'); }
+  get preload() { return this.getAttribute('preload') || ''; }
+  set preload(v) { this.setAttribute('preload', v); }
+  get crossOrigin() { return this.getAttribute('crossorigin'); }
+  set crossOrigin(v) { v === null ? this.removeAttribute('crossorigin') : this.setAttribute('crossorigin', v); }
+  get disableRemotePlayback() { return this.hasAttribute('disableremoteplayback'); }
+  set disableRemotePlayback(v) { v ? this.setAttribute('disableremoteplayback', '') : this.removeAttribute('disableremoteplayback'); }
+  get srcObject() { return _media(this).srcObject; }
+  set srcObject(v) {
+    var st = _media(this);
+    st.srcObject = v || null;
+    if (v && typeof v._attach === 'function') this._attachMediaSource(v);
+    else if (v) { st.readyState = HTMLMediaElement.HAVE_ENOUGH_DATA; }
+  }
   get src() {
     const raw = this.getAttribute("src");
     if (!raw) return "";
     try { return new URL(raw, this.baseURI || globalThis.location?.href || "about:blank").href; }
     catch (_error) { return raw; }
   }
-  set src(v) { this.setAttribute('src', v); }
-  get currentSrc() { return ""; }
+  set src(v) {
+    this.setAttribute('src', v);
+    var ms = typeof globalThis.__obscura_mediaSourceForUrl === 'function'
+      ? globalThis.__obscura_mediaSourceForUrl(String(v)) : null;
+    if (ms) this._attachMediaSource(ms);
+  }
+  get currentSrc() {
+    var st = _media(this);
+    if (st.mediaSource || st.readyState > 0) return this.src;
+    return "";
+  }
   get textTracks() {
     return TextTrackList.from(
       Array.from(this.querySelectorAll("track")).map((element) => element.track)
@@ -8651,7 +8910,7 @@ class NetworkInformation {
   get effectiveType() { return '4g'; }
   get rtt() { return 50; }
   get saveData() { return false; }
-  get type() { return 'wifi'; }
+  get type() { return undefined; }
   get onchange() { return this._onchange || null; }
   set onchange(v) { this._onchange = typeof v === "function" ? v : null; }
   get ontypechange() { return this._ontypechange || null; }
@@ -8761,7 +9020,6 @@ globalThis.navigator = {
     enumerateDevices() {
       return Promise.resolve([
         {deviceId:"default",kind:"audioinput",label:"",groupId:"default"},
-        {deviceId:"comms",kind:"audioinput",label:"",groupId:"comms"},
         {deviceId:"default",kind:"audiooutput",label:"",groupId:"default"},
         {deviceId:"",kind:"videoinput",label:"",groupId:""},
       ]);
@@ -8815,9 +9073,14 @@ globalThis.navigator = {
     clearWatch() {},
   },
   storage: {
-    estimate() { return Promise.resolve({ quota: 5000000000, usage: Math.floor(_fpRand(640) * 100000000) }); },
+    estimate() {
+      var usage = Math.floor(_fpRand(640) * 50000000);
+      return Promise.resolve({ quota: usage + 10737418240, usage: usage,
+        usageDetails: { indexedDB: usage, caches: 0, serviceWorkerRegistrations: 0 } });
+    },
     persist() { return Promise.resolve(false); },
     persisted() { return Promise.resolve(false); },
+    getDirectory() { return Promise.reject(new DOMException('The operation is not supported.', 'NotSupportedError')); },
   },
 };
 
@@ -8950,10 +9213,101 @@ globalThis.navigator = {
   _markNative(_userAgentData.toJSON);
   defGetter('userAgentData', function() { return _userAgentData; });
 
-  _navProto.share = _markNative(function share(data) {
-    return Promise.reject(new DOMException('Not allowed', 'NotAllowedError'));
+  _navProto.canShare = _markNative(function canShare(data) {
+    if (!data || typeof data !== 'object') return false;
+    if (data.files !== undefined) {
+      if (!Array.isArray(data.files) || !data.files.length) return false;
+      if (!data.files.every(function(f) { return f && typeof f === 'object' && typeof f.name === 'string'; })) return false;
+    }
+    return !!(data.url || data.text || data.title || data.files);
   });
-  _navProto.canShare = _markNative(function canShare() { return false; });
+  _navProto.share = _markNative(function share(data) {
+    if (!this.canShare(data)) {
+      return Promise.reject(new TypeError("Failed to execute 'share' on 'Navigator': Must provide at least one of title, text, url or files."));
+    }
+    return Promise.reject(new DOMException('Must be handling a user gesture to perform a share request.', 'NotAllowedError'));
+  });
+  _navProto.requestMediaKeySystemAccess = _markNative(function requestMediaKeySystemAccess(keySystem, configs) {
+    if (typeof globalThis.__obscura_requestMediaKeySystemAccess === 'function') {
+      return globalThis.__obscura_requestMediaKeySystemAccess(keySystem, configs);
+    }
+    return Promise.reject(new DOMException('Unsupported key system or configuration.', 'NotSupportedError'));
+  });
+
+  // Device APIs present in Chrome desktop but with no device/permission here:
+  // shapes resolve/reject the way a no-device, no-gesture Chrome does.
+  function _deviceApi(name, methods) {
+    var cls = class extends EventTarget {};
+    Object.defineProperty(cls, 'name', { value: name });
+    Object.assign(cls.prototype, methods);
+    Object.defineProperty(cls.prototype, Symbol.toStringTag, { value: name, configurable: true });
+    _markNative(cls);
+    globalThis[name] = cls;
+    return new cls();
+  }
+  var _notFound = function(msg) { return Promise.reject(new DOMException(msg, 'NotFoundError')); };
+  var _bluetooth = _deviceApi('Bluetooth', {
+    getAvailability: _markNative(function getAvailability() { return Promise.resolve(false); }),
+    getDevices: _markNative(function getDevices() { return Promise.resolve([]); }),
+    requestDevice: _markNative(function requestDevice() { return _notFound('User cancelled the requestDevice() chooser.'); }),
+    requestLEScan: _markNative(function requestLEScan() { return Promise.reject(new DOMException('Bluetooth adapter not available.', 'NotFoundError')); }),
+    referringDevice: null, onavailabilitychanged: null, onadvertisementreceived: null,
+  });
+  var _usb = _deviceApi('USB', {
+    getDevices: _markNative(function getDevices() { return Promise.resolve([]); }),
+    requestDevice: _markNative(function requestDevice() { return _notFound('No device selected.'); }),
+    onconnect: null, ondisconnect: null,
+  });
+  var _serial = _deviceApi('Serial', {
+    getPorts: _markNative(function getPorts() { return Promise.resolve([]); }),
+    requestPort: _markNative(function requestPort() { return _notFound('No port selected by the user.'); }),
+    onconnect: null, ondisconnect: null,
+  });
+  var _hid = _deviceApi('HID', {
+    getDevices: _markNative(function getDevices() { return Promise.resolve([]); }),
+    requestDevice: _markNative(function requestDevice() { return Promise.resolve([]); }),
+    onconnect: null, ondisconnect: null, oninputreport: null,
+  });
+  defGetter('bluetooth', function() { return _bluetooth; });
+  defGetter('usb', function() { return _usb; });
+  defGetter('serial', function() { return _serial; });
+  defGetter('hid', function() { return _hid; });
+
+  class UserActivation {
+    get hasBeenActive() { return !!_hasStickyActivation; }
+    get isActive() { return _lastActivationAt > 0 && (Date.now() - _lastActivationAt) < 5000; }
+  }
+  Object.defineProperty(UserActivation.prototype, Symbol.toStringTag, { value: 'UserActivation', configurable: true });
+  _markNative(UserActivation);
+  globalThis.UserActivation = UserActivation;
+  var _userActivation = new UserActivation();
+  defGetter('userActivation', function() { return _userActivation; });
+
+  class Scheduling {
+    isInputPending() { return false; }
+  }
+  Object.defineProperty(Scheduling.prototype, Symbol.toStringTag, { value: 'Scheduling', configurable: true });
+  _markNative(Scheduling); _markNative(Scheduling.prototype.isInputPending);
+  globalThis.Scheduling = Scheduling;
+  var _scheduling = new Scheduling();
+  defGetter('scheduling', function() { return _scheduling; });
+
+  class StorageBucket {
+    constructor(name) { this.name = name; }
+    estimate() { return globalThis.navigator.storage.estimate(); }
+    persisted() { return Promise.resolve(false); }
+    persist() { return Promise.resolve(false); }
+    getDirectory() { return Promise.reject(new DOMException('The operation is not supported.', 'NotSupportedError')); }
+  }
+  Object.defineProperty(StorageBucket.prototype, Symbol.toStringTag, { value: 'StorageBucket', configurable: true });
+  _markNative(StorageBucket);
+  globalThis.StorageBucket = StorageBucket;
+  var _storageBuckets = {
+    open: _markNative(function open(name) { return Promise.resolve(new StorageBucket(String(name))); }),
+    keys: _markNative(function keys() { return Promise.resolve([]); }),
+    delete: _markNative(function deleteBucket() { return Promise.resolve(false); }),
+  };
+  defGetter('storageBuckets', function() { return _storageBuckets; });
 
   Object.setPrototypeOf(globalThis.navigator, _navProto);
 })();
@@ -9009,6 +9363,7 @@ class Screen {
   get colorDepth() { var v = _identityValue('screenColorDepth'); return v === null ? 24 : v; }
   get pixelDepth() { var v = _identityValue('screenColorDepth'); return v === null ? 24 : v; }
   get availTop() { return 0; }
+  get isExtended() { return false; }
   get availLeft() { return 0; }
 }
 ['width','height','availWidth','availHeight','colorDepth','pixelDepth','availTop','availLeft'].forEach(function(k) {
@@ -12443,6 +12798,7 @@ const _eventSetHas = Function.prototype.call.bind(WeakSet.prototype.has);
 const _eventSetDelete = Function.prototype.call.bind(WeakSet.prototype.delete);
 globalThis.__obscura_dispatchDomEvent = _dispatchDomEvent;
 let _hasStickyActivation = false;
+let _lastActivationAt = 0;
 globalThis.__obscura_markTrusted = function(ev) {
   try {
     if (ev) {
@@ -12451,6 +12807,7 @@ globalThis.__obscura_markTrusted = function(ev) {
           || (ev.type === 'pointerdown' && ev.pointerType === 'mouse')
           || (ev.type === 'pointerup' && ev.pointerType !== 'mouse') || ev.type === 'touchend') {
         _hasStickyActivation = true;
+        _lastActivationAt = Date.now();
       }
     }
   } catch (_e) {}
@@ -19462,7 +19819,22 @@ globalThis.webkitAudioContext = globalThis.AudioContext;
 
 globalThis.speechSynthesis = {
   speaking: false, pending: false, paused: false,
+  _voicesAnnounced: false,
   getVoices() {
+    if (!this._voicesAnnounced) {
+      this._voicesAnnounced = true;
+      var self = this;
+      setTimeout(function() {
+        var evt = new Event('voiceschanged');
+        if (typeof self.onvoiceschanged === 'function') {
+          try { self.onvoiceschanged(evt); } catch (e) {}
+        }
+        var listeners = self._voiceListeners || [];
+        for (var i = 0; i < listeners.length; i++) {
+          try { listeners[i].call(self, evt); } catch (e) {}
+        }
+      }, 0);
+    }
     var platform = '';
     try { platform = _identityValue('platform') || ''; } catch (e) {}
     var local;
@@ -19505,7 +19877,16 @@ globalThis.speechSynthesis = {
     return local.concat(remote);
   },
   speak() {}, cancel() {}, pause() {}, resume() {},
-  addEventListener() {}, removeEventListener() {},
+  addEventListener(type, fn) {
+    if (type === 'voiceschanged' && typeof fn === 'function') {
+      (this._voiceListeners = this._voiceListeners || []).push(fn);
+    }
+  },
+  removeEventListener(type, fn) {
+    if (type === 'voiceschanged' && this._voiceListeners) {
+      this._voiceListeners = this._voiceListeners.filter(function(f) { return f !== fn; });
+    }
+  },
   onvoiceschanged: null,
 };
 globalThis.SpeechSynthesisUtterance = class SpeechSynthesisUtterance { constructor(t){this.text=t;this.lang='en-US';this.rate=1;this.pitch=1;this.volume=1;} };
@@ -19522,72 +19903,432 @@ function _mseTypeSupported(type) {
     if (match) codecs = match[1].split(',').map(function(codec) { return codec.trim(); }).filter(Boolean);
   }
   var supported = {
-    'video/mp4': ['avc1', 'av01', 'vp09', 'mp4a'],
+    'video/mp4': ['avc1', 'av01', 'vp09', 'mp4a', 'opus', 'ac-3', 'ec-3'],
     'video/webm': ['vp8', 'vp9', 'vp09', 'av01', 'opus', 'vorbis'],
-    'audio/mp4': ['mp4a'],
+    'audio/mp4': ['mp4a', 'opus'],
     'audio/webm': ['opus', 'vorbis'],
+    'audio/ogg': ['opus', 'vorbis', 'flac'],
   };
-  if (mime === 'audio/mpeg') return true;
+  if (mime === 'audio/mpeg' || mime === 'audio/aac') return true;
   var allowed = supported[mime];
-  if (!allowed || !codecs.length) return false;
+  if (!allowed) return false;
+  if (!codecs.length) return true;
   return codecs.every(function(codec) {
     return allowed.some(function(name) { return codec === name || codec.startsWith(name + '.'); });
   });
 }
-class _SourceBuffer {
-  constructor(type) {
+class _SourceBufferList extends EventTarget {
+  constructor() { super(); this._items = []; this.onaddsourcebuffer = null; this.onremovesourcebuffer = null; }
+  get length() { return this._items.length; }
+  item(i) { return this._items[i] || null; }
+  _sync() {
+    for (var i = 0; i < this._items.length; i++) this[i] = this._items[i];
+    for (var j = this._items.length; j in this; j++) delete this[j];
+  }
+  _add(buf) {
+    this._items.push(buf); this._sync();
+    var evt = new Event('addsourcebuffer'); evt.sourceBuffer = buf;
+    this.dispatchEvent(evt);
+    if (typeof this.onaddsourcebuffer === 'function') { try { this.onaddsourcebuffer(evt); } catch (e) {} }
+  }
+  _remove(buf) {
+    this._items = this._items.filter(function(b) { return b !== buf; }); this._sync();
+    var evt = new Event('removesourcebuffer'); evt.sourceBuffer = buf;
+    this.dispatchEvent(evt);
+    if (typeof this.onremovesourcebuffer === 'function') { try { this.onremovesourcebuffer(evt); } catch (e) {} }
+  }
+  [Symbol.iterator]() { return this._items[Symbol.iterator](); }
+}
+Object.defineProperty(_SourceBufferList.prototype, Symbol.toStringTag, { value: 'SourceBufferList', configurable: true });
+
+class _SourceBuffer extends EventTarget {
+  constructor(type, owner) {
+    super();
     this._type = type;
-    this.mode = 'segments';
+    this._owner = owner;
+    this._mode = 'segments';
     this.updating = false;
     this.timestampOffset = 0;
     this.appendWindowStart = 0;
     this.appendWindowEnd = Infinity;
-    this.buffered = { length: 0, start() { throw new Error('IndexSizeError'); }, end() { throw new Error('IndexSizeError'); } };
+    this._ranges = [];
     this.audioTracks = []; this.videoTracks = []; this.textTracks = [];
+    this.onupdatestart = null; this.onupdate = null; this.onupdateend = null;
+    this.onerror = null; this.onabort = null;
   }
-  appendBuffer() {}
-  appendStream() {}
-  abort() {}
-  remove() {}
-  changeType() {}
-  addEventListener() {}
-  removeEventListener() {}
+  get mode() { return this._mode; }
+  set mode(v) {
+    if (v !== 'segments' && v !== 'sequence') {
+      throw new TypeError("Failed to set the 'mode' property on 'SourceBuffer': The provided value '" + v + "' is not a valid enum value of type AppendMode.");
+    }
+    this._mode = v;
+  }
+  get buffered() { return new TimeRanges(this._ranges.map(function(r) { return [r[0], r[1]]; })); }
+  _fire(type) {
+    var evt = new Event(type);
+    this.dispatchEvent(evt);
+    var handler = this['on' + type];
+    if (typeof handler === 'function') { try { handler.call(this, evt); } catch (e) {} }
+  }
+  _beginUpdate() {
+    if (this.updating) {
+      throw new DOMException("Failed to execute operation on 'SourceBuffer': This SourceBuffer is still processing an 'appendBuffer' or 'remove' operation.", 'InvalidStateError');
+    }
+    if (!this._owner || this._owner.readyState !== 'open') {
+      throw new DOMException("Failed to execute operation on 'SourceBuffer': The parent media source is not in the 'open' state.", 'InvalidStateError');
+    }
+    this.updating = true;
+    this._fire('updatestart');
+  }
+  _endUpdate() {
+    var self = this;
+    setTimeout(function() {
+      self.updating = false;
+      self._fire('update');
+      self._fire('updateend');
+      if (self._owner) self._owner._onBufferUpdate();
+    }, 0);
+  }
+  appendBuffer(data) {
+    this._beginUpdate();
+    var bytes = 0;
+    try { bytes = data && (data.byteLength !== undefined ? data.byteLength : (data.length || 0)); } catch (e) {}
+    // No decoder: estimate segment span from size at ~1 Mbps so buffered
+    // ranges and the virtual clock stay in a plausible relationship.
+    var span = Math.min(30, Math.max(0.5, bytes / 125000));
+    var start = this._ranges.length ? this._ranges[this._ranges.length - 1][1] : Math.max(0, this.timestampOffset);
+    if (this._ranges.length && start - this._ranges[this._ranges.length - 1][1] < 0.001) {
+      this._ranges[this._ranges.length - 1][1] = start + span;
+    } else {
+      this._ranges.push([start, start + span]);
+    }
+    this._endUpdate();
+  }
+  appendStream() { this._beginUpdate(); this._endUpdate(); }
+  abort() {
+    if (this.updating) { this.updating = false; this._fire('abort'); this._fire('updateend'); }
+  }
+  remove(start, end) {
+    this._beginUpdate();
+    var s = Number(start) || 0;
+    var e = end === Infinity ? Infinity : (Number(end) || 0);
+    var out = [];
+    for (var i = 0; i < this._ranges.length; i++) {
+      var r = this._ranges[i];
+      if (r[1] <= s || r[0] >= e) { out.push(r); continue; }
+      if (r[0] < s) out.push([r[0], s]);
+      if (r[1] > e) out.push([e, r[1]]);
+    }
+    this._ranges = out;
+    this._endUpdate();
+  }
+  changeType(type) {
+    if (!_mseTypeSupported(type)) {
+      var err = new Error("Failed to execute 'changeType' on 'SourceBuffer': The type provided ('" + type + "') is not supported.");
+      err.name = 'NotSupportedError';
+      throw err;
+    }
+    this._type = type;
+  }
 }
-class _MediaSource {
+Object.defineProperty(_SourceBuffer.prototype, Symbol.toStringTag, { value: 'SourceBuffer', configurable: true });
+
+class _MediaSource extends EventTarget {
   constructor() {
-    this.readyState = 'closed';
-    this.duration = NaN;
-    this.sourceBuffers = [];
-    this.activeSourceBuffers = [];
+    super();
+    this._readyState = 'closed';
+    this._duration = NaN;
+    this._sourceBuffers = new _SourceBufferList();
+    this._activeSourceBuffers = new _SourceBufferList();
+    this._element = null;
+    this._liveRange = null;
     this.onsourceopen = null; this.onsourceended = null; this.onsourceclose = null;
   }
   static isTypeSupported(type) { return _mseTypeSupported(type); }
+  get readyState() { return this._readyState; }
+  get sourceBuffers() { return this._sourceBuffers; }
+  get activeSourceBuffers() { return this._activeSourceBuffers; }
+  get duration() {
+    if (!Number.isNaN(this._duration)) return this._duration;
+    if (this._readyState === 'ended') return this._bufferedEnd();
+    return NaN;
+  }
+  set duration(v) {
+    if (this._readyState !== 'open') {
+      throw new DOMException("Failed to set the 'duration' property on 'MediaSource': The MediaSource's readyState is not 'open'.", 'InvalidStateError');
+    }
+    var d = Number(v);
+    if (Number.isNaN(d) || d < 0) {
+      throw new TypeError("Failed to set the 'duration' property on 'MediaSource': The provided double value is non-finite or negative.");
+    }
+    this._duration = d;
+    if (this._element) _mediaFire(this._element, 'durationchange');
+  }
+  _bufferedEnd() {
+    var end = 0;
+    var items = this._sourceBuffers._items;
+    for (var i = 0; i < items.length; i++) {
+      var ranges = items[i]._ranges;
+      for (var j = 0; j < ranges.length; j++) end = Math.max(end, ranges[j][1]);
+    }
+    return end;
+  }
+  _bufferedRanges() {
+    var all = [];
+    var items = this._sourceBuffers._items;
+    for (var i = 0; i < items.length; i++) {
+      for (var j = 0; j < items[i]._ranges.length; j++) all.push(items[i]._ranges[j]);
+    }
+    if (!all.length) return new TimeRanges([]);
+    all.sort(function(a, b) { return a[0] - b[0]; });
+    var merged = [[all[0][0], all[0][1]]];
+    for (var k = 1; k < all.length; k++) {
+      var last = merged[merged.length - 1];
+      if (all[k][0] <= last[1] + 0.001) last[1] = Math.max(last[1], all[k][1]);
+      else merged.push([all[k][0], all[k][1]]);
+    }
+    return new TimeRanges(merged);
+  }
+  _fire(type) {
+    var evt = new Event(type);
+    this.dispatchEvent(evt);
+    var handler = this['on' + type];
+    if (typeof handler === 'function') { try { handler.call(this, evt); } catch (e) {} }
+  }
+  _attach(element) {
+    this._element = element;
+    if (this._readyState === 'open') return;
+    this._readyState = 'open';
+    var self = this;
+    setTimeout(function() {
+      self._fire('sourceopen');
+      if (element) {
+        var st = _media(element);
+        if (st.readyState < 1) st.readyState = 1;
+        _mediaFire(element, 'loadedmetadata');
+      }
+    }, 0);
+  }
+  _onBufferUpdate() {
+    var el = this._element;
+    if (!el) return;
+    var st = _media(el);
+    if (this._bufferedEnd() > 0) {
+      var was = st.readyState;
+      st.readyState = 4;
+      st.networkState = 1;
+      if (was < 2) _mediaFire(el, 'loadeddata');
+      if (was < 3) _mediaFire(el, 'canplay');
+      if (was < 4) _mediaFire(el, 'canplaythrough');
+      if (!st.paused) _mediaFire(el, 'playing');
+    }
+  }
   addSourceBuffer(type) {
+    if (this._readyState !== 'open') {
+      throw new DOMException("Failed to execute 'addSourceBuffer' on 'MediaSource': The MediaSource's readyState is not 'open'.", 'InvalidStateError');
+    }
     if (!_mseTypeSupported(type)) {
       var err = new Error("Failed to execute 'addSourceBuffer' on 'MediaSource': The type provided ('" + type + "') is not supported.");
       err.name = 'NotSupportedError';
       throw err;
     }
-    var buffer = new _SourceBuffer(type);
-    this.sourceBuffers.push(buffer);
-    this.activeSourceBuffers.push(buffer);
+    var buffer = new _SourceBuffer(type, this);
+    this._sourceBuffers._add(buffer);
+    this._activeSourceBuffers._add(buffer);
     return buffer;
   }
   removeSourceBuffer(buffer) {
-    this.sourceBuffers = this.sourceBuffers.filter(function(b) { return b !== buffer; });
-    this.activeSourceBuffers = this.activeSourceBuffers.filter(function(b) { return b !== buffer; });
+    if (this._sourceBuffers._items.indexOf(buffer) < 0) {
+      throw new DOMException("Failed to execute 'removeSourceBuffer' on 'MediaSource': The provided SourceBuffer is not in this MediaSource.", 'NotFoundError');
+    }
+    this._sourceBuffers._remove(buffer);
+    if (this._activeSourceBuffers._items.indexOf(buffer) >= 0) this._activeSourceBuffers._remove(buffer);
   }
-  endOfStream() { this.readyState = 'ended'; }
-  setLiveSeekableRange() {}
-  clearLiveSeekableRange() {}
-  addEventListener() {}
-  removeEventListener() {}
+  endOfStream(error) {
+    if (this._readyState !== 'open') {
+      throw new DOMException("Failed to execute 'endOfStream' on 'MediaSource': The MediaSource's readyState is not 'open'.", 'InvalidStateError');
+    }
+    this._readyState = 'ended';
+    if (Number.isNaN(this._duration)) this._duration = this._bufferedEnd();
+    var self = this;
+    setTimeout(function() {
+      self._fire('sourceended');
+      if (self._element) _mediaFire(self._element, 'durationchange');
+    }, 0);
+  }
+  setLiveSeekableRange(start, end) { this._liveRange = [Number(start) || 0, Number(end) || 0]; }
+  clearLiveSeekableRange() { this._liveRange = null; }
+  get liveSeekableRange() {
+    return this._liveRange ? new TimeRanges([this._liveRange]) : new TimeRanges([]);
+  }
 }
+Object.defineProperty(_MediaSource.prototype, Symbol.toStringTag, { value: 'MediaSource', configurable: true });
+class _ManagedMediaSource extends _MediaSource {
+  get streaming() { return false; }
+  get quality() { return null; }
+  onstartstreaming = null;
+  onendstreaming = null;
+}
+Object.defineProperty(_ManagedMediaSource.prototype, Symbol.toStringTag, { value: 'ManagedMediaSource', configurable: true });
 globalThis.MediaSource = _MediaSource;
-globalThis.ManagedMediaSource = _MediaSource;
+globalThis.ManagedMediaSource = _ManagedMediaSource;
 globalThis.SourceBuffer = _SourceBuffer;
-globalThis.SourceBufferList = class SourceBufferList {};
-_markNative(_MediaSource); _markNative(_SourceBuffer);
+globalThis.SourceBufferList = _SourceBufferList;
+_markNative(_MediaSource); _markNative(_ManagedMediaSource);
+_markNative(_SourceBuffer); _markNative(_SourceBufferList);
+_markNative(_MediaSource.isTypeSupported);
+const _mediaSourceUrls = new Map();
+globalThis.__obscura_registerMediaSource = function(url, ms) { _mediaSourceUrls.set(url, ms); };
+globalThis.__obscura_mediaSourceForUrl = function(url) { return _mediaSourceUrls.get(url) || null; };
+
+/* EME shape: ClearKey message flow is functional at the API level;
+   Widevine is shape-only (no CDM, no license decryption). */
+class MediaKeyStatusMap {
+  constructor() { this._map = new Map(); }
+  get size() { return this._map.size; }
+  has(k) { return this._map.has(k); }
+  get(k) { return this._map.get(k); }
+  forEach(cb, thisArg) { this._map.forEach(function(v, k) { cb.call(thisArg, v, k, this); }.bind(this)); }
+  keys() { return this._map.keys(); }
+  values() { return this._map.values(); }
+  entries() { return this._map.entries(); }
+  [Symbol.iterator]() { return this._map[Symbol.iterator](); }
+}
+Object.defineProperty(MediaKeyStatusMap.prototype, Symbol.toStringTag, { value: 'MediaKeyStatusMap', configurable: true });
+class MediaKeyMessageEvent extends Event {
+  constructor(type, init) {
+    super(type, init);
+    this.messageType = (init && init.messageType) || 'license-request';
+    this.message = (init && init.message) || new ArrayBuffer(0);
+  }
+}
+class MediaEncryptedEvent extends Event {
+  constructor(type, init) {
+    super(type, init);
+    this.initDataType = (init && init.initDataType) || '';
+    this.initData = (init && init.initData) || null;
+  }
+}
+var _emeSessionSeq = 0;
+class MediaKeySession extends EventTarget {
+  constructor(keySystem, sessionType) {
+    super();
+    this._keySystem = keySystem;
+    this._sessionType = sessionType || 'temporary';
+    this.sessionId = '';
+    this.expiration = NaN;
+    this.keyStatuses = new MediaKeyStatusMap();
+    this.onmessage = null; this.onkeystatuseschange = null;
+    var self = this;
+    this.closed = new Promise(function(resolve) { self._resolveClosed = resolve; });
+  }
+  generateRequest(initDataType, initData) {
+    var self = this;
+    if (!initData || (initData.byteLength !== undefined && initData.byteLength === 0)) {
+      return Promise.reject(new TypeError("Failed to execute 'generateRequest' on 'MediaKeySession': Empty initData."));
+    }
+    this.sessionId = String(++_emeSessionSeq) + Math.floor(Math.random() * 1e9).toString(16).toUpperCase();
+    return Promise.resolve().then(function() {
+      var message;
+      if (self._keySystem === 'org.w3.clearkey') {
+        var kids = [];
+        try {
+          var parsed = JSON.parse(new TextDecoder().decode(initData));
+          if (parsed && Array.isArray(parsed.kids)) kids = parsed.kids;
+        } catch (e) {}
+        message = new TextEncoder().encode(JSON.stringify({ kids: kids, type: self._sessionType })).buffer;
+      } else {
+        // Shape-only: echo init data as the license request payload.
+        message = initData instanceof ArrayBuffer ? initData : new Uint8Array(initData).buffer;
+      }
+      var evt = new MediaKeyMessageEvent('message', { messageType: 'license-request', message: message });
+      self.dispatchEvent(evt);
+      if (typeof self.onmessage === 'function') { try { self.onmessage(evt); } catch (e) {} }
+    });
+  }
+  load() { return Promise.resolve(false); }
+  update(response) {
+    var self = this;
+    return Promise.resolve().then(function() {
+      try {
+        var parsed = JSON.parse(new TextDecoder().decode(response));
+        var keys = (parsed && parsed.keys) || [];
+        for (var i = 0; i < keys.length; i++) {
+          if (keys[i] && keys[i].kid) {
+            var kid = keys[i].kid.replace(/-/g, '+').replace(/_/g, '/');
+            while (kid.length % 4) kid += '=';
+            var raw = atob(kid);
+            var buf = new Uint8Array(raw.length);
+            for (var j = 0; j < raw.length; j++) buf[j] = raw.charCodeAt(j);
+            self.keyStatuses._map.set(buf.buffer, 'usable');
+          }
+        }
+      } catch (e) {}
+      var evt = new Event('keystatuseschange');
+      self.dispatchEvent(evt);
+      if (typeof self.onkeystatuseschange === 'function') { try { self.onkeystatuseschange(evt); } catch (e) {} }
+    });
+  }
+  close() {
+    var self = this;
+    return Promise.resolve().then(function() { self._resolveClosed(); });
+  }
+  remove() { return Promise.resolve(); }
+}
+Object.defineProperty(MediaKeySession.prototype, Symbol.toStringTag, { value: 'MediaKeySession', configurable: true });
+class MediaKeys {
+  constructor(keySystem, config) { this._keySystem = keySystem; this._config = config; }
+  createSession(sessionType) {
+    return new MediaKeySession(this._keySystem, sessionType || 'temporary');
+  }
+  setServerCertificate() { return Promise.resolve(true); }
+}
+Object.defineProperty(MediaKeys.prototype, Symbol.toStringTag, { value: 'MediaKeys', configurable: true });
+class MediaKeySystemAccess {
+  constructor(keySystem, config) { this._keySystem = keySystem; this._config = config; }
+  get keySystem() { return this._keySystem; }
+  getConfiguration() { return this._config; }
+  createMediaKeys() { return Promise.resolve(new MediaKeys(this._keySystem, this._config)); }
+}
+Object.defineProperty(MediaKeySystemAccess.prototype, Symbol.toStringTag, { value: 'MediaKeySystemAccess', configurable: true });
+globalThis.MediaKeyStatusMap = MediaKeyStatusMap;
+globalThis.MediaKeyMessageEvent = MediaKeyMessageEvent;
+globalThis.MediaEncryptedEvent = MediaEncryptedEvent;
+globalThis.MediaKeySession = MediaKeySession;
+globalThis.MediaKeys = MediaKeys;
+globalThis.MediaKeySystemAccess = MediaKeySystemAccess;
+_markNative(MediaKeySession); _markNative(MediaKeys); _markNative(MediaKeySystemAccess);
+globalThis.__obscura_requestMediaKeySystemAccess = function(keySystem, configs) {
+  var supported = { 'org.w3.clearkey': true, 'com.widevine.alpha': true };
+  if (!supported[keySystem] || !Array.isArray(configs) || !configs.length) {
+    return Promise.reject(new DOMException('Unsupported key system or configuration.', 'NotSupportedError'));
+  }
+  for (var i = 0; i < configs.length; i++) {
+    var cfg = configs[i] || {};
+    if (cfg.distinctiveIdentifier === 'required') continue;
+    if (keySystem === 'org.w3.clearkey' && cfg.persistentState === 'required') continue;
+    var caps = (cfg.videoCapabilities || []).concat(cfg.audioCapabilities || []);
+    var ok = true;
+    for (var j = 0; j < caps.length; j++) {
+      if (caps[j] && caps[j].contentType && !_mseTypeSupported(caps[j].contentType)) ok = false;
+    }
+    if (!ok) continue;
+    var sessionTypes = cfg.sessionTypes && cfg.sessionTypes.length ? cfg.sessionTypes : ['temporary'];
+    if (keySystem === 'org.w3.clearkey' && sessionTypes.indexOf('temporary') < 0) continue;
+    var granted = {
+      initDataTypes: cfg.initDataTypes && cfg.initDataTypes.length ? cfg.initDataTypes : ['cenc', 'keyids', 'webm'],
+      audioCapabilities: cfg.audioCapabilities || [],
+      videoCapabilities: cfg.videoCapabilities || [],
+      distinctiveIdentifier: 'not-allowed',
+      persistentState: keySystem === 'com.widevine.alpha' ? 'allowed' : 'not-allowed',
+      sessionTypes: sessionTypes,
+      label: cfg.label || '',
+    };
+    return Promise.resolve(new MediaKeySystemAccess(keySystem, granted));
+  }
+  return Promise.reject(new DOMException('Unsupported key system or configuration.', 'NotSupportedError'));
+};
+
 function _recorderTypeSupported(type) {
   if (type === '') return true;
   if (typeof type !== 'string') return false;
@@ -20069,8 +20810,28 @@ if (typeof PointerEvent === 'undefined') {
   };
 }
 
+class PublicKeyCredential {
+  static isUserVerifyingPlatformAuthenticatorAvailable() { return Promise.resolve(true); }
+  static isConditionalMediationAvailable() { return Promise.resolve(false); }
+  static getClientCapabilities() {
+    return Promise.resolve({
+      conditionalCreate: false, conditionalGet: false, hybridTransport: true,
+      passkeyPlatformAuthenticator: true, relatedOrigins: false,
+      signalAllAcceptedCredentials: true, signalCurrentUserDetails: true,
+      signalUnknownCredential: true, userVerifyingPlatformAuthenticator: true,
+    });
+  }
+}
+Object.defineProperty(PublicKeyCredential.prototype, Symbol.toStringTag, { value: 'PublicKeyCredential', configurable: true });
+_markNative(PublicKeyCredential);
+globalThis.PublicKeyCredential = PublicKeyCredential;
 if (typeof navigator.credentials === 'undefined') {
-  navigator.credentials = { get(){return Promise.resolve(null);}, create(){return Promise.resolve(null);}, store(){return Promise.resolve();}, preventSilentAccess(){return Promise.resolve();} };
+  navigator.credentials = {
+    get() { return Promise.reject(new DOMException('The operation either timed out or was not allowed.', 'NotAllowedError')); },
+    create() { return Promise.reject(new DOMException('The operation either timed out or was not allowed.', 'NotAllowedError')); },
+    store() { return Promise.resolve(); },
+    preventSilentAccess() { return Promise.resolve(); },
+  };
 }
 
 navigator.mediaCapabilities = {
@@ -20078,7 +20839,23 @@ navigator.mediaCapabilities = {
     var supported = true;
     if (cfg && cfg.video && cfg.video.contentType) supported = supported && _mseTypeSupported(cfg.video.contentType);
     if (cfg && cfg.audio && cfg.audio.contentType) supported = supported && _mseTypeSupported(cfg.audio.contentType);
-    return Promise.resolve({ supported: supported, smooth: supported, powerEfficient: supported, keySystemAccess: null, configuration: cfg });
+    var result = { supported: supported, smooth: supported, powerEfficient: supported, keySystemAccess: null, configuration: cfg };
+    if (cfg && cfg.keySystemConfiguration && cfg.keySystemConfiguration.keySystem) {
+      var ksCfg = cfg.keySystemConfiguration;
+      return globalThis.__obscura_requestMediaKeySystemAccess(ksCfg.keySystem, [{
+        initDataTypes: ksCfg.initDataType ? [ksCfg.initDataType] : ['cenc'],
+        videoCapabilities: cfg.video ? [{ contentType: cfg.video.contentType, robustness: ksCfg.videoRobustness || '' }] : [],
+        audioCapabilities: cfg.audio ? [{ contentType: cfg.audio.contentType, robustness: ksCfg.audioRobustness || '' }] : [],
+        sessionTypes: [ksCfg.sessionType || 'temporary'],
+      }]).then(function(access) {
+        result.keySystemAccess = access;
+        return result;
+      }, function() {
+        result.supported = false; result.smooth = false; result.powerEfficient = false;
+        return result;
+      });
+    }
+    return Promise.resolve(result);
   },
   encodingInfo(cfg) {
     var supported = true;
@@ -20102,6 +20879,25 @@ navigator.keyboard = {
 };
 navigator.gpu = { requestAdapter() { return Promise.resolve(null); } };
 navigator.wakeLock = { request() { return Promise.reject(new DOMException('Not allowed', 'NotAllowedError')); } };
+globalThis.getScreenDetails = _markNative(function getScreenDetails() {
+  var scr = globalThis.screen || {};
+  var detail = {
+    width: scr.width || 1920, height: scr.height || 1080,
+    availWidth: scr.availWidth || scr.width || 1920,
+    availHeight: scr.availHeight || scr.height || 1080,
+    colorDepth: scr.colorDepth || 24, pixelDepth: scr.pixelDepth || 24,
+    left: 0, top: 0, availLeft: 0, availTop: 0,
+    isPrimary: true, isInternal: true, isExtended: false,
+    devicePixelRatio: globalThis.devicePixelRatio || 1, label: '',
+    orientation: scr.orientation || { type: 'landscape-primary', angle: 0 },
+    addEventListener() {}, removeEventListener() {}, onchange: null,
+  };
+  return Promise.resolve({
+    currentScreen: detail, screens: [detail],
+    oncurrentscreenchange: null, onscreenschange: null,
+    addEventListener() {}, removeEventListener() {},
+  });
+});
 
 globalThis.opener = null;
 
@@ -20494,10 +21290,12 @@ URL.createObjectURL = function(blob) {
   // Only a real Blob/File (or obscura's Blob, which carries _bytes) is valid;
   // Chrome throws for anything else. Duck-typing on `.text()` used to accept
   // Response and other unrelated objects.
+  const isMediaSource = blob != null && typeof blob === 'object' &&
+    typeof globalThis.MediaSource === 'function' && blob instanceof globalThis.MediaSource;
   const isBlob = blob != null && typeof blob === 'object' &&
     (blob._bytes !== undefined ||
      (typeof Blob === 'function' && blob instanceof Blob));
-  if (!isBlob) {
+  if (!isBlob && !isMediaSource) {
     throw new TypeError("Failed to execute 'createObjectURL' on 'URL': parameter 1 is not of type 'Blob'.");
   }
   {
@@ -20513,6 +21311,12 @@ URL.createObjectURL = function(blob) {
           return (c === 'x' ? r : (r & 0x3) | 0x8).toString(16);
         });
     const id = 'blob:' + origin + '/' + uuid;
+    if (isMediaSource) {
+      if (typeof globalThis.__obscura_registerMediaSource === 'function') {
+        globalThis.__obscura_registerMediaSource(id, blob);
+      }
+      return id;
+    }
     // Store synchronously so a Worker built from the blob URL in the same
     // tick sees its source. Blob-URL Worker construction is synchronous in
     // real browsers; the previous async blob.text().then() store raced the
