@@ -250,6 +250,21 @@ pub enum PendingNavigationOutcome {
     SameDocument,
 }
 
+/// Owned handles a parser-script fetch needs, cloned so fetch futures do
+/// not borrow the Page while the scheduler mutates it between completions.
+#[derive(Clone)]
+struct ScriptInterceptContext {
+    http_client: Arc<ObscuraHttpClient>,
+    intercept_tx:
+        Option<tokio::sync::mpsc::UnboundedSender<obscura_js::ops::InterceptedRequest>>,
+    page_id: String,
+    context: Arc<BrowserContext>,
+    callbacks: Arc<CallbackRegistry>,
+    #[cfg(feature = "stealth")]
+    stealth_client: Option<Arc<StealthHttpClient>>,
+    page_url: Option<Url>,
+}
+
 pub struct Page {
     pub id: String,
     pub frame_id: String,
@@ -1896,6 +1911,21 @@ impl Page {
         Ok(Some(response))
     }
 
+    fn script_intercept_context(&self) -> ScriptInterceptContext {
+        ScriptInterceptContext {
+            http_client: self.http_client.clone(),
+            intercept_tx: self.intercept_tx.clone(),
+            page_id: self.id.clone(),
+            context: self.context.clone(),
+            callbacks: self.callbacks.clone(),
+            #[cfg(feature = "stealth")]
+            stealth_client: self.stealth_client.clone(),
+            page_url: self.url.clone(),
+        }
+    }
+}
+
+impl ScriptInterceptContext {
     async fn fetch_intercepted_script(
         &self, url: &Url, initiator: &Url, request_id: &str,
     ) -> Result<(String, Response), ObscuraNetError> {
@@ -1903,7 +1933,7 @@ impl Page {
         let headers = self.http_client.extra_headers.read().await.clone();
         let (resolver, resolution) = tokio::sync::oneshot::channel();
         let tx = self.intercept_tx.as_ref().ok_or_else(|| ObscuraNetError::Network("net::ERR_ABORTED".into()))?;
-        tx.send(InterceptedRequest { request_id: request_id.into(), page_id: self.id.clone(),
+        tx.send(InterceptedRequest { request_id: request_id.into(), page_id: self.page_id.clone(),
             url: url.to_string(), method: "GET".into(), headers: headers.clone(),
             resource_type: "Script".into(), resolver })
             .map_err(|_| ObscuraNetError::Network("net::ERR_ABORTED".into()))?;
@@ -1940,7 +1970,7 @@ impl Page {
                 let target = rewrite.as_deref().map(Url::parse).transpose()
                     .map_err(|error| ObscuraNetError::Network(error.to_string()))?
                     .unwrap_or_else(|| url.clone());
-                if !subresource_allowed(self.url.as_ref(), target.as_str()) {
+                if !subresource_allowed(self.page_url.as_ref(), target.as_str()) {
                     return Err(ObscuraNetError::Network("Blocked script URL scheme".into()));
                 }
                 let method = method.unwrap_or_else(|| "GET".into());
@@ -1965,7 +1995,9 @@ impl Page {
             Err(_) => Err(ObscuraNetError::Network("net::ERR_ABORTED".into())),
         }
     }
+}
 
+impl Page {
     async fn fetch_navigation_from_document(
         &self, url: &Url, method: &str, body: Option<Vec<u8>>,
         headers: Option<std::collections::HashMap<String, String>>, initiator: Option<&Url>,
@@ -2448,6 +2480,63 @@ impl Page {
         .await
     }
 
+    /// Ingest one completed classic-script fetch into the fetched map.
+    /// Returns the script index that arrived, executable or not, so the
+    /// scheduler can wake the ordered queue / async set waiting on it.
+    fn ingest_script_fetch(
+        &mut self,
+        result: Option<(
+            usize,
+            String,
+            Result<(Option<String>, Response), ObscuraNetError>,
+            Option<String>,
+        )>,
+        fetched: &mut std::collections::HashMap<
+            usize,
+            (String, String, obscura_net::Response, bool),
+        >,
+    ) -> Option<usize> {
+        let (idx, url, result, intercepted_id) = result?;
+        let intercepted = intercepted_id.is_some();
+        if let Some(id) = intercepted_id {
+            let timestamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+            let (method, status, response_headers, body_size, error_text) = match &result {
+                Ok((method, response)) => {
+                    self.store_response_body(id.clone(), &response.body, false);
+                    (method.clone().unwrap_or_else(|| "GET".into()), response.status,
+                        response.headers.clone(), response.body.len(), None)
+                }
+                Err(error) => ("GET".into(), 0, Default::default(), 0, Some(error.to_string())),
+            };
+            self.network_events.push(NetworkEvent { request_id: id, intercepted: true,
+                url: url.clone(), method, resource_type: "Script".into(), status,
+                headers: Default::default(), response_headers: Arc::new(response_headers),
+                body_size, timestamp, error_text });
+        }
+        let (_, resp) = match result {
+            Ok(response) => response,
+            Err(error) => {
+                tracing::warn!("Failed to fetch script {}: {}", url, error);
+                return Some(idx);
+            }
+        };
+        if !script_response_is_executable(resp.status) {
+            if !intercepted {
+                self.record_network_event_with_body(
+                    &url, "GET", "Script", resp.status, &resp.headers, &resp.body, false,
+                );
+            }
+            tracing::warn!("Refusing to execute script {} after HTTP {}", url, resp.status);
+            return Some(idx);
+        }
+        // Script bodies: only the HTTP Content-Type charset matters
+        // (no in-band meta-charset for JS).
+        let code = obscura_net::decode_non_html(&resp.body, resp.content_type());
+        fetched.insert(idx, (url, code, resp, intercepted));
+        Some(idx)
+    }
+
     async fn execute_scripts_with_module_budget(&mut self, module_budget_override: Option<u64>, navigation_deadline: Option<tokio::time::Instant>) {
         let scripts_started = std::time::Instant::now();
         tracing::info!(
@@ -2674,7 +2763,9 @@ impl Page {
             .url
             .clone()
             .unwrap_or_else(|| Url::parse("about:blank").unwrap());
-        let page = &*self;
+        let intercept_ctx = self.script_intercept_context();
+        let intercept_enabled = self.intercept_enabled;
+        let intercept_patterns = self.intercept_block_patterns.clone();
         let fetch_futures: Vec<_> = fetch_tasks
             .iter()
             .map(|(idx, url)| {
@@ -2682,23 +2773,25 @@ impl Page {
                 #[cfg(feature = "stealth")]
                 let stealth_client = stealth_client.clone();
                 let cbs = page_callbacks.clone();
+                let intercept_ctx = intercept_ctx.clone();
+                let intercept_patterns = intercept_patterns.clone();
                 let initiator = script_initiator.clone();
                 let url = url.clone();
                 let idx = *idx;
                 async move {
                     let parsed =
                         Url::parse(&url).unwrap_or_else(|_| Url::parse("about:blank").unwrap());
-                    if page.intercept_enabled && page.intercept_tx.is_some()
+                    if intercept_enabled && intercept_ctx.intercept_tx.is_some()
                         && matches!(parsed.scheme(), "http" | "https")
-                        && (page.intercept_block_patterns.is_empty()
-                            || page.intercept_block_patterns.iter()
+                        && (intercept_patterns.is_empty()
+                            || intercept_patterns.iter()
                                 .any(|pattern| url_matches_cdp_pattern(pattern, &url)))
                     {
                         static NEXT_PARSER_REQUEST: std::sync::atomic::AtomicU64 =
                             std::sync::atomic::AtomicU64::new(1);
                         let id = format!("parser-{}", NEXT_PARSER_REQUEST.fetch_add(1,
                             std::sync::atomic::Ordering::Relaxed));
-                        let result = page.fetch_intercepted_script(&parsed, &initiator, &id).await
+                        let result = intercept_ctx.fetch_intercepted_script(&parsed, &initiator, &id).await
                             .map(|(method, response)| (Some(method), response));
                         return Some((idx, url, result, Some(id)));
                     }
@@ -2757,73 +2850,23 @@ impl Page {
         // pool / ephemeral ports and triggering OS-level backpressure.
         // 16 is well above the per-host pool ceiling most browsers use
         // and matches what real Chrome does for a given origin.
-        use futures::StreamExt as _;
-        let fetch_stream = futures::stream::iter(fetch_futures).buffer_unordered(16);
-        let fetch_results = match tokio::time::timeout_at(
-            script_deadline,
-            fetch_stream.collect::<Vec<_>>(),
-        )
-        .await
-        {
-            Ok(results) => results,
-            Err(_) => {
-                tracing::warn!(
-                    "execute_scripts: fetch deadline reached, some scripts may not have loaded"
-                );
-                Vec::new()
-            }
-        };
-
+        // Async classic scripts execute on fetch completion once the
+        // ordered queue has passed them, instead of every script waiting
+        // for the slowest fetch and then running in document order. The
+        // fetch stream stays live across the scheduler below: blocking
+        // scripts wait on it, and eligible async scripts that arrive
+        // during that wait (or between ordered scripts) run immediately.
+        // Stylesheets are a superset gate today: fetch_stylesheets() is
+        // awaited before execute_scripts, so every sheet precedes every
+        // script; exact preceding-sheet-only gating needs the streaming
+        // parser and is not approximated here.
+        use futures::{FutureExt as _, StreamExt as _};
+        let mut fetch_stream =
+            Box::pin(futures::stream::iter(fetch_futures).buffer_unordered(16));
+        let mut fetch_done = fetch_tasks.is_empty();
         let mut fetched: std::collections::HashMap<usize, (String, String, obscura_net::Response, bool)> =
             std::collections::HashMap::new();
-        for result in fetch_results {
-            if let Some((idx, url, result, intercepted_id)) = result {
-                let intercepted = intercepted_id.is_some();
-                if let Some(id) = intercepted_id {
-                    let timestamp = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
-                    let (method, status, response_headers, body_size, error_text) = match &result {
-                        Ok((method, response)) => {
-                            self.store_response_body(id.clone(), &response.body, false);
-                            (method.clone().unwrap_or_else(|| "GET".into()), response.status,
-                                response.headers.clone(), response.body.len(), None)
-                        }
-                        Err(error) => ("GET".into(), 0, Default::default(), 0, Some(error.to_string())),
-                    };
-                    self.network_events.push(NetworkEvent { request_id: id, intercepted: true,
-                        url: url.clone(), method, resource_type: "Script".into(), status,
-                        headers: Default::default(), response_headers: Arc::new(response_headers),
-                        body_size, timestamp, error_text });
-                }
-                let (_, resp) = match result {
-                    Ok(response) => response,
-                    Err(error) => { tracing::warn!("Failed to fetch script {}: {}", url, error); continue; }
-                };
-                if !script_response_is_executable(resp.status) {
-                    if !intercepted {
-                    self.record_network_event_with_body(
-                        &url,
-                        "GET",
-                        "Script",
-                        resp.status,
-                        &resp.headers,
-                        &resp.body,
-                        false,
-                    );
-                    }
-                    tracing::warn!(
-                        "Refusing to execute script {} after HTTP {}",
-                        url,
-                        resp.status
-                    );
-                    continue;
-                }
-                // Script bodies: only the HTTP Content-Type charset matters
-                // (no in-band meta-charset for JS).
-                let code = obscura_net::decode_non_html(&resp.body, resp.content_type());
-                fetched.insert(idx, (url, code, resp, intercepted));
-            }
-        }
+        let mut eligible_async: Vec<usize> = Vec::new();
 
         // Spec: readyState is "loading" while parser-discovered scripts execute.
         // Scripts that check readyState === 'loading' will register DOMContentLoaded
@@ -2986,9 +3029,90 @@ impl Page {
 
         let mut post_parse = Vec::new();
 
+        // Ingest every fetch that has already completed and run eligible
+        // async scripts among them, in arrival order.
+        macro_rules! drain_ready_fetches {
+            () => {{
+                while !fetch_done {
+                    match fetch_stream.next().now_or_never() {
+                        Some(Some(result)) => {
+                            if let Some(arrived) =
+                                self.ingest_script_fetch(result, &mut fetched)
+                            {
+                                if let Some(pos) =
+                                    eligible_async.iter().position(|i| *i == arrived)
+                                {
+                                    eligible_async.remove(pos);
+                                    let fetched_script = fetched.remove(&arrived);
+                                    execute_classic(
+                                        self,
+                                        &all_scripts[arrived],
+                                        fetched_script,
+                                    );
+                                }
+                            }
+                        }
+                        Some(None) => fetch_done = true,
+                        None => break,
+                    }
+                }
+            }};
+        }
+
         // Process parser-discovered scripts in encounter order. Import maps
         // register at their exact position; module graphs start there too, but
         // evaluation of non-async modules remains post-parse.
+        // Wait for one script's fetch, running eligible async scripts
+        // that complete during the wait.
+        macro_rules! wait_for_fetch {
+            ($index:expr) => {{
+                let wait_index = $index;
+                if all_scripts[wait_index].src.is_some()
+                    && !fetched.contains_key(&wait_index)
+                    && !fetch_done
+                {
+                    loop {
+                        match tokio::time::timeout_at(script_deadline, fetch_stream.next())
+                            .await
+                        {
+                            Ok(Some(result)) => {
+                                let arrived =
+                                    self.ingest_script_fetch(result, &mut fetched);
+                                if let Some(arrived) = arrived {
+                                    if let Some(pos) = eligible_async
+                                        .iter()
+                                        .position(|i| *i == arrived)
+                                    {
+                                        eligible_async.remove(pos);
+                                        let fetched_script = fetched.remove(&arrived);
+                                        execute_classic(
+                                            self,
+                                            &all_scripts[arrived],
+                                            fetched_script,
+                                        );
+                                    }
+                                    if arrived == wait_index {
+                                        break;
+                                    }
+                                }
+                            }
+                            Ok(None) => {
+                                fetch_done = true;
+                                break;
+                            }
+                            Err(_) => {
+                                tracing::warn!(
+                                    "execute_scripts: fetch deadline reached, some scripts may not have loaded"
+                                );
+                                fetch_done = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }};
+        }
+
         for (index, script) in all_scripts.iter().enumerate() {
             if tokio::time::Instant::now() >= script_deadline {
                 tracing::warn!(
@@ -2997,6 +3121,8 @@ impl Page {
                 );
                 break;
             }
+
+            drain_ready_fetches!();
 
             match script.kind {
                 ScriptKind::ImportMap => {
@@ -3011,9 +3137,22 @@ impl Page {
                     }
                 }
                 ScriptKind::Classic => {
-                    if script.is_defer && !script.is_async && script.src.is_some() {
+                    if script.is_async && script.src.is_some() {
+                        // Async does not block the ordered queue. It becomes
+                        // eligible here; if its fetch already completed it
+                        // runs now, otherwise on completion during a later
+                        // blocking wait, between ordered scripts, or in the
+                        // post-DCL drain before load.
+                        if fetched.contains_key(&index) {
+                            let fetched_script = fetched.remove(&index);
+                            execute_classic(self, script, fetched_script);
+                        } else if !fetch_done {
+                            eligible_async.push(index);
+                        }
+                    } else if script.is_defer && !script.is_async && script.src.is_some() {
                         post_parse.push(ScheduledScript::Classic(index));
                     } else {
+                        wait_for_fetch!(index);
                         let fetched_script = fetched.remove(&index);
                         execute_classic(self, script, fetched_script);
                         if let Some(js) = &mut self.js {
@@ -3187,6 +3326,7 @@ impl Page {
             }
             match scheduled {
                 ScheduledScript::Classic(index) => {
+                    wait_for_fetch!(index);
                     let script = &all_scripts[index];
                     let fetched_script = fetched.remove(&index);
                     execute_classic(self, script, fetched_script);
@@ -3260,7 +3400,43 @@ impl Page {
             if completed.is_ok() {
                 js.record_navigation_timing("domContentLoadedEventEnd");
             }
+        }
 
+        // Async scripts do not gate DOMContentLoaded, but they do gate
+        // load: drain the still-pending eligible set on completion here.
+        while !eligible_async.is_empty()
+            && !fetch_done
+            && tokio::time::Instant::now() < script_deadline
+        {
+            match tokio::time::timeout_at(script_deadline, fetch_stream.next()).await {
+                Ok(Some(result)) => {
+                    if let Some(arrived) = self.ingest_script_fetch(result, &mut fetched) {
+                        if let Some(pos) =
+                            eligible_async.iter().position(|i| *i == arrived)
+                        {
+                            eligible_async.remove(pos);
+                            let fetched_script = fetched.remove(&arrived);
+                            execute_classic(self, &all_scripts[arrived], fetched_script);
+                        }
+                    }
+                }
+                Ok(None) => fetch_done = true,
+                Err(_) => {
+                    tracing::warn!(
+                        "execute_scripts: fetch deadline reached, some async scripts may not have loaded"
+                    );
+                    fetch_done = true;
+                }
+            }
+        }
+        for arrived in eligible_async.drain(..) {
+            if fetched.contains_key(&arrived) {
+                let fetched_script = fetched.remove(&arrived);
+                execute_classic(self, &all_scripts[arrived], fetched_script);
+            }
+        }
+
+        if let Some(js) = &mut self.js {
             let load_blockers_finished =
                 Self::drive_load_delaying_scripts(js, script_deadline).await;
             if !load_blockers_finished {
@@ -7747,6 +7923,71 @@ mod tests {
                 .unwrap(),
             serde_json::json!(32.0),
             "Fetch.enable patterns pause matching requests; they are not blocked URLs",
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn async_scripts_execute_on_completion_not_document_order() {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                std::thread::spawn(move || {
+                    let mut request = [0u8; 2048];
+                    let length = stream.read(&mut request).unwrap_or(0);
+                    let request_text = String::from_utf8_lossy(&request[..length]);
+                    let path = request_text
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_ascii_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (content_type, body) = match path {
+                        "/async.html" => (
+                            "text/html",
+                            "<!doctype html><html><body>                             <script>globalThis.__order=[];                             document.addEventListener('DOMContentLoaded',function(){__order.push('dcl')});</script>                             <script async src='/async.js'></script>                             <script>__order.push('inline')</script>                             <script src='/block.js'></script>                             </body></html>"
+                                .to_string(),
+                        ),
+                        "/async.js" => {
+                            std::thread::sleep(std::time::Duration::from_millis(150));
+                            ("application/javascript", "__order.push('async')".to_string())
+                        }
+                        "/block.js" => {
+                            std::thread::sleep(std::time::Duration::from_millis(500));
+                            ("application/javascript", "__order.push('block')".to_string())
+                        }
+                        _ => ("text/plain", "not found".to_string()),
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len(),
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                });
+            }
+        });
+        let context = std::sync::Arc::new(crate::BrowserContext::with_storage_and_network(
+            "async-script-order".to_string(),
+            None,
+            false,
+            None,
+            None,
+            true,
+        ));
+        let mut page = super::Page::new("async-script-order".to_string(), context);
+        page.navigate(&format!("http://{address}/async.html"))
+            .await
+            .unwrap();
+        assert_eq!(
+            page.js
+                .as_mut()
+                .unwrap()
+                .evaluate("globalThis.__order")
+                .unwrap(),
+            serde_json::json!(["inline", "async", "block", "dcl"]),
+            "async runs on completion during the blocking wait, inline is not gated on it",
         );
     }
 
