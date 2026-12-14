@@ -1946,9 +1946,8 @@ impl ObscuraJsRuntime {
                  globalThis.__obscura_viewport_h={height};\
                  globalThis.innerWidth={width};globalThis.innerHeight={height};\
                  globalThis.__obscura_recompute_media_queries();\
-                 if(globalThis.visualViewport){{\
-                   globalThis.visualViewport.width={width};\
-                   globalThis.visualViewport.height={height};\
+                 if(typeof globalThis.__obscura_visualViewportNotify==='function'){{\
+                   globalThis.__obscura_visualViewportNotify('resize');\
                  }}\
                  if(typeof globalThis.__obscura_recompute_intersections==='function'){{\
                    globalThis.__obscura_recompute_intersections();\
@@ -11944,6 +11943,32 @@ mod tests {
         assert_eq!(
             result,
             serde_json::json!([1024, 768, 1024, 768, true, true])
+        );
+    }
+
+    #[test]
+    fn window_geometry_is_coherent_with_identity_screen() {
+        let mut rt = ObscuraJsRuntime::new();
+        rt.set_identity(&obscura_identity::IDENTITIES[2]);
+        rt.set_dom(parse_html("<p>Geometry</p>"));
+        rt.set_viewport(1280.0, 720.0);
+        rt.run_page_init();
+        // Identity screen 2560x1440, avail 2560x1392; windowed outer
+        // 1280x805 centered in the available area.
+        assert_eq!(
+            rt.evaluate(
+                "[screenX, screenY, screenLeft, screenTop, outerWidth, outerHeight, \
+                  visualViewport.width, visualViewport.height, visualViewport.scale, \
+                  visualViewport.pageLeft, visualViewport.pageTop, screen.isExtended]"
+            )
+            .unwrap(),
+            serde_json::json!([640, 293, 640, 293, 1280, 805, 1280, 720, 1, 0, 0, false])
+        );
+        rt.set_viewport(1024.0, 768.0);
+        assert_eq!(
+            rt.evaluate("[innerWidth, visualViewport.width, visualViewport.height]")
+                .unwrap(),
+            serde_json::json!([1024, 1024, 768])
         );
     }
 

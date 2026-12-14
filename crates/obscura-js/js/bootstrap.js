@@ -23377,7 +23377,35 @@ globalThis.__obscura_init = (function(skipFrames) {
   const vh = Number.isFinite(globalThis.__obscura_viewport_h) && globalThis.__obscura_viewport_h > 0
     ? globalThis.__obscura_viewport_h : sh - 80;
   _applyScreenSize(sw, sh, !!globalThis.__obscura_screen_emulated);
-  globalThis.visualViewport = { width:vw, height:vh, offsetLeft:0, offsetTop:0, scale:1, addEventListener(){}, removeEventListener(){} };
+  // visualViewport is a live view of the layout viewport in Chrome, not a
+  // snapshot: width/height track inner size, pageLeft/pageTop track scroll.
+  var _vvListeners = { resize: [], scroll: [] };
+  globalThis.visualViewport = {
+    get width() { return globalThis.innerWidth; },
+    get height() { return globalThis.innerHeight; },
+    get offsetLeft() { return 0; },
+    get offsetTop() { return 0; },
+    get pageLeft() { return globalThis.scrollX || 0; },
+    get pageTop() { return globalThis.scrollY || 0; },
+    get scale() { return 1; },
+    onresize: null, onscroll: null,
+    addEventListener(type, fn) {
+      if (_vvListeners[type] && typeof fn === 'function') _vvListeners[type].push(fn);
+    },
+    removeEventListener(type, fn) {
+      if (_vvListeners[type]) _vvListeners[type] = _vvListeners[type].filter(function(f) { return f !== fn; });
+    },
+    dispatchEvent(event) { _demoteAuthorEvent(event); return true; },
+  };
+  globalThis.__obscura_visualViewportNotify = function(type) {
+    var evt = new Event(type);
+    var handler = globalThis.visualViewport['on' + type];
+    if (typeof handler === 'function') { try { handler.call(globalThis.visualViewport, evt); } catch (e) {} }
+    var listeners = _vvListeners[type] || [];
+    for (var i = 0; i < listeners.length; i++) {
+      try { listeners[i].call(globalThis.visualViewport, evt); } catch (e) {}
+    }
+  };
   // Screen dimensions do not determine the output device scale. The
   // devicePixelRatio getter is native (installed by the runtime) and reads
   // __obscura_dpr only as its no-identity fallback.
@@ -23393,6 +23421,29 @@ globalThis.__obscura_init = (function(skipFrames) {
     configurable: true, enumerable: true,
     get() { const avail = globalThis.screen ? globalThis.screen.availHeight : sh - 40; return Math.min(globalThis.innerHeight + 85, avail); },
   });
+  // A windowed (non-maximized) Chrome window sits inside the available
+  // screen area; report a centered position coherent with outer size and
+  // avail geometry instead of a pinned 0,0 corner.
+  const _windowLeft = () => {
+    const avail = globalThis.screen ? globalThis.screen.availWidth : sw;
+    const left = globalThis.screen ? (globalThis.screen.availLeft || 0) : 0;
+    return left + Math.max(0, Math.floor((avail - globalThis.outerWidth) / 2));
+  };
+  const _windowTop = () => {
+    const avail = globalThis.screen ? globalThis.screen.availHeight : sh - 40;
+    const top = globalThis.screen ? (globalThis.screen.availTop || 0) : 0;
+    return top + Math.max(0, Math.floor((avail - globalThis.outerHeight) / 2));
+  };
+  for (const name of ['screenX', 'screenLeft']) {
+    Object.defineProperty(globalThis, name, {
+      configurable: true, enumerable: true, get: _windowLeft,
+    });
+  }
+  for (const name of ['screenY', 'screenTop']) {
+    Object.defineProperty(globalThis, name, {
+      configurable: true, enumerable: true, get: _windowTop,
+    });
+  }
 
   // Identity values set by the runtime win; the randomized pools are only a
   // fallback for runtimes with no identity applied. Per-trait randomization

@@ -258,9 +258,8 @@ impl FrameRealm {
             parent,
             &format!(
                 "globalThis.innerWidth={width};globalThis.innerHeight={height};\
-                 if(globalThis.visualViewport){{\
-                   globalThis.visualViewport.width={width};\
-                   globalThis.visualViewport.height={height};\
+                 if(typeof globalThis.__obscura_visualViewportNotify==='function'){{\
+                   globalThis.__obscura_visualViewportNotify('resize');\
                  }}"
             ),
         )
