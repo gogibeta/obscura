@@ -34,6 +34,7 @@ pub static PROFILES: &[BrowserProfile] = &[
     profile(&IDENTITIES[6]),
     profile(&IDENTITIES[7]),
     profile(&IDENTITIES[8]),
+    profile(&IDENTITIES[9]),
 ];
 
 /// The default stealth identity is Chrome 145 on Windows; its TLS
@@ -224,13 +225,23 @@ pub fn select_identity(stealth: bool) -> &'static Identity {
     } else {
         None
     };
-    resolve_identity_with_stealth_pin(
+    let identity = resolve_identity_with_stealth_pin(
         stealth,
         pinned,
         stealth_pinned,
         rotate_candidate,
         &effective_timezone(),
-    )
+    );
+    if stealth && !identity.tls_cohort_coherent() {
+        tracing::warn!(
+            "stealth identity {} claims Chrome {} on a Chrome {} TLS transport; \
+             the ClientHello cohort (pre-152, no trust_anchors) contradicts \
+             the UA. Diagnostic A/B arm only; the default 145 and the 148 \
+             preset are cohort-coherent.",
+            identity.id, identity.chrome_major, identity.tls_chrome_major
+        );
+    }
+    identity
 }
 
 pub fn select_profile() -> &'static BrowserProfile {
@@ -303,6 +314,8 @@ mod tests {
         assert_eq!(parse_stealth_identity("win-chrome156-nvidia"), Some(8));
         assert_eq!(parse_stealth_identity("156"), Some(8));
         assert_eq!(parse_stealth_identity("145"), Some(2));
+        assert_eq!(parse_stealth_identity("148"), Some(9));
+        assert_eq!(parse_stealth_identity("win-chrome148-nvidia"), Some(9));
         assert_eq!(parse_stealth_identity("nonsense"), None);
         assert_eq!(parse_stealth_identity(""), None);
         let identity = resolve_identity_with_stealth_pin(

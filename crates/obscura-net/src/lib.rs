@@ -11,7 +11,8 @@ pub mod blocklist;
 pub mod wreq_client;
 
 pub use client::{
-    env_allows_private_network, is_forbidden_ip, priority_for_resource_type, request_referrer,
+    canonical_header_rank, env_allows_private_network, is_forbidden_ip, priority_for_resource_type,
+    request_referrer, sort_header_pairs, sorted_header_entries,
     CallbackRegistry, ObscuraHttpClient, ObscuraNetError, RequestCallback, RequestCredentials,
     RequestHop, RequestInfo, RequestMode, ResourceRequest, ResourceType, Response, ResponseCallback,
     SsrfGuardResolver,

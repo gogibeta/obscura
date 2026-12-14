@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use url::Url;
 
@@ -9,6 +10,19 @@ const DEFAULT_SAME_SITE: &str = "Lax";
 const MAX_COOKIES_TOTAL: usize = 3000;
 const MAX_COOKIES_PER_DOMAIN: usize = 180;
 const MAX_COOKIE_BYTES: usize = 4096;
+
+/// Canonical Cookie-header order (RFC 6265 5.4, Chrome): longer paths
+/// first, then earlier creation first. Deterministic tie-breaks keep
+/// legacy seq=0 entries stable instead of HashMap-random.
+fn sort_cookie_entries(entries: &mut Vec<&CookieEntry>) {
+    entries.sort_by(|a, b| {
+        b.path.len().cmp(&a.path.len())
+            .then_with(|| a.seq.cmp(&b.seq))
+            .then_with(|| a.domain.cmp(&b.domain))
+            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+}
 
 /// Evict expired first, then oldest-expiring, until caps hold.
 fn enforce_caps(jar: &mut HashMap<String, HashMap<(String, String), CookieEntry>>) {
@@ -21,7 +35,7 @@ fn enforce_caps(jar: &mut HashMap<String, HashMap<(String, String), CookieEntry>
         while domain_cookies.len() > MAX_COOKIES_PER_DOMAIN {
             let victim = domain_cookies
                 .iter()
-                .min_by_key(|(_, e)| e.expires.unwrap_or(u64::MAX))
+                .min_by_key(|(_, e)| (e.expires.unwrap_or(u64::MAX), e.seq))
                 .map(|(k, _)| k.clone());
             match victim {
                 Some(k) => {
@@ -80,6 +94,12 @@ pub struct CookieJar {
     /// carries name+path so same-name cookies on different paths coexist
     /// instead of clobbering each other.
     cookies: RwLock<HashMap<String, HashMap<(String, String), CookieEntry>>>,
+    /// Monotonic creation sequence. The jar maps are HashMaps, so without
+    /// a recorded creation order the Cookie header order would be the
+    /// maps' randomized iteration order, changing run to run. Chrome
+    /// sends longer paths first, then earlier creation first (RFC 6265
+    /// 5.4); `seq` is that creation order.
+    next_seq: AtomicU64,
 }
 
 /// The site relationship used when deciding whether a cookie may be sent.
@@ -105,6 +125,11 @@ struct CookieEntry {
     http_only: bool,
     expires: Option<u64>,
     same_site: String,
+    /// Creation sequence within the jar (see CookieJar::next_seq).
+    /// Preserved when a cookie is replaced, per RFC 6265 5.3. Old
+    /// persisted files default to 0 and tie-break deterministically.
+    #[serde(default)]
+    seq: u64,
 }
 
 impl CookieJar {
@@ -123,7 +148,28 @@ impl CookieJar {
     pub fn new() -> Self {
         CookieJar {
             cookies: RwLock::new(HashMap::new()),
+            next_seq: AtomicU64::new(1),
         }
+    }
+
+    fn alloc_seq(&self) -> u64 {
+        self.next_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Insert preserving the replaced cookie's creation sequence.
+    fn insert_entry(
+        &self,
+        jar: &mut HashMap<String, HashMap<(String, String), CookieEntry>>,
+        mut entry: CookieEntry,
+    ) {
+        let domain_cookies = jar.entry(entry.domain.clone()).or_default();
+        let key = (entry.name.clone(), entry.path.clone());
+        entry.seq = match domain_cookies.get(&key) {
+            Some(old) if old.seq != 0 => old.seq,
+            _ if entry.seq != 0 => entry.seq,
+            _ => self.alloc_seq(),
+        };
+        domain_cookies.insert(key, entry);
     }
 
     pub fn set_cookie(&self, set_cookie_str: &str, url: &Url) {
@@ -238,12 +284,13 @@ impl CookieJar {
             http_only,
             expires,
             same_site,
+            seq: 0,
         };
 
         if name.len() + entry.value.len() > MAX_COOKIE_BYTES {
             return;
         }
-        cookies.entry(domain).or_default().insert((name, path), entry);
+        self.insert_entry(&mut cookies, entry);
         enforce_caps(&mut cookies);
     }
 
@@ -268,7 +315,7 @@ impl CookieJar {
         if cookies.is_empty() {
             return String::new();
         }
-        let mut matching: Vec<String> = Vec::new();
+        let mut matching: Vec<&CookieEntry> = Vec::new();
 
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -307,11 +354,11 @@ impl CookieJar {
                 if !path_matches(path, &entry.path) {
                     continue;
                 }
-                matching.push(format!("{}={}", entry.name, entry.value));
+                matching.push(entry);
             }
         }
-
-        matching.join("; ")
+        sort_cookie_entries(&mut matching);
+        matching.iter().map(|e| format!("{}={}", e.name, e.value)).collect::<Vec<_>>().join("; ")
     }
 
     pub fn get_all_cookies(&self) -> Vec<CookieInfo> {
@@ -338,6 +385,12 @@ impl CookieJar {
                 });
             }
         }
+        result.sort_by(|a, b| {
+            a.domain.cmp(&b.domain)
+                .then_with(|| b.path.len().cmp(&a.path.len()))
+                .then_with(|| a.path.cmp(&b.path))
+                .then_with(|| a.name.cmp(&b.name))
+        });
         result
     }
 
@@ -362,7 +415,9 @@ impl CookieJar {
             return;
         }
         let snapshot = source.read_jar().clone();
+        let max_seq = snapshot.values().flat_map(|d| d.values()).map(|e| e.seq).max().unwrap_or(0);
         *self.write_jar() = snapshot;
+        self.next_seq.store(max_seq + 1, Ordering::Relaxed);
     }
 
     fn set_cookies_from_import(&self, cookies: impl IntoIterator<Item = (CookieInfo, bool)>) {
@@ -416,8 +471,9 @@ impl CookieJar {
                 http_only: cookie.http_only,
                 expires,
                 same_site,
+                seq: 0,
             };
-            jar.entry(domain).or_default().insert((cookie.name, cookie.path), entry);
+            self.insert_entry(&mut jar, entry);
         }
         enforce_caps(&mut jar);
     }
@@ -433,7 +489,7 @@ impl CookieJar {
             .unwrap_or_default()
             .as_secs();
 
-        let mut matching: Vec<String> = Vec::new();
+        let mut matching: Vec<&CookieEntry> = Vec::new();
 
         for (domain, domain_cookies) in cookies.iter() {
             if !domain_matches(host, domain) {
@@ -457,11 +513,11 @@ impl CookieJar {
                 if !path_matches(path, &entry.path) {
                     continue;
                 }
-                matching.push(format!("{}={}", entry.name, entry.value));
+                matching.push(entry);
             }
         }
-
-        matching.join("; ")
+        sort_cookie_entries(&mut matching);
+        matching.iter().map(|e| format!("{}={}", e.name, e.value)).collect::<Vec<_>>().join("; ")
     }
 
     pub fn set_cookie_from_js(&self, cookie_str: &str, url: &Url) {
@@ -577,18 +633,19 @@ impl CookieJar {
             http_only: false,
             expires,
             same_site,
+            seq: 0,
         };
 
-        let domain_cookies = cookies.entry(domain).or_default();
         // RFC 6265 §5.3: a non-HTTP API (document.cookie) must not overwrite an
         // existing HttpOnly cookie set by the server.
-        if domain_cookies
-            .get(&(name.clone(), path.clone()))
+        if cookies
+            .get(&domain)
+            .and_then(|domain_cookies| domain_cookies.get(&(name.clone(), path.clone())))
             .is_some_and(|e| e.http_only)
         {
             return;
         }
-        domain_cookies.insert((name, path), entry);
+        self.insert_entry(&mut cookies, entry);
         enforce_caps(&mut cookies);
     }
 
@@ -634,8 +691,9 @@ impl CookieJar {
             .as_secs();
 
         let mut all: Vec<PersistedCookie> = Vec::new();
-        for domain_cookies in cookies.values() {
-            for entry in domain_cookies.values() {
+        let mut entries: Vec<&CookieEntry> = cookies.values().flat_map(|d| d.values()).collect();
+        entries.sort_by_key(|e| e.seq);
+        for entry in entries {
                 if let Some(exp) = entry.expires {
                     if exp <= now {
                         continue;
@@ -653,8 +711,8 @@ impl CookieJar {
                         expires: entry.expires.map(|e| e as i64),
                     },
                     host_only: Some(entry.host_only),
+                    seq: entry.seq,
                 });
-            }
         }
 
         let json = serde_json::to_string_pretty(&all).map_err(|e| {
@@ -687,8 +745,9 @@ impl CookieJar {
             return Ok(0);
         }
         let data = std::fs::read_to_string(path)?;
-        let cookies: Vec<PersistedCookie> = serde_json::from_str(&data)
+        let mut cookies: Vec<PersistedCookie> = serde_json::from_str(&data)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        cookies.sort_by_key(|persisted| persisted.seq);
         let count = cookies.len();
         self.set_cookies_from_import(
             cookies
@@ -744,7 +803,12 @@ struct PersistedCookie {
     /// distinction explicitly.
     #[serde(default, rename = "hostOnly", skip_serializing_if = "Option::is_none")]
     host_only: Option<bool>,
+    /// Creation sequence, so Cookie-header order survives a restart.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    seq: u64,
 }
+
+fn is_zero_u64(value: &u64) -> bool { *value == 0 }
 
 pub(crate) fn parse_http_date(s: &str) -> Result<u64, ()> {
     let months = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
@@ -976,6 +1040,30 @@ fn host_is_ip_address(host: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cookie_header_order_is_creation_then_longer_path() {
+        let jar = CookieJar::new();
+        let url = Url::parse("https://example.com/app/page").unwrap();
+        jar.set_cookie("SG_SS=guard; Path=/", &url);
+        jar.set_cookie("NID=nid; Path=/", &url);
+        jar.set_cookie("AEC=aec; Path=/", &url);
+        assert_eq!(jar.get_cookie_header(&url), "SG_SS=guard; NID=nid; AEC=aec");
+        // Longer path sorts first regardless of creation order.
+        jar.set_cookie("deep=1; Path=/app", &url);
+        assert_eq!(
+            jar.get_cookie_header(&url),
+            "deep=1; SG_SS=guard; NID=nid; AEC=aec"
+        );
+        // Replacement keeps the original creation position.
+        jar.set_cookie("NID=nid2; Path=/", &url);
+        assert_eq!(
+            jar.get_cookie_header(&url),
+            "deep=1; SG_SS=guard; NID=nid2; AEC=aec"
+        );
+        // JS-visible order matches the wire order.
+        assert_eq!(jar.get_js_visible_cookies(&url), jar.get_cookie_header(&url));
+    }
 
     #[test]
     fn test_set_and_get_cookie() {

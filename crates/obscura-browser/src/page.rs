@@ -173,6 +173,32 @@ fn navigation_referrer(source: &Url, target: &Url) -> String {
     origin
 }
 
+/// Transport metadata for CDP Network events, captured per hop.
+#[derive(Debug, Clone, Default)]
+pub struct NetworkMeta {
+    pub protocol: Option<String>,
+    pub remote_ip: Option<String>,
+    pub remote_port: Option<u16>,
+    pub start_wall: f64,
+    pub response_start_ms: f64,
+    pub end_ms: f64,
+    pub initiator_url: Option<String>,
+}
+
+impl From<&obscura_net::RequestHop> for NetworkMeta {
+    fn from(hop: &obscura_net::RequestHop) -> Self {
+        Self {
+            protocol: hop.protocol.clone(),
+            remote_ip: hop.remote_ip.clone(),
+            remote_port: hop.remote_port,
+            start_wall: hop.start_wall,
+            response_start_ms: hop.response_start_ms,
+            end_ms: hop.end_ms,
+            initiator_url: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct NetworkEvent {
     pub request_id: String,
@@ -191,6 +217,10 @@ pub struct NetworkEvent {
     /// (url, status, response headers). CDP reports it as the
     /// `redirectResponse` of this request's requestWillBeSent.
     pub redirect_response: Option<(String, u16, Arc<std::collections::HashMap<String, String>>)>,
+    /// Ordered request header lines as sent (wire order). `headers` is
+    /// the map view kept for existing consumers.
+    pub request_header_lines: Vec<(String, String)>,
+    pub meta: NetworkMeta,
 }
 
 #[derive(Debug, Clone)]
@@ -287,6 +317,12 @@ pub struct Page {
     /// declaration order, so the frames must go first.
     pub frames: Vec<FrameRealm>,
     pub js: Option<ObscuraJsRuntime>,
+    /// Pre-constructed spare runtime (pool of one), built at page
+    /// creation and refilled after each navigation so isolate
+    /// construction overlaps idle/fetch time instead of sitting on the
+    /// document-start path. Never exposed to author code before
+    /// adoption in init_js. OBSCURA_SPARE_RUNTIME=0 disables.
+    spare_js: Option<ObscuraJsRuntime>,
     pub lifecycle: LifecycleState,
     pub http_client: Arc<ObscuraHttpClient>,
     pub context: Arc<BrowserContext>,
@@ -1253,13 +1289,14 @@ impl Page {
 
         let device_scale_factor = context.identity.device_pixel_ratio_milli as f32 / 1000.0;
 
-        Page {
+        let mut page = Page {
             id,
             frame_id,
             url: None,
             dom: None,
             frames: Vec::new(),
             js: None,
+            spare_js: None,
             lifecycle: LifecycleState::Idle,
             http_client,
             context,
@@ -1311,7 +1348,9 @@ impl Page {
             prefetched_scripts: std::collections::HashMap::new(),
             #[cfg(feature = "stealth")]
             stealth_client,
-        }
+        };
+        page.refill_spare_runtime();
+        page
     }
 
     /// Set the end-to-end navigation deadline for this page. This page-scoped
@@ -2157,6 +2196,17 @@ impl Page {
             .fetch_with_callbacks(url, Some(&self.callbacks))
             .await
     }
+    fn refill_spare_runtime(&mut self) {
+        if self.spare_js.is_none()
+            && std::env::var("OBSCURA_SPARE_RUNTIME").map(|v| v != "0").unwrap_or(true)
+        {
+            self.spare_js = Some(ObscuraJsRuntime::with_base_url_and_proxy(
+                "about:blank",
+                self.context.proxy_url.clone(),
+            ));
+        }
+    }
+
     fn init_js(&mut self) {
         let init_started = std::time::Instant::now();
         self.preloads_ran = false;
@@ -2187,11 +2237,15 @@ impl Page {
         // and op_fetch_url so dynamic imports and JS fetch() honour the
         // configured upstream proxy (#139). When proxy_url is None this is
         // equivalent to with_base_url() (direct connection).
-        let mut rt = ObscuraJsRuntime::with_base_url_and_proxy(
-            &self.url_string(),
-            self.context.proxy_url.clone(),
-        );
+        let (mut rt, adopted_spare) = match self.spare_js.take() {
+            Some(rt) => (rt, true),
+            None => (ObscuraJsRuntime::with_base_url_and_proxy(
+                &self.url_string(),
+                self.context.proxy_url.clone(),
+            ), false),
+        };
         let runtime_constructed = init_started.elapsed();
+        rt.set_module_base_url(&self.url_string());
         rt.set_watchdog_scope(&self.id);
         rt.set_url(&self.url_string());
         rt.set_encoding(&self.encoding);
@@ -2330,6 +2384,7 @@ impl Page {
         // hook-install lateness. Logged for timing diffs vs Chrome.
         tracing::debug!(
             construct_ms = runtime_constructed.as_secs_f64() * 1000.0,
+            adopted_spare,
             configure_and_page_init_ms =
                 (init_started.elapsed() - runtime_constructed).as_secs_f64() * 1000.0,
             "init_js timing"
@@ -2803,7 +2858,8 @@ impl Page {
             self.network_events.push(NetworkEvent { request_id: id, intercepted: true,
                 url: url.clone(), method, resource_type: "Script".into(), status,
                 headers: Default::default(), response_headers: Arc::new(response_headers),
-                body_size, timestamp, error_text, redirect_response: None });
+                body_size, timestamp, error_text, redirect_response: None,
+                request_header_lines: Vec::new(), meta: NetworkMeta::default() });
         }
         let (_, resp) = match result {
             Ok(response) => response,
@@ -4380,6 +4436,7 @@ impl Page {
                     "globalThis.__documentReadyState__ = 'complete';",
                 );
             }
+            self.refill_spare_runtime();
             return Ok(());
         }
 
@@ -4433,6 +4490,7 @@ impl Page {
         // Record every redirect hop as its own Document event with the
         // headers actually sent, so CDP Network shows the full chain
         // (e.g. guard -> sei -> /sorry) instead of only the final hop.
+        let first_event_index = self.network_events.len();
         let request_id = if response.hops.len() > 1 {
             let mut final_id = String::new();
             let hop_count = response.hops.len();
@@ -4442,7 +4500,7 @@ impl Page {
                     let prev = &response.hops[index - 1];
                     (prev.url.to_string(), prev.status, Arc::new(prev.response_headers.clone()))
                 });
-                final_id = self.record_network_event_inner(
+                final_id = self.record_network_event_with_meta(
                     hop.url.as_str(),
                     &hop.method,
                     "Document",
@@ -4451,6 +4509,7 @@ impl Page {
                     if last { response.body.len() } else { 0 },
                     &hop.request_headers,
                     redirect_response,
+                    NetworkMeta::from(hop),
                 );
             }
             final_id
@@ -4473,7 +4532,13 @@ impl Page {
         });
 
         if was_intercepted {
-            if let Some(event) = self.network_events.last_mut() { event.intercepted = true; }
+            // The live pause was for the FIRST hop. Marking the last hop
+            // (previous behavior) duplicated the first requestWillBeSent
+            // and suppressed the final hop entirely, Cookie header and
+            // redirectResponse included.
+            if let Some(event) = self.network_events.get_mut(first_event_index) {
+                event.intercepted = true;
+            }
         }
 
         // An HTTP error status with no body at all (a bare 429/403/503 from a
@@ -4631,7 +4696,15 @@ impl Page {
         // listeners never registered, frameworks never bootstrapped,
         // page.click() handlers were no-ops. Now scripts run regardless
         // of waitUntil and DCL means "DOM parsed AND scripts executed".
+        let scripts_started = std::time::Instant::now();
         self.execute_scripts_with_module_budget(None, Some(deadline)).await;
+        let pending_navigation = self.has_pending_navigation();
+        tracing::debug!(
+            fetch_ms,
+            scripts_ms = scripts_started.elapsed().as_secs_f64() * 1000.0,
+            pending_navigation,
+            "navigate_single phase timing"
+        );
         // A terminated synchronous V8 script can return without yielding to Tokio's timeout.
         if tokio::time::Instant::now() >= deadline {
             self.lifecycle = LifecycleState::Failed;
@@ -4644,7 +4717,7 @@ impl Page {
         self.context.save_local_storage();
 
         #[cfg(feature = "render")]
-        {
+        if !pending_navigation {
             // Page scripts and their bounded post-script event-loop pass can
             // create responsive images, inline styles, and @font-face rules
             // that did not exist during the parser warmup above. Discover and
@@ -4664,18 +4737,23 @@ impl Page {
         // send `Page.navigate` with no `waitUntil`, which lands here and returns
         // on the next line, so building frames further down left every real CDP
         // client seeing a page with no frames at all.
-        self.build_document_frames().await;
+        if !pending_navigation {
+            self.build_document_frames().await;
+        }
 
         if wait_until == crate::lifecycle::WaitUntil::DomContentLoaded {
+            self.refill_spare_runtime();
             return Ok(());
         }
 
-        if let Some(js) = &mut self.js {
+        if !pending_navigation {
+          if let Some(js) = &mut self.js {
             if let Ok(new_title) = js.evaluate("document.title") {
                 if let Some(t) = new_title.as_str() {
                     self.title = t.to_string();
                 }
             }
+          }
         }
 
         self.lifecycle = LifecycleState::Loaded;
@@ -4693,6 +4771,7 @@ impl Page {
             self.wait_for_network_idle_until(threshold, deadline).await?;
         }
 
+        self.refill_spare_runtime();
         Ok(())
     }
 
@@ -5358,6 +5437,8 @@ impl Page {
                 timestamp: ev.timestamp,
                 error_text: ev.error_text,
                 redirect_response: None,
+                request_header_lines: ev.request_headers,
+                meta: NetworkMeta::default(),
             });
         }
     }
@@ -5756,6 +5837,24 @@ impl Page {
         request_headers: &[(String, String)],
         redirect_response: Option<(String, u16, Arc<std::collections::HashMap<String, String>>)>,
     ) -> String {
+        self.record_network_event_with_meta(url, method, resource_type, status,
+            response_headers, body_size, request_headers, redirect_response,
+            NetworkMeta::default())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_network_event_with_meta(
+        &mut self,
+        url: &str,
+        method: &str,
+        resource_type: &str,
+        status: u16,
+        response_headers: &std::collections::HashMap<String, String>,
+        body_size: usize,
+        request_headers: &[(String, String)],
+        redirect_response: Option<(String, u16, Arc<std::collections::HashMap<String, String>>)>,
+        meta: NetworkMeta,
+    ) -> String {
         self.network_event_counter += 1;
         let request_id = format!("{}.{}", self.id, self.network_event_counter);
         let timestamp = std::time::SystemTime::now()
@@ -5775,6 +5874,8 @@ impl Page {
             timestamp,
             error_text: None,
             redirect_response,
+            request_header_lines: request_headers.to_vec(),
+            meta,
         });
         self.record_resource_timing(url, resource_type, status, response_headers, body_size);
         request_id
@@ -7206,7 +7307,9 @@ mod tests {
             assert!(headers.contains(&format!("referer: {origin}/source?keep=1\r\n")));
             assert!(headers.contains("cookie: confirm=fixture\r\n"));
             assert!(headers.contains("content-type: application/x-www-form-urlencoded\r\n"));
-            assert!(headers.contains(if stealth { "x-native-client: stealth\r\n" } else { "x-native-client: ordinary\r\n" }));
+            // Canonical order puts the unknown extra header last, so it
+            // has no trailing CRLF inside the split header block.
+            assert!(headers.contains(if stealth { "x-native-client: stealth" } else { "x-native-client: ordinary" }), "headers: {headers}");
             assert_eq!(body, if empty { "" } else { "confirm=token%2Bvalue&same=first&same=second" });
         }
         if intercepted { assert!(requests[1].starts_with("POST /continued ")); }
@@ -13049,9 +13152,18 @@ mod tests {
         let page_url = format!("http://{address}/page");
         page.navigate(&page_url).await.unwrap();
 
-        let mut paths = (0..3)
-            .map(|_| seen_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap())
-            .collect::<Vec<_>>();
+        // Warmup loads are spawn-only; yield to the runtime instead of
+        // blocking this current-thread executor in recv_timeout, which
+        // would starve the very tasks being awaited.
+        let mut paths = Vec::new();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while paths.len() < 3 && tokio::time::Instant::now() < deadline {
+            match seen_rx.try_recv() {
+                Ok(path) => paths.push(path),
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+            }
+        }
+        assert_eq!(paths.len(), 3, "warmup paths so far {paths:?}");
         paths.sort();
         assert_eq!(
             paths,
@@ -13061,6 +13173,7 @@ mod tests {
                 "/page".to_string(),
             ]
         );
+        page.prepare_screenshot_resources(1000).await;
         let js = page.js.as_ref().expect("navigation runtime");
         assert!(js.render_resource_is_known(&format!(
             "http://{address}/dynamic.svg"

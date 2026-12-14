@@ -870,6 +870,105 @@ pub(crate) fn schedule_screencast_frame(
     }
 }
 
+
+/// Chrome CDP header order: pseudo-headers alphabetical, then regular
+/// headers alphabetical by lowercase name. This is deliberately NOT wire
+/// order (measured Cloak/Chromium ExtraInfo vs h2 wire order differ).
+fn cdp_headers_json(pairs: &[(String, String)]) -> Value {
+    let mut sorted: Vec<(String, String)> = pairs.to_vec();
+    sorted.sort_by(|a, b| {
+        let rank = |name: &str| if name.starts_with(':') { 0 } else { 1 };
+        rank(&a.0).cmp(&rank(&b.0))
+            .then_with(|| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()))
+    });
+    let mut map = serde_json::Map::new();
+    for (name, value) in sorted {
+        // Duplicate lines combine; set-cookie keeps newline separation.
+        match map.get_mut(&name) {
+            Some(Value::String(existing)) => {
+                existing.push_str(if name.eq_ignore_ascii_case("set-cookie") { "\n" } else { ", " });
+                existing.push_str(&value);
+            }
+            _ => { map.insert(name, Value::String(value)); }
+        }
+    }
+    Value::Object(map)
+}
+
+fn cdp_headers_from_map(map: &std::collections::HashMap<String, String>) -> Value {
+    let pairs: Vec<(String, String)> = map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    cdp_headers_json(&pairs)
+}
+
+fn associated_cookies_json(net_event: &obscura_browser::NetworkEvent) -> Value {
+    let cookie_header = net_event.request_header_lines.iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+        .map(|(_, value)| value.clone())
+        .or_else(|| net_event.headers.get("cookie").cloned())
+        .unwrap_or_default();
+    let host = url::Url::parse(&net_event.url)
+        .ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
+    let cookies: Vec<Value> = cookie_header.split("; ")
+        .filter_map(|pair| pair.split_once('='))
+        .map(|(name, value)| json!({
+            "cookie": {
+                "name": name, "value": value, "domain": host, "path": "/",
+                "size": name.len() + value.len(),
+                "httpOnly": false, "secure": net_event.url.starts_with("https://"),
+                "session": true, "priority": "Medium", "sameParty": false,
+                "sourceScheme": if net_event.url.starts_with("https://") { "Secure" } else { "NonSecure" },
+                "sourcePort": if net_event.url.starts_with("https://") { 443 } else { 80 },
+            },
+            "blockedReasons": [],
+        }))
+        .collect();
+    Value::Array(cookies)
+}
+
+fn initial_priority(resource_type: &str) -> &'static str {
+    match resource_type {
+        "Document" => "VeryHigh",
+        "Stylesheet" | "Font" => "High",
+        "Image" => "Low",
+        _ => "Medium",
+    }
+}
+
+fn response_json(net_event: &obscura_browser::NetworkEvent) -> Value {
+    let mime = net_event.response_headers.get("content-type")
+        .map(|ct| ct.split(';').next().unwrap_or(ct).trim().to_string())
+        .unwrap_or_default();
+    let mut response = json!({
+        "url": net_event.url, "status": net_event.status, "statusText": "",
+        "headers": cdp_headers_from_map(&net_event.response_headers),
+        "mimeType": mime,
+        "encodedDataLength": net_event.body_size,
+    });
+    if let Some(protocol) = &net_event.meta.protocol {
+        response["protocol"] = json!(protocol);
+    }
+    if let Some(ip) = &net_event.meta.remote_ip {
+        response["remoteIPAddress"] = json!(ip);
+    }
+    if let Some(port) = net_event.meta.remote_port {
+        response["remotePort"] = json!(port);
+    }
+    if net_event.meta.start_wall > 0.0 {
+        response["timing"] = json!({
+            "requestTime": net_event.meta.start_wall,
+            "proxyStart": -1, "proxyEnd": -1, "dnsStart": -1, "dnsEnd": -1,
+            "connectStart": -1, "connectEnd": -1, "sslStart": -1, "sslEnd": -1,
+            "workerStart": -1, "workerReady": -1, "workerFetchStart": -1,
+            "workerRespondWithSettled": -1, "sendStart": 0, "sendEnd": 0,
+            "pushStart": 0, "pushEnd": 0,
+            "receiveHeadersStart": net_event.meta.response_start_ms,
+            "receiveHeadersEnd": net_event.meta.response_start_ms,
+        });
+        response["responseTime"] = json!(net_event.meta.start_wall + net_event.meta.end_ms / 1000.0);
+    }
+    response
+}
+
 /// requestWillBeSent plus its ExtraInfo companion. The ExtraInfo event
 /// carries the headers actually sent (cookie, client hints, sec-fetch-*),
 /// which is what Playwright's headers_array() reads; without it every
@@ -884,16 +983,35 @@ fn network_request_events(
     frame_id: &str,
     session_id: &Option<String>,
 ) -> Vec<CdpEvent> {
+    let header_lines: Vec<(String, String)> = if net_event.request_header_lines.is_empty() {
+        net_event.headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    } else {
+        net_event.request_header_lines.clone()
+    };
+    let headers_json = cdp_headers_json(&header_lines);
+    let referer = header_lines.iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("referer"))
+        .map(|(_, value)| value.clone());
+    let mut initiator = json!({"type": initiator_type});
+    if let Some(url) = net_event.meta.initiator_url.clone().or(referer) {
+        initiator["url"] = json!(url);
+    }
+    let wall = if net_event.meta.start_wall > 0.0 { net_event.meta.start_wall } else { net_event.timestamp };
     let mut params = json!({"requestId": request_id, "loaderId": loader_id,
         "documentURL": document_url,
-        "request": {"url": net_event.url, "method": net_event.method, "headers": net_event.headers},
-        "timestamp": net_event.timestamp, "wallTime": net_event.timestamp,
-        "initiator": {"type": initiator_type}, "type": net_event.resource_type,
-        "frameId": frame_id});
+        "request": {"url": net_event.url, "method": net_event.method,
+            "headers": headers_json.clone(),
+            "initialPriority": initial_priority(&net_event.resource_type),
+            "referrerPolicy": "strict-origin-when-cross-origin"},
+        "timestamp": wall, "wallTime": wall,
+        "initiator": initiator, "type": net_event.resource_type,
+        "frameId": frame_id, "hasUserGesture": false});
     if let Some((url, status, headers)) = &net_event.redirect_response {
         params["redirectResponse"] = json!({"url": url, "status": status,
-            "statusText": "", "headers": &**headers,
-            "mimeType": headers.get("content-type").cloned().unwrap_or_default()});
+            "statusText": "", "headers": cdp_headers_from_map(headers),
+            "mimeType": headers.get("content-type")
+                .map(|ct| ct.split(';').next().unwrap_or(ct).trim().to_string())
+                .unwrap_or_default()});
     }
     vec![
         CdpEvent {
@@ -903,9 +1021,10 @@ fn network_request_events(
         },
         CdpEvent {
             method: "Network.requestWillBeSentExtraInfo".into(),
-            params: json!({"requestId": request_id, "associatedCookies": [],
-                "headers": net_event.headers,
-                "connectTiming": {"requestTime": net_event.timestamp}}),
+            params: json!({"requestId": request_id,
+                "associatedCookies": associated_cookies_json(net_event),
+                "headers": headers_json,
+                "connectTiming": {"requestTime": wall}}),
             session_id: session_id.clone(),
         },
     ]
@@ -919,8 +1038,8 @@ fn network_response_extra_info(
     CdpEvent {
         method: "Network.responseReceivedExtraInfo".into(),
         params: json!({"requestId": request_id, "blockedCookies": [],
-            "headers": &*net_event.response_headers,
-            "resourceIPAddressSpace": "Unknown",
+            "headers": cdp_headers_from_map(&net_event.response_headers),
+            "resourceIPAddressSpace": if net_event.meta.remote_ip.is_some() { "Public" } else { "Unknown" },
             "statusCode": net_event.status}),
         session_id: session_id.clone(),
     }
@@ -953,8 +1072,13 @@ pub fn emit_navigation_events(
     // via `requestId === loaderId && type === "Document"` (issue #189).
     let nav_idx = network_events.iter().rposition(|event| event.resource_type == "Document" && event.url == page_url
         && event.request_id.strip_prefix(page_id).is_some_and(|suffix| suffix.starts_with('.')));
+    // Chrome keeps one requestId across a redirect chain: every
+    // Document hop up to and including the committed document reports
+    // the loader id, with redirectResponse on hops after the first.
     let nav_request_ids: Vec<String> = network_events.iter().enumerate().map(|(index, event)| {
-        if Some(index) == nav_idx { loader_id.to_string() } else { event.request_id.clone() }
+        if nav_idx.is_some_and(|idx| index <= idx && event.resource_type == "Document") {
+            loader_id.to_string()
+        } else { event.request_id.clone() }
     }).collect();
 
     // The main resource's body is stored under its internal request id, but the
@@ -977,14 +1101,17 @@ pub fn emit_navigation_events(
         }
     }
 
-    // Playwright needs `Network.requestWillBeSent` for the main document to
-    // arrive BEFORE `Page.frameNavigated` (issue #190).
-    if let Some(idx) = nav_idx {
-        let net_event = &network_events[idx];
-        let rid = &nav_request_ids[idx];
-        if !net_event.intercepted {
+    // Chronological request starts: redirect-chain hops and the final
+    // document are requested before the frame commits, in recorded order.
+    // (Playwright also needs the main document requestWillBeSent before
+    // Page.frameNavigated, issue #190.)
+    let pre_commit_end = nav_idx.map(|idx| idx + 1).unwrap_or(0);
+    let mut seen_requests = std::collections::HashSet::new();
+    for (i, net_event) in network_events.iter().enumerate().take(pre_commit_end) {
+        let key = (net_event.request_id.clone(), net_event.url.clone(), net_event.method.clone(), net_event.status);
+        if !net_event.intercepted && seen_requests.insert(key) {
             ctx.pending_events.extend(network_request_events(
-                net_event, rid, loader_id, page_url, "other", frame_id, &es));
+                net_event, &nav_request_ids[i], loader_id, page_url, "other", frame_id, &es));
         }
     }
 
@@ -1018,11 +1145,16 @@ pub fn emit_navigation_events(
     phase1.push(CdpEvent { method: "Page.lifecycleEvent".into(), params: json!({"frameId": frame_id, "loaderId": loader_id, "name": "commit", "timestamp": ts}), session_id: es.clone() });
     ctx.pending_events.extend(phase1);
 
+    let mut seen_responses = std::collections::HashSet::new();
     for (i, net_event) in network_events.iter().enumerate() {
         let rid = &nav_request_ids[i];
-        if Some(i) != nav_idx && !net_event.intercepted {
+        let key = (net_event.request_id.clone(), net_event.url.clone(), net_event.method.clone(), net_event.status);
+        if i >= pre_commit_end && !net_event.intercepted && seen_requests.insert(key.clone()) {
             ctx.pending_events.extend(network_request_events(
                 net_event, rid, loader_id, page_url, "other", frame_id, &es));
+        }
+        if !seen_responses.insert(key) {
+            continue; // exact duplicate record: emit once
         }
         if let Some(error_text) = &net_event.error_text {
             if net_event.resource_type != "Document" || net_event.status == 0 {
@@ -1033,7 +1165,7 @@ pub fn emit_navigation_events(
         ctx.pending_events.push(CdpEvent {
             method: "Network.responseReceived".into(),
             params: json!({"requestId": rid, "loaderId": if net_event.resource_type == "Document" && net_event.intercepted
-                && net_event.request_id.strip_prefix(page_id).is_some_and(|suffix| suffix.starts_with('.')) { rid.as_str() } else { loader_id }, "timestamp": net_event.timestamp, "type": net_event.resource_type, "response": {"url": net_event.url, "status": net_event.status, "statusText": "", "headers": &*net_event.response_headers, "mimeType": net_event.response_headers.get("content-type").cloned().unwrap_or_default()}, "frameId": frame_id}),
+                && net_event.request_id.strip_prefix(page_id).is_some_and(|suffix| suffix.starts_with('.')) { rid.as_str() } else { loader_id }, "timestamp": net_event.timestamp, "type": net_event.resource_type, "response": response_json(net_event), "frameId": frame_id}),
             session_id: es.clone(),
         });
         ctx.pending_events.push(network_response_extra_info(net_event, rid, &es));
@@ -1137,7 +1269,9 @@ pub(crate) fn network_observer_sessions(
     source: &Option<String>,
 ) -> Vec<String> {
     let mut observers = ctx.sessions.iter()
-        .filter(|(session, page)| page.as_str() == page_id && source.as_ref() != Some(*session))
+        .filter(|(session, page)| page.as_str() == page_id && source.as_ref() != Some(*session)
+            && (ctx.network_enabled_sessions.is_empty()
+                || ctx.network_enabled_sessions.contains(*session)))
         .map(|(session, _)| session.clone())
         .collect::<Vec<_>>();
     observers.sort_unstable();
@@ -1154,21 +1288,22 @@ fn fan_out_network_events(
     if observers.is_empty() {
         return;
     }
-    let event_end = ctx.pending_events.len();
-    for observer in observers {
-        for index in event_start..event_end {
-            let event = &ctx.pending_events[index];
-            if matches!(event.method.as_str(),
-                "Network.requestWillBeSent" | "Network.requestWillBeSentExtraInfo" | "Network.responseReceived" | "Network.responseReceivedExtraInfo" | "Network.loadingFinished" | "Network.loadingFailed")
-            {
-                let copy = CdpEvent {
+    // Interleave observer copies chronologically after each source event
+    // instead of appending a grouped replay at the end.
+    let segment: Vec<CdpEvent> = ctx.pending_events.drain(event_start..).collect();
+    for event in segment {
+        let is_network = matches!(event.method.as_str(),
+            "Network.requestWillBeSent" | "Network.requestWillBeSentExtraInfo" | "Network.responseReceived" | "Network.responseReceivedExtraInfo" | "Network.loadingFinished" | "Network.loadingFailed");
+        if is_network {
+            for observer in &observers {
+                ctx.pending_events.push(CdpEvent {
                     method: event.method.clone(),
                     params: event.params.clone(),
                     session_id: Some(observer.clone()),
-                };
-                ctx.pending_events.push(copy);
+                });
             }
         }
+        ctx.pending_events.push(event);
     }
 }
 
@@ -2132,7 +2267,7 @@ mod tests {
                 intercepted: false, url: url.into(), method: "GET".into(),
                 resource_type: kind.into(), status, headers: Default::default(),
                 response_headers: std::sync::Arc::new(Default::default()), body_size: 12, timestamp: 42.0,
-                error_text: None, redirect_response: None,
+                error_text: None, redirect_response: None, request_header_lines: Vec::new(), meta: Default::default(),
             }).collect();
         (ctx, page, driver, events)
     }
@@ -2554,7 +2689,7 @@ mod tests {
             body_size: 12,
             timestamp: 42.0,
             error_text: None,
-            redirect_response: None,
+            redirect_response: None, request_header_lines: Vec::new(), meta: Default::default(),
         };
 
         emit_runtime_network_events(
@@ -2650,7 +2785,7 @@ mod tests {
             headers: std::collections::HashMap::new(),
             response_headers: std::sync::Arc::new(std::collections::HashMap::new()),
             error_text: None,
-            redirect_response: None,
+            redirect_response: None, request_header_lines: Vec::new(), meta: Default::default(),
             body_size: 10,
             timestamp: 1.0,
         })
@@ -2703,7 +2838,7 @@ mod tests {
             status: 200, headers: Default::default(),
             response_headers: std::sync::Arc::new(std::collections::HashMap::from([
                 ("content-type".into(), "text/html".into()),
-            ])), body_size: 0, timestamp: 42.0, error_text: None, redirect_response: None,
+            ])), body_size: 0, timestamp: 42.0, error_text: None, redirect_response: None, request_header_lines: Vec::new(), meta: Default::default(),
         };
         let frame = obscura_browser::NetworkEvent {
             request_id: "fetch-1".into(),
@@ -2742,7 +2877,7 @@ mod tests {
             body_size: 0,
             timestamp: 42.0,
             error_text: None,
-            redirect_response: None,
+            redirect_response: None, request_header_lines: Vec::new(), meta: Default::default(),
         };
 
         emit_navigation_events(

@@ -19,7 +19,8 @@ use crate::client::{
     chrome_client_hints, cors_required, env_allows_private_network, error_chain, request_error, fetch_file_url, is_forbidden_ip,
     priority_for_resource_type, redirect_taints_origin, request_fetch_site, request_origin_header,
     request_referrer, response_cache_lifetime, response_too_large,
-    same_site_context, serialized_request_origin, validate_cors_response, validate_request_mode,
+    same_site_context, serialized_request_origin, sort_header_pairs, sorted_header_entries,
+    validate_cors_response, validate_request_mode,
     validate_url, CallbackRegistry, InFlightGuard, ObscuraNetError, RequestInfo, RequestMode,
     BodyReadFailure, ResourceCacheKey, ResourceLoaderState, ResourceRequest, ResourceType,
     Response, SharedFetchLeader, SharedFetchOutcome, SsrfGuardResolver,
@@ -815,6 +816,13 @@ impl StealthHttpClient {
                     self.user_agent_hints.as_ref()
                 };
                 set_header!("user-agent", ua);
+                if hints.is_some()
+                    && !effective_headers.keys().any(|name| name.eq_ignore_ascii_case("sec-ch-ua-mobile")) {
+                    // Record-only: emulation profile sends ?0 in its
+                    // orig_headers slot; explicit set perturbs unknown
+                    // extra-header handling in wreq.
+                    sent_headers.push(("sec-ch-ua-mobile".into(), "?0".into()));
+                }
                 if let Some((sec_ch_ua, sec_ch_ua_platform)) = hints {
                     if !effective_headers.keys().any(|name| name.eq_ignore_ascii_case("sec-ch-ua")) {
                         set_header!("sec-ch-ua", sec_ch_ua.as_str());
@@ -855,7 +863,14 @@ impl StealthHttpClient {
             if !effective_headers.keys().any(|k| k.eq_ignore_ascii_case("priority")) {
                 set_header!("priority", priority_for_resource_type(request.resource_type));
             }
-            for (k, v) in effective_headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("user-agent")) {
+            if !effective_headers.keys().any(|k| k.eq_ignore_ascii_case("accept-encoding"))
+                && !sent_headers.iter().any(|(name, _)| name == "accept-encoding") {
+                // Record-only: the emulation profile already sends this
+                // exact value; setting it explicitly perturbs wreq's
+                // orig_headers handling of unknown extra headers.
+                sent_headers.push(("accept-encoding".into(), "gzip, deflate, br, zstd".into()));
+            }
+            for (k, v) in sorted_header_entries(effective_headers).into_iter().filter(|(k, _)| !k.eq_ignore_ascii_case("user-agent")) {
                 if k.eq_ignore_ascii_case("origin") {
                     continue;
                 }
@@ -891,6 +906,9 @@ impl StealthHttpClient {
             }
 
             let in_flight = InFlightGuard::new(&self.in_flight);
+            let hop_start = std::time::Instant::now();
+            let hop_start_wall = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
             let resp = if method == wreq::Method::GET {
                 send_get_with_connection_reset_retry(req, &current_url).await
             } else { req.send().await }
@@ -924,13 +942,37 @@ impl StealthHttpClient {
                 );
             }
             self.accept_ch.record(&current_url, &response_headers);
-            hops.push(crate::RequestHop {
-                url: current_url.clone(),
-                method: method.to_string(),
-                status: status.as_u16(),
-                request_headers: sent_headers,
-                response_headers: response_headers.clone(),
-            });
+            // CDP ExtraInfo in Chrome carries the HTTP/2 pseudo-headers
+            // and host; record them so the capture is wire-complete.
+            let authority = match (current_url.host_str(), current_url.port()) {
+                (Some(host), Some(port)) => format!("{host}:{port}"),
+                (Some(host), None) => host.to_string(),
+                _ => String::new(),
+            };
+            let path = match current_url.query() {
+                Some(query) => format!("{}?{}", current_url.path(), query),
+                None => current_url.path().to_string(),
+            };
+            sent_headers.push((":method".into(), method.to_string()));
+            sent_headers.push((":authority".into(), authority.clone()));
+            sent_headers.push((":scheme".into(), current_url.scheme().to_string()));
+            sent_headers.push((":path".into(), path));
+            if !authority.is_empty() {
+                sent_headers.push(("host".into(), authority));
+            }
+            sort_header_pairs(&mut sent_headers);
+            let mut hop = crate::RequestHop::new(
+                current_url.clone(), method.to_string(), status.as_u16(),
+                sent_headers, response_headers.clone());
+            hop.protocol = Some(crate::client::protocol_name(&format!("{:?}", resp.version())));
+            if let Some(addr) = resp.remote_addr() {
+                hop.remote_ip = Some(addr.ip().to_string());
+                hop.remote_port = Some(addr.port());
+            }
+            hop.start_wall = hop_start_wall;
+            hop.response_start_ms = hop_start.elapsed().as_secs_f64() * 1000.0;
+            hop.end_ms = hop.response_start_ms;
+            hops.push(hop);
 
             if status.is_redirection() {
                 if let Some(location) = resp.headers().get("location") {
@@ -1098,6 +1140,10 @@ impl StealthHttpClient {
                 self.user_agent_hints.as_ref()
             };
             req = req.header("user-agent", ua);
+            if hints.is_some()
+                && !headers.keys().chain(extra_headers.keys()).any(|name| name.eq_ignore_ascii_case("sec-ch-ua-mobile")) {
+                req = req.header("sec-ch-ua-mobile", "?0");
+            }
             if let Some((sec_ch_ua, sec_ch_ua_platform)) = hints {
                 if !headers.keys().chain(extra_headers.keys()).any(|name| name.eq_ignore_ascii_case("sec-ch-ua")) {
                     req = req.header("sec-ch-ua", sec_ch_ua.as_str());
@@ -1142,7 +1188,7 @@ impl StealthHttpClient {
             };
             req = req.header("priority", priority);
         }
-        for (k, v) in extra_headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("user-agent")) {
+        for (k, v) in sorted_header_entries(&extra_headers).into_iter().filter(|(k, _)| !k.eq_ignore_ascii_case("user-agent")) {
             if (k.eq_ignore_ascii_case("sec-ch-ua") || k.eq_ignore_ascii_case("sec-ch-ua-platform"))
                 && headers.keys().any(|name| name.eq_ignore_ascii_case(k)) {
                 continue;
@@ -1150,7 +1196,7 @@ impl StealthHttpClient {
             req = req.header(k.as_str(), v.as_str());
         }
         drop(extra_headers);
-        for (k, v) in headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("user-agent")) {
+        for (k, v) in sorted_header_entries(headers).into_iter().filter(|(k, _)| !k.eq_ignore_ascii_case("user-agent")) {
             req = req.header(k.as_str(), v.as_str());
         }
         if !body.is_empty() {

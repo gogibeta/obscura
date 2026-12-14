@@ -125,7 +125,7 @@ async fn redirected_document_response_is_bound_to_the_committed_loader() {
             json!({"url": format!("{base}{path}"), "waitUntil": "load"}),
             Some(&session_id)).await;
         let loader = &navigation["loaderId"];
-        let request = ctx.pending_events.iter().position(|event|
+        let request = ctx.pending_events.iter().rposition(|event|
             event.method == "Network.requestWillBeSent" && event.params["type"] == "Document"
         ).expect("document request");
         let commit = ctx.pending_events.iter().position(|event|
@@ -134,7 +134,7 @@ async fn redirected_document_response_is_bound_to_the_committed_loader() {
         assert!(request < commit, "document request must precede frame commit");
         assert_eq!(ctx.pending_events[request].params["requestId"], *loader);
         assert_eq!(ctx.pending_events[request].params["request"]["url"], format!("{base}child.html"));
-        let response = ctx.pending_events.iter().find(|event|
+        let response = ctx.pending_events.iter().rfind(|event|
             event.method == "Network.responseReceived" && event.params["type"] == "Document"
         ).expect("document response");
         assert_eq!(response.params["requestId"], *loader);

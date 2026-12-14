@@ -16,7 +16,7 @@ use obscura_dom::{DomTree, NodeData, NodeId};
 #[cfg(feature = "stealth")]
 use obscura_net::StealthHttpClient;
 use obscura_net::{
-    priority_for_resource_type, request_referrer, CallbackRegistry, CookieJar, ObscuraHttpClient,
+    priority_for_resource_type, request_referrer, sorted_header_entries, CallbackRegistry, CookieJar, ObscuraHttpClient,
     RequestInfo, ResourceType, Response, SameSiteContext, same_site,
 };
 #[cfg(feature = "render")]
@@ -169,6 +169,9 @@ pub struct JsNetworkEvent {
     pub body_size: usize,
     pub timestamp: f64,
     pub error_text: Option<String>,
+    /// Ordered request header lines as sent (script-set + browser-set
+    /// where the path records them), for CDP Network events.
+    pub request_headers: Vec<(String, String)>,
 }
 
 #[cfg(feature = "render")]
@@ -1246,7 +1249,7 @@ mod retained_body_tests {
         JsNetworkEvent {
             request_id: id.into(), intercepted: false, url: "https://example.test/body".into(),
             method: "GET".into(), resource_type: "Fetch".into(), status: 200,
-            response_headers: HashMap::new(), body_size: size, timestamp: 0.0, error_text: None,
+            response_headers: HashMap::new(), body_size: size, timestamp: 0.0, error_text: None, request_headers: Vec::new(),
         }
     }
 
@@ -2357,7 +2360,7 @@ impl RenderResourceFetcher {
                 event = Some(JsNetworkEvent { request_id, intercepted: true, url: url.to_string(), method: method.clone(),
                     resource_type: kind.into(), status: 0, response_headers: HashMap::new(), body_size: 0,
                     timestamp: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64(),
-                    error_text: Some("net::ERR_FAILED".into()) });
+                    error_text: Some("net::ERR_FAILED".into()), request_headers: Vec::new() });
                 match resolution.await {
                     // The CDP resolution consumer emits the explicit failure.
                     Ok(InterceptResolution::Fail { .. }) => return (None, None),
@@ -5451,7 +5454,7 @@ async fn fetch_url_inner(
             request_id: request_id.clone(), intercepted: false,
             url: url.clone(), method: method.clone(), status: 0,
             resource_type: resource_type_name.to_string(),
-            response_headers: HashMap::new(), body_size: 0, timestamp: 0.0, error_text: None,
+            response_headers: HashMap::new(), body_size: 0, timestamp: 0.0, error_text: None, request_headers: Vec::new(),
         }),
         cancel: cancel.clone(),
     };
@@ -5501,6 +5504,7 @@ async fn fetch_url_inner(
                         response_headers: h.clone(), body_size,
                         timestamp: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
                             .unwrap_or_default().as_secs_f64(),
+                        request_headers: Vec::new(),
                     }, |_| CachedNetworkResponseBody::Encoded(StoredNetworkResponseBody {
                         body: if encoded { bb.clone() } else { b.clone() }, base64_encoded: encoded,
                     }));
@@ -5949,7 +5953,7 @@ async fn fetch_url_inner(
             }
         }
 
-        for (k, v) in &current_headers {
+        for (k, v) in sorted_header_entries(&current_headers) {
             req = req.header(k.as_str(), v.as_str());
         }
 
@@ -6144,6 +6148,9 @@ async fn fetch_url_inner(
         "headers": script_headers,
     });
     // A resource must not form an ownership cycle with its OpState table.
+    let recorded_request_headers: Vec<(String, String)> =
+        sorted_header_entries(&current_headers).into_iter()
+            .map(|(k, v)| (k.clone(), v.clone())).collect();
     let body_state = Rc::downgrade(&state);
     let body = Box::pin(async move {
         let _page_in_flight = _page_in_flight;
@@ -6171,6 +6178,7 @@ async fn fetch_url_inner(
                 response_headers: resp_headers, body_size: resp_bytes.len(),
                 timestamp: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default().as_secs_f64(),
+                request_headers: recorded_request_headers,
             }, |event| CachedNetworkResponseBody::raw(
                 &resp_bytes, event.response_headers.get("content-type").map(String::as_str),
             ));

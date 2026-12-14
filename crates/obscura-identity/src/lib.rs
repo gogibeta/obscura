@@ -232,6 +232,17 @@ impl Identity {
         accept_language_for(self.languages)
     }
 
+    /// Whether the TLS transport belongs to the same ClientHello cohort
+    /// as the claimed Chrome major. Chrome 152 added the trust_anchors
+    /// extension (JA4 extension count 16 -> 17), so an identity at or
+    /// above 152 riding a pre-152 transport is a server-visible
+    /// contradiction even though the profile exists. This is a warning
+    /// surface, not a validate() gate: the 156 preset deliberately rides
+    /// the 148 transport as a diagnostic A/B arm.
+    pub fn tls_cohort_coherent(&self) -> bool {
+        !(self.chrome_major >= 152 && self.tls_chrome_major < 152)
+    }
+
     /// UA-CH brand list. Chromium derives the GREASE brand, its version, and
     /// the brand order deterministically from the Chrome major version
     /// (components/embedder_support/user_agent_utils.cc), so the list is a
@@ -587,6 +598,36 @@ pub static IDENTITIES: &[Identity] = &[
         audio: Audio { sample_rate: 48000, output_latency_ms: 10, max_channel_count: 2 },
         tls_chrome_major: 148,
     },
+    // Index 9: reduced Chrome 148 on the same recorded Windows device.
+    // Newest identity whose TLS transport profile matches exactly and
+    // stays in the pre-152 JA4 cohort; the A/B arm that isolates "newer
+    // within the coherent cohort" from the 156 arm's JA4 lag. Opt-in
+    // only; the default stays 145 until A/B evidence says otherwise.
+    Identity {
+        id: "win-chrome148-nvidia",
+        os: Os::Windows,
+        chrome_major: 148,
+        ua_full_version: "148.0.0.0",
+        user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36",
+        platform: "Win32",
+        ua_platform: "Windows",
+        ua_platform_version: "15.0.0",
+        screen: screen(2560, 1440, 48),
+        device_pixel_ratio_milli: 1000,
+        hardware_concurrency: 16,
+        device_memory_milli: 8000,
+        max_touch_points: 0,
+        gpu: Gpu {
+            vendor: "Google Inc. (NVIDIA)",
+            renderer: "ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Direct3D11 vs_5_0 ps_5_0, D3D11)",
+            webgl2: true,
+        },
+        timezone: "America/New_York",
+        locale: "en-US",
+        languages: &["en-US", "en"],
+        audio: Audio { sample_rate: 48000, output_latency_ms: 10, max_channel_count: 2 },
+        tls_chrome_major: 148,
+    },
 ];
 
 /// Honest sparse identity (`--identity honest` / `OBSCURA_IDENTITY=honest`):
@@ -766,6 +807,10 @@ mod tests {
         assert!(lagging.validate().is_empty());
         lagging.tls_chrome_major = 120;
         assert!(lagging.validate().is_empty());
+        // validate() permits the lag so the diagnostic arm can run, but
+        // the cohort check must still name it incoherent: arbitrary TLS
+        // lag across the 152 trust_anchors boundary is not plausible.
+        assert!(!lagging.tls_cohort_coherent());
     }
 
     #[test]
@@ -793,6 +838,29 @@ mod tests {
         );
         assert!(rotation_allowed(id, 148, "America/New_York").is_ok());
         assert!(rotation_allowed(id, 145, "America/New_York").is_err());
+    }
+
+    #[test]
+    fn chrome148_preset_is_tls_cohort_coherent() {
+        let id = &IDENTITIES[9];
+        assert_eq!(id.id, "win-chrome148-nvidia");
+        assert!(id.user_agent.contains("Chrome/148.0.0.0"));
+        assert_eq!(id.tls_chrome_major, 148);
+        assert!(id.tls_cohort_coherent());
+        assert!(id.validate().is_empty());
+        // Chromium GREASE formula output for 148. NOTE: not yet
+        // verified against a real Chrome 148 capture; the A/B run must
+        // capture sec-ch-ua before treating this arm as evidence.
+        assert_eq!(
+            id.ua_brands(),
+            vec![
+                ("Google Chrome".to_string(), "148".to_string()),
+                ("Not/A)Brand".to_string(), "99".to_string()),
+                ("Chromium".to_string(), "148".to_string()),
+            ]
+        );
+        assert!(IDENTITIES[2].tls_cohort_coherent());
+        assert!(!IDENTITIES[8].tls_cohort_coherent());
     }
 
     #[test]

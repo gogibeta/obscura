@@ -74,7 +74,10 @@ impl Drop for ModuleLoadGuard {
 }
 
 pub struct ObscuraModuleLoader {
-    pub base_url: String,
+    /// Shared so a spare runtime built before navigation can be
+    /// retargeted at adoption (init_js) instead of resolving modules
+    /// against about:blank.
+    pub base_url: Rc<RefCell<String>>,
     /// Proxy URL threaded through to every dynamic ES-module fetch (#139).
     /// `None` keeps the pre-#139 direct-connection behaviour for callers
     /// that haven't been updated.
@@ -143,7 +146,7 @@ impl ObscuraModuleLoader {
             proxy_url.as_deref(),
         ));
         ObscuraModuleLoader {
-            base_url: base_url.to_string(),
+            base_url: Rc::new(RefCell::new(base_url.to_string())),
             proxy_url,
             page_state: None,
             standalone_client: Some(standalone_client),
@@ -161,7 +164,7 @@ impl ObscuraModuleLoader {
         import_map: Rc<RefCell<ImportMap>>,
     ) -> Self {
         ObscuraModuleLoader {
-            base_url: base_url.to_string(),
+            base_url: Rc::new(RefCell::new(base_url.to_string())),
             proxy_url,
             page_state: Some(Rc::downgrade(page_state)),
             standalone_client: None,
@@ -170,6 +173,10 @@ impl ObscuraModuleLoader {
             loaded_specifiers: Rc::new(RefCell::new(Vec::new())),
             inflight: RefCell::new(InflightModules::default()),
         }
+    }
+
+    pub(crate) fn base_url_handle(&self) -> Rc<RefCell<String>> {
+        self.base_url.clone()
     }
 
     pub(crate) fn activity(&self) -> Arc<ModuleLoadActivity> {
@@ -237,15 +244,17 @@ impl ModuleLoader for ObscuraModuleLoader {
         // as a resource URL before it starts a graph; the document import map
         // must not remap that root URL.
         if referrer == "." {
-            return deno_core::resolve_import(specifier, &self.base_url)
+            return deno_core::resolve_import(specifier, &self.base_url.borrow())
                 .map_err(|error| io_err(error.to_string()));
         }
 
+        let owned_base;
         let base = if referrer.is_empty()
             || referrer.starts_with('<')
             || referrer == "about:blank"
         {
-            &self.base_url
+            owned_base = self.base_url.borrow().clone();
+            owned_base.as_str()
         } else {
             referrer
         };
@@ -271,7 +280,7 @@ impl ModuleLoader for ObscuraModuleLoader {
         // the HTTP referrer for a dependency; keeping these URLs distinct
         // prevents a cross-origin parent module from gaining CDN cookies when
         // it imports a sibling on that CDN.
-        let document_url = ModuleSpecifier::parse(&self.base_url)
+        let document_url = ModuleSpecifier::parse(&self.base_url.borrow())
             .unwrap_or_else(|_| module_specifier.clone());
         let referrer = maybe_referrer
             .map(|referrer| referrer.specifier.clone())
@@ -382,7 +391,7 @@ async fn fetch_module(
             url: url.clone(), method: "GET".to_string(),
             resource_type: "Script".to_string(), status: 0,
             response_headers: Default::default(), body_size: 0,
-            timestamp: 0.0, error_text: None,
+            timestamp: 0.0, error_text: None, request_headers: Vec::new(),
         }),
     });
     let is_data = requested.scheme() == "data";
@@ -465,6 +474,7 @@ async fn fetch_module(
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default().as_secs_f64(),
                 error_text: None,
+                request_headers: resp.hops.last().map(|hop| hop.request_headers.clone()).unwrap_or_default(),
             }, |_| CachedNetworkResponseBody::Encoded(match std::str::from_utf8(&resp.body) {
                 Ok(body) => StoredNetworkResponseBody {
                     body: body.to_string(), base64_encoded: false,

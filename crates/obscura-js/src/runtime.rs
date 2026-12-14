@@ -376,6 +376,7 @@ pub struct ObscuraJsRuntime {
     /// graph load identifies the dependency specifiers that become evaluated
     /// with its root.
     loaded_module_specifiers: Rc<RefCell<Vec<String>>>,
+    module_base_url: Rc<RefCell<String>>,
     /// Successful graph evaluation also evaluates every dependency. Remember
     /// those URLs so a dependency later encountered as a top-level script is a
     /// browser-style no-op instead of a second deno_core `mod_evaluate` call.
@@ -971,6 +972,7 @@ impl ObscuraJsRuntime {
             ObscuraModuleLoader::with_page_state(base_url, proxy_url, &state, import_map.clone());
         let module_load_activity = module_loader.activity();
         let loaded_module_specifiers = module_loader.loaded_specifiers();
+        let module_base_url = module_loader.base_url_handle();
         let module_loader = Rc::new(module_loader);
 
         let (runtime, isolate_handle, heap_limit_state) = {
@@ -1080,6 +1082,7 @@ impl ObscuraJsRuntime {
             heap_limit_state,
             module_evaluations: HashMap::new(),
             loaded_module_specifiers,
+            module_base_url,
             evaluated_module_specifiers: HashMap::new(),
             ops_handoff: None,
             pending_cdp_evaluations: HashMap::new(),
@@ -4358,6 +4361,11 @@ impl ObscuraJsRuntime {
     }
 
     /// Identify the owning page before any parser or user script executes.
+    /// Retarget the module loader base URL (spare-runtime adoption).
+    pub fn set_module_base_url(&mut self, url: &str) {
+        *self.module_base_url.borrow_mut() = url.to_string();
+    }
+
     pub fn set_watchdog_scope(&mut self, page_id: &str) {
         self.watchdog_scope = Some(crate::cdp_watchdog::ExecutionScope::new(
             std::thread::current().id(), page_id,
@@ -30058,7 +30066,7 @@ mod tests {
             Some("http://proxy.test:8080".to_string()),
         );
         assert_eq!(loader.proxy_url.as_deref(), Some("http://proxy.test:8080"));
-        assert_eq!(loader.base_url, "https://example.com/");
+        assert_eq!(*loader.base_url.borrow(), "https://example.com/");
 
         // Default constructor must keep the historical "no proxy" behaviour.
         let direct = ObscuraModuleLoader::new("https://example.com/");

@@ -78,6 +78,54 @@ pub(crate) fn custom_cert_store_requested(
     cert_file.is_some_and(|v| !v.is_empty()) || cert_dir.is_some_and(|v| !v.is_empty())
 }
 
+
+/// Canonical Chrome request-header order, shared by both transports and
+/// the CDP record. Header storage is HashMap-based in several places, so
+/// iterating it directly would put caller/extra headers on the wire (and
+/// in CDP events) in randomized order. Unknown (script-set) headers sort
+/// after the known table, alphabetically, which is deterministic; Chrome
+/// keeps them in set order, which a HashMap cannot recover.
+pub fn canonical_header_rank(name: &str) -> usize {
+    const ORDER: &[&str] = &[
+        ":method", ":authority", ":scheme", ":path",
+        "host", "connection", "content-length", "pragma", "cache-control",
+        "sec-ch-prefers-color-scheme",
+        "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform",
+        "sec-ch-ua-arch", "sec-ch-ua-bitness", "sec-ch-ua-form-factors",
+        "sec-ch-ua-full-version", "sec-ch-ua-full-version-list",
+        "sec-ch-ua-model", "sec-ch-ua-platform-version", "sec-ch-ua-wow64",
+        "authorization", "origin", "content-type",
+        "upgrade-insecure-requests", "user-agent", "accept",
+        "sec-fetch-site", "sec-fetch-mode", "sec-fetch-user",
+        "sec-fetch-dest", "referer",
+        "sec-fetch-storage-access", "range", "if-range", "if-none-match",
+        "if-modified-since", "accept-encoding", "accept-language", "dnt",
+        "downlink", "rtt", "cookie", "priority",
+    ];
+    let lower = name.to_ascii_lowercase();
+    ORDER.iter().position(|known| *known == lower).unwrap_or(ORDER.len())
+}
+
+/// Sort header pairs into canonical Chrome order (stable for duplicates).
+pub fn sort_header_pairs(pairs: &mut Vec<(String, String)>) {
+    pairs.sort_by(|a, b| {
+        canonical_header_rank(&a.0)
+            .cmp(&canonical_header_rank(&b.0))
+            .then_with(|| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()))
+    });
+}
+
+/// Deterministic canonical-order view of a header map.
+pub fn sorted_header_entries(map: &HashMap<String, String>) -> Vec<(&String, &String)> {
+    let mut entries: Vec<(&String, &String)> = map.iter().collect();
+    entries.sort_by(|a, b| {
+        canonical_header_rank(a.0)
+            .cmp(&canonical_header_rank(b.0))
+            .then_with(|| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()))
+    });
+    entries
+}
+
 /// One request/response hop of a (possibly redirected) fetch, in wire
 /// order. `request_headers` are the headers the client set for this hop
 /// (cookie, client hints, sec-fetch-*, referer, caller extras); transport
@@ -92,6 +140,36 @@ pub struct RequestHop {
     pub status: u16,
     pub request_headers: Vec<(String, String)>,
     pub response_headers: HashMap<String, String>,
+    /// Wire protocol ("h2", "http/1.1", ...) when the transport reports it.
+    pub protocol: Option<String>,
+    pub remote_ip: Option<String>,
+    pub remote_port: Option<u16>,
+    /// Wall-clock start (epoch seconds) and monotonic durations in ms.
+    pub start_wall: f64,
+    pub response_start_ms: f64,
+    pub end_ms: f64,
+}
+
+impl RequestHop {
+    pub fn new(url: Url, method: String, status: u16,
+               request_headers: Vec<(String, String)>,
+               response_headers: HashMap<String, String>) -> Self {
+        Self { url, method, status, request_headers, response_headers,
+               protocol: None, remote_ip: None, remote_port: None,
+               start_wall: 0.0, response_start_ms: 0.0, end_ms: 0.0 }
+    }
+}
+
+/// CDP protocol string for an HTTP version debug/Display form.
+pub fn protocol_name(version: &str) -> String {
+    match version {
+        "HTTP/0.9" => "http/0.9".into(),
+        "HTTP/1.0" => "http/1.0".into(),
+        "HTTP/1.1" => "http/1.1".into(),
+        "HTTP/2.0" | "HTTP/2" => "h2".into(),
+        "HTTP/3.0" | "HTTP/3" => "h3".into(),
+        other => other.to_ascii_lowercase(),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -141,12 +219,17 @@ impl Response {
 /// a header name (`Link`, `Via`, `WWW-Authenticate`, ...), silently dropping the
 /// earlier lines. Per RFC 9110 §5.3 duplicate field lines of the same name may
 /// be combined into one comma-separated value without changing semantics.
-/// `Set-Cookie` is the exception (RFC 6265 forbids folding it): it is captured
-/// individually by the cookie jar via `get_all`, so the map keeps it only as a
-/// presence signal and last-wins there is fine.
+/// `Set-Cookie` is the exception (RFC 6265 forbids comma-folding it): lines
+/// are joined with "\n", the convention CDP/Playwright use, so no value is
+/// lost from the map (last-wins hid SG_SS when it was not the final cookie).
 pub(crate) fn merge_response_header(map: &mut HashMap<String, String>, name: String, value: String) {
     if name == "set-cookie" {
-        map.insert(name, value);
+        map.entry(name)
+            .and_modify(|existing| {
+                existing.push('\n');
+                existing.push_str(&value);
+            })
+            .or_insert(value);
         return;
     }
     map.entry(name)
@@ -1868,18 +1951,15 @@ impl ObscuraHttpClient {
                 }
             }
             let request_origin = serialized_request_origin(&request, redirect_tainted);
+            headers.insert(
+                reqwest::header::ACCEPT_ENCODING,
+                HeaderValue::from_static("gzip, deflate, br"),
+            );
             let accept_language = self.accept_language.read().await.clone();
             if let Ok(value) = HeaderValue::from_str(&accept_language) {
                 if !accept_language.is_empty() {
                     headers.insert(reqwest::header::ACCEPT_LANGUAGE, value);
                 }
-            }
-
-            if !self.honest_identity {
-                headers.insert(
-                    HeaderName::from_static("priority"),
-                    HeaderValue::from_static(priority_for_resource_type(request.resource_type)),
-                );
             }
 
             let cookie_header = if request.sends_credentials_to(&current_url) {
@@ -1924,9 +2004,15 @@ impl ObscuraHttpClient {
                 }
             }
 
+            if !self.honest_identity {
+                headers.insert(
+                    HeaderName::from_static("priority"),
+                    HeaderValue::from_static(priority_for_resource_type(request.resource_type)),
+                );
+            }
             let extra_headers = self.extra_headers.read().await;
             let supplied = request_headers.as_ref();
-            for (k, v) in supplied.unwrap_or(&extra_headers).iter() {
+            for (k, v) in sorted_header_entries(supplied.unwrap_or(&extra_headers)) {
                 if let (Ok(name), Ok(val)) = (
                     HeaderName::from_bytes(k.as_bytes()),
                     HeaderValue::from_str(v),
@@ -1953,6 +2039,21 @@ impl ObscuraHttpClient {
             let mut sent_headers: Vec<(String, String)> = headers.iter()
                 .map(|(name, value)| (name.as_str().to_string(), value.to_str().unwrap_or("").to_string()))
                 .collect();
+            if let Some(host) = current_url.host_str() {
+                let authority = match current_url.port() {
+                    Some(port) => format!("{host}:{port}"),
+                    None => host.to_string(),
+                };
+                sent_headers.push(("host".into(), authority.clone()));
+                sent_headers.push((":authority".into(), authority));
+            }
+            sent_headers.push((":method".into(), method.to_string()));
+            sent_headers.push((":scheme".into(), current_url.scheme().to_string()));
+            sent_headers.push((":path".into(), match current_url.query() {
+                Some(query) => format!("{}?{}", current_url.path(), query),
+                None => current_url.path().to_string(),
+            }));
+            sort_header_pairs(&mut sent_headers);
             if default_form_type && body.is_some() {
                 sent_headers.push(("content-type".into(), "application/x-www-form-urlencoded".into()));
             }
@@ -1970,6 +2071,9 @@ impl ObscuraHttpClient {
             }
 
             let in_flight = InFlightGuard::new(&self.in_flight);
+            let hop_start = Instant::now();
+            let hop_start_wall = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
             let resp = req_builder.send().await.map_err(|e| {
                 request_error(&current_url, &e)
             })?;
@@ -1999,13 +2103,18 @@ impl ObscuraHttpClient {
                 );
             }
             self.accept_ch.record(&current_url, &response_headers);
-            hops.push(RequestHop {
-                url: current_url.clone(),
-                method: method.to_string(),
-                status: status.as_u16(),
-                request_headers: sent_headers,
-                response_headers: response_headers.clone(),
-            });
+            let mut hop = crate::RequestHop::new(
+                current_url.clone(), method.to_string(), status.as_u16(),
+                sent_headers, response_headers.clone());
+            hop.protocol = Some(crate::client::protocol_name(&format!("{:?}", resp.version())));
+            if let Some(addr) = resp.remote_addr() {
+                hop.remote_ip = Some(addr.ip().to_string());
+                hop.remote_port = Some(addr.port());
+            }
+            hop.start_wall = hop_start_wall;
+            hop.response_start_ms = hop_start.elapsed().as_secs_f64() * 1000.0;
+            hop.end_ms = hop.response_start_ms;
+            hops.push(hop);
 
             if status.is_redirection() {
                 if let Some(location) = resp.headers().get(reqwest::header::LOCATION) {
@@ -2190,7 +2299,7 @@ mod document_progress_tests;
 
 #[cfg(test)]
 mod resource_cache_tests {
-    use super::{ResourceCache, ResourceCacheKey, ResourceType, RequestMode,
+    use super::{sort_header_pairs, ResourceCache, ResourceCacheKey, ResourceRequest, ResourceType, RequestMode,
         RequestCredentials, Response, RESOURCE_CACHE_MAX_ENTRIES};
     use super::{response_cache_lifetime, response_cache_lifetime_with_clock, HEURISTIC_FRESHNESS_CAP};
     use std::collections::HashMap;
@@ -2218,6 +2327,32 @@ mod resource_cache_tests {
             redirected_from: Vec::new(), hops: Vec::new(),
         };
         (key, response)
+    }
+
+    #[test]
+    fn canonical_header_order_is_deterministic() {
+        let mut pairs: Vec<(String, String)> = [
+            ("priority", "u=0, i"), ("cookie", "a=1"), ("accept-language", "en"),
+            ("accept-encoding", "gzip"), ("referer", "https://x/"),
+            ("sec-fetch-dest", "document"), ("accept", "text/html"),
+            ("user-agent", "ua"), ("sec-ch-ua-mobile", "?0"),
+            ("sec-ch-ua", "\"Chromium\""), ("host", "example.com"),
+            (":path", "/"), (":method", "GET"), ("x-custom-b", "2"),
+            ("x-custom-a", "1"),
+        ].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        sort_header_pairs(&mut pairs);
+        let names: Vec<&str> = pairs.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(names, [
+            ":method", ":path", "host", "sec-ch-ua", "sec-ch-ua-mobile",
+            "user-agent", "accept", "sec-fetch-dest", "referer",
+            "accept-encoding", "accept-language", "cookie", "priority",
+            "x-custom-a", "x-custom-b",
+        ]);
+        // Document Accept must not claim image/jxl on the 145/156 cohort
+        // (Cloak 158 sends it; adding it here would be a cohort tell).
+        let doc = ResourceRequest::navigation();
+        assert!(!doc.accept().contains("image/jxl"));
+        assert!(doc.accept().contains("image/avif"));
     }
 
     #[test]
@@ -2499,17 +2634,17 @@ mod ssrf_tests {
         );
     }
 
-    // Set-Cookie must not be comma-folded (RFC 6265); the cookie jar captures
-    // each line via get_all, so the map keeps it only as a presence signal.
+    // Set-Cookie must not be comma-folded (RFC 6265) and must not lose
+    // values: lines join with "\n" (CDP convention).
     #[test]
     fn response_headers_do_not_fold_set_cookie() {
         let mut headers = HashMap::new();
-        merge_response_header(&mut headers, "set-cookie".into(), "a=1".into());
-        merge_response_header(&mut headers, "set-cookie".into(), "b=2".into());
+        merge_response_header(&mut headers, "set-cookie".into(), "SG_SS=guard; Path=/".into());
+        merge_response_header(&mut headers, "set-cookie".into(), "NID=nid; Path=/".into());
+        merge_response_header(&mut headers, "set-cookie".into(), "AEC=aec; Path=/".into());
         assert_eq!(
             headers.get("set-cookie").map(String::as_str),
-            Some("b=2"),
-            "Set-Cookie must stay a single (last) value, never comma-folded"
+            Some("SG_SS=guard; Path=/\nNID=nid; Path=/\nAEC=aec; Path=/"),
         );
     }
 
