@@ -4073,14 +4073,13 @@ impl Page {
         {
             // Page scripts and their bounded post-script event-loop pass can
             // create responsive images, inline styles, and @font-face rules
-            // that did not exist during the parser warmup above. Discover them
-            // before navigation becomes capture-ready. Known parser resources
-            // are filtered by the render cache, so ordinary pages pay only the
-            // inexpensive scan on this second pass.
+            // that did not exist during the parser warmup above. Discover and
+            // spawn them, but do not gate navigation on decorative loads:
+            // settle and capture paths wait with their own deadlines.
             let warmup_ms = std::env::var("OBSCURA_RENDER_RESOURCE_POST_SCRIPT_WARMUP_MS")
                 .ok()
                 .and_then(|value| value.parse::<u64>().ok())
-                .unwrap_or(100);
+                .unwrap_or(0);
             let _ = self.prepare_screenshot_resources(warmup_ms).await;
         }
 

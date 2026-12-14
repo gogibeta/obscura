@@ -4999,7 +4999,7 @@ fn apply_animation_value(
         }
         (Translate, AnimationValue::Translate(x, y)) => {
             style.individual_translate = Some((x.value, y.value));
-            style.individual_translate_expressions = [x.expression, y.expression];
+            style.individual_translate_expressions = [x.expression, y.expression].into();
             set_animation_containing_block_trigger(style, crate::CB_TRIGGER_TRANSLATE, true);
         }
         (Rotate, AnimationValue::Rotate(value)) => {

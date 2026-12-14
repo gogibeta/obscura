@@ -691,7 +691,7 @@ struct StickyFrame {
     containing_is_scrollport: bool,
     margin: crate::Edges,
     inset: [Option<crate::Dimension>; 4],
-    inset_expressions: [Option<String>; 4],
+    inset_expressions: crate::ExprArray<4>,
     font_size: f32,
     root_font_size: f32,
     rtl_inline: bool,

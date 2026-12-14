@@ -1001,6 +1001,43 @@ pub(crate) struct WaapiSampleState {
     pub opacity_fast_path: bool,
 }
 
+
+/// Boxed sparse expression array: most elements have no calc()/var()
+/// expressions, so they pay one pointer instead of N `Option<String>`
+/// headers inline in every `LayoutStyle`.
+#[derive(Debug, Clone, Default)]
+pub struct ExprArray<const N: usize>(Option<Box<[Option<String>; N]>>);
+
+impl<const N: usize> From<[Option<String>; N]> for ExprArray<N> {
+    fn from(value: [Option<String>; N]) -> Self {
+        if value.iter().all(Option::is_none) {
+            Self(None)
+        } else {
+            Self(Some(Box::new(value)))
+        }
+    }
+}
+
+macro_rules! expr_array_deref {
+    ($n:literal) => {
+        impl std::ops::Deref for ExprArray<$n> {
+            type Target = [Option<String>; $n];
+            fn deref(&self) -> &Self::Target {
+                static EMPTY: [Option<String>; $n] = [const { None }; $n];
+                self.0.as_deref().unwrap_or(&EMPTY)
+            }
+        }
+        impl std::ops::DerefMut for ExprArray<$n> {
+            fn deref_mut(&mut self) -> &mut Self::Target {
+                self.0.get_or_insert_with(|| Box::new([const { None }; $n]))
+            }
+        }
+    };
+}
+expr_array_deref!(2);
+expr_array_deref!(4);
+expr_array_deref!(6);
+
 /// The subset of CSS that influences box layout. Expanded in later phases.
 #[derive(Debug, Clone, Default)]
 pub struct LayoutStyle {
@@ -1091,7 +1128,7 @@ pub struct LayoutStyle {
     /// max-width, and max-height. Functional lengths can depend on the actual
     /// viewport, containing block, or computed font size and cannot be safely
     /// collapsed to pixels during stylesheet parsing.
-    pub size_expressions: [Option<String>; 6],
+    pub size_expressions: ExprArray<6>,
     /// `aspect-ratio` as width/height, or an image's intrinsic ratio resolved
     /// at layout. Lets a replaced element (or a padding-box card) derive the
     /// missing dimension from the given one, so a `width:100%` image gets a
@@ -1148,7 +1185,7 @@ pub struct LayoutStyle {
     /// size, root font size, and viewport dimensions.
     pub margin_relative: [Option<Dimension>; 4],
     /// Deferred `calc()`/`min()`/`max()`/`clamp()` margin expressions.
-    pub margin_expressions: [Option<String>; 4],
+    pub margin_expressions: ExprArray<4>,
     pub padding: Edges,
     /// Percentage padding per side (top, right, bottom, left) as a 0..1
     /// fraction, `None` when the side is a fixed length. All four sides resolve
@@ -1163,7 +1200,7 @@ pub struct LayoutStyle {
     /// resolved alongside `margin_relative` during the top-down pass.
     pub padding_relative: [Option<Dimension>; 4],
     /// Deferred `calc()`/`min()`/`max()`/`clamp()` padding expressions.
-    pub padding_expressions: [Option<String>; 4],
+    pub padding_expressions: ExprArray<4>,
     pub border: Edges,
     /// Specified border state. `border` above is the derived used-width view
     /// consumed by layout; it is zero on `none`/`hidden` sides while this
@@ -1173,7 +1210,7 @@ pub struct LayoutStyle {
     /// declaration. Logical sides cannot be mapped until inherited direction
     /// is known, so the top-down pass replays `border_cascade_ops` over this
     /// snapshot in exact cascade order.
-    pub(crate) border_cascade_base: Option<BorderModel>,
+    pub(crate) border_cascade_base: Option<Box<BorderModel>>,
     pub(crate) border_cascade_ops: Vec<BorderCascadeOp>,
     /// Outline paint state. It deliberately has no counterpart in Taffy:
     /// outlines never contribute to box geometry.
@@ -1424,7 +1461,7 @@ pub struct LayoutStyle {
     pub position_sticky: bool,
     pub inset: [Option<Dimension>; 4], // top, right, bottom, left
     /// Deferred functional inset expressions in top/right/bottom/left order.
-    pub inset_expressions: [Option<String>; 4],
+    pub inset_expressions: ExprArray<4>,
 
     /// `overflow`/-x/-y other than `visible`: clips this element's descendants
     /// to its border box during paint. This is what makes the ubiquitous
@@ -1647,7 +1684,7 @@ pub struct LayoutStyle {
     /// Functional values are retained separately until the final border box
     /// is known because percentages resolve against that box's own axes.
     pub individual_translate: Option<(Dimension, Dimension)>,
-    pub individual_translate_expressions: [Option<String>; 2],
+    pub individual_translate_expressions: ExprArray<2>,
     /// Individual CSS `rotate` property, in degrees. It composes after
     /// individual translate and before individual scale and `transform`.
     pub individual_rotate: Option<f32>,
@@ -2997,7 +3034,7 @@ mod tests {
     fn layout_style_size_is_bounded() {
         let size = std::mem::size_of::<LayoutStyle>();
         eprintln!("size_of::<LayoutStyle>() = {size}");
-        assert!(size <= 3200, "LayoutStyle grew to {size} bytes");
+        assert!(size <= 2400, "LayoutStyle grew to {size} bytes");
     }
 
     #[test]

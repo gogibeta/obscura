@@ -3913,7 +3913,7 @@ fn parse_individual_translate(style: &mut LayoutStyle, value: &str) {
         "none" | "initial" | "unset" | "revert" | "revert-layer"
     ) {
         style.individual_translate = None;
-        style.individual_translate_expressions = [None, None];
+        style.individual_translate_expressions = [None, None].into();
         set_containing_block_trigger(style, crate::CB_TRIGGER_TRANSLATE, false);
         return;
     }
@@ -3950,7 +3950,7 @@ fn parse_individual_translate(style: &mut LayoutStyle, value: &str) {
         return;
     }
     style.individual_translate = Some((x, y));
-    style.individual_translate_expressions = [x_expression, y_expression];
+    style.individual_translate_expressions = [x_expression, y_expression].into();
     set_containing_block_trigger(style, crate::CB_TRIGGER_TRANSLATE, true);
 }
 
@@ -5777,7 +5777,7 @@ fn record_logical_border_component(
     color: Option<Option<[u8; 4]>>,
 ) {
     if style.border_cascade_base.is_none() {
-        style.border_cascade_base = Some(style.border_model);
+        style.border_cascade_base = Some(Box::new(style.border_model));
     }
     record_border_cascade_op(
         style,
@@ -5804,9 +5804,10 @@ fn physical_border_cascade_side(side: Side) -> crate::BorderCascadeSide {
 /// declaration beat an earlier logical alias (and vice versa), independent of
 /// whether `direction` appeared before or after either declaration.
 pub(crate) fn resolve_logical_borders(style: &mut LayoutStyle) {
-    let Some(mut model) = style.border_cascade_base else {
+    let Some(base) = &style.border_cascade_base else {
         return;
     };
+    let mut model = **base;
     // Border radius is an independent family and may have cascaded after the
     // base snapshot was taken.
     model.radii = style.border_model.radii;

@@ -1121,7 +1121,40 @@ async fn tool_navigate(args: &Value, state: &mut BrowserState) -> Result<String,
             message
         })?;
 
-    let summary = format!("Navigated to {} — \"{}\"", page.url_string(), page.title);
+    // Cloudflare managed challenge: the orchestrate script sets __cf_bm and
+    // a real browser reloads itself; our challenge page never does, so the
+    // agent saw a permanent hard-fail (ChatGPT). Completing that reload
+    // step once, after giving the fingerprint POSTs time to land, passes
+    // with the cookie the challenge itself issued. This is not captcha
+    // solving: interactive captchas classify differently and never retry.
+    let mut retried = false;
+    if std::env::var("OBSCURA_CHALLENGE_RETRY").map(|v| v != "0").unwrap_or(true) {
+        let managed = evaluate_tool_script(page, CHALLENGE_PROBE_JS)
+            .ok()
+            .and_then(|result| {
+                let probe: Value = serde_json::from_str(result.as_str()?).ok()?;
+                let signals: Vec<String> = probe["signals"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect();
+                Some(classify_challenge(&signals).2 == "managed_challenge")
+            })
+            .unwrap_or(false);
+        if managed {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            if page.navigate_with_wait(url, condition).await.is_ok() {
+                retried = true;
+            }
+        }
+    }
+
+    let summary = format!(
+        "Navigated to {} — \"{}\"{}",
+        page.url_string(),
+        page.title,
+        if retried { " (managed-challenge reload completed)" } else { "" }
+    );
     trim_malloc();
     Ok(summary)
 }
@@ -1144,9 +1177,16 @@ fn tool_snapshot(args: &Value, state: &mut BrowserState) -> Result<String, Strin
     }).unwrap_or_default();
     // Some sites keep the real content in the DOM under visibility:hidden
     // until a verification step completes (Bing SERP does this). The agent
-    // still needs that content, so when the visible text is tiny but the
-    // unfiltered DOM text is much larger, fall back to the unfiltered text.
-    if body_text.trim().len() < 500 {
+    // still needs that content, so when the visible text is small (nav and
+    // footer chrome alone can exceed 500 chars) but the unfiltered DOM text
+    // is much larger, fall back to the unfiltered text.
+    // Compare non-whitespace length: extract_text emits block newlines for
+    // hidden subtrees too, inflating visible length by hundreds of blank
+    // lines on Bing (626 chars, only ~180 non-whitespace).
+    fn text_len(text: &str) -> usize {
+        text.split_whitespace().map(str::len).sum()
+    }
+    if text_len(&body_text) < 2000 {
         let unfiltered = page.with_dom(|dom| {
             if let Ok(Some(body)) = dom.query_selector("body") {
                 extract_text(dom, body, None)
@@ -1154,7 +1194,7 @@ fn tool_snapshot(args: &Value, state: &mut BrowserState) -> Result<String, Strin
                 String::new()
             }
         }).unwrap_or_default();
-        if unfiltered.trim().len() > body_text.trim().len() * 4 + 500 {
+        if text_len(&unfiltered) > text_len(&body_text) * 2 + 1000 {
             body_text = unfiltered;
         }
     }
@@ -1174,7 +1214,19 @@ fn tool_snapshot(args: &Value, state: &mut BrowserState) -> Result<String, Strin
     if shown < lines.len() {
         content.push_str(&format!("...({} controls omitted; use browser_interactive_elements)\n", lines.len() - shown));
     }
-    content.push_str(&truncate(body_text.trim(), remaining));
+    let mut collapsed = String::with_capacity(body_text.len());
+    let mut blank_run = 0usize;
+    for line in body_text.trim().lines() {
+        if line.trim().is_empty() {
+            blank_run += 1;
+            if blank_run > 1 { continue; }
+        } else {
+            blank_run = 0;
+        }
+        collapsed.push_str(line);
+        collapsed.push('\n');
+    }
+    content.push_str(&truncate(collapsed.trim(), remaining));
     Ok(format!("URL: {url}\nTitle: {title}\n\n{content}"))
 }
 
@@ -3233,6 +3285,22 @@ mod tests {
             assert!(!content.contains(hidden), "hidden content must not be exposed as visible context: {content}");
         }
         assert!(content.contains("Visible"));
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn snapshot_falls_back_to_hidden_results_behind_visible_chrome() {
+        // Bing SERP shape: >500 chars of visible nav/footer chrome, real
+        // results under visibility:hidden. The fallback must still fire.
+        let chrome = "nav link ".repeat(80);
+        let results = "Result title snippet text here. ".repeat(120);
+        let html = format!(
+            "data:text/html,<style>.hv{{visibility:hidden}}</style><nav>{chrome}</nav><div class=hv>{results}UniqueResultMarker</div><footer>footer</footer>"
+        );
+        let mut state = BrowserState::new(None, None, false);
+        state.page_mut().navigate(&html).await.unwrap();
+        let snapshot = tool_snapshot(&json!({"max_chars": 8000}), &mut state).unwrap();
+        assert!(snapshot.contains("UniqueResultMarker"), "hidden results must surface: {}", &snapshot[..snapshot.len().min(600)]);
     }
 
     #[tokio::test(flavor = "current_thread")]
