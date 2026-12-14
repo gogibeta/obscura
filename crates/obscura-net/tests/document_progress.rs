@@ -9,7 +9,7 @@ mod fixture;
 
 fn response(url: &str, body: Vec<u8>, mime: &str) -> Response {
     Response { url: url.parse().unwrap(), status: 200,
-        headers: HashMap::from([("content-type".into(), mime.into())]), body, redirected_from: Vec::new() }
+        headers: HashMap::from([("content-type".into(), mime.into())]), body, redirected_from: Vec::new(), hops: Vec::new() }
 }
 
 #[tokio::test]

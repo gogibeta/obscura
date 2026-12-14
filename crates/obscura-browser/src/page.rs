@@ -187,6 +187,10 @@ pub struct NetworkEvent {
     pub body_size: usize,
     pub timestamp: f64,
     pub error_text: Option<String>,
+    /// Previous hop when this request is the target of an HTTP redirect:
+    /// (url, status, response headers). CDP reports it as the
+    /// `redirectResponse` of this request's requestWillBeSent.
+    pub redirect_response: Option<(String, u16, Arc<std::collections::HashMap<String, String>>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -2006,7 +2010,7 @@ impl Page {
                 if let Some(cookies) = headers.get("set-cookie") {
                     for cookie in cookies.lines() { self.context.cookie_jar.set_cookie(cookie, url); }
                 }
-                let response = Response {url: url.clone(), status, headers, body: bytes, redirected_from: Vec::new()};
+                let response = Response {url: url.clone(), status, headers, body: bytes, redirected_from: Vec::new(), hops: Vec::new()};
                 let referrer = initiator.map(|source| navigation_referrer(source, url)).unwrap_or_default();
                 let mut captured = document_request.response(response, method, &referrer);
                 captured.complete();
@@ -2088,7 +2092,7 @@ impl ScriptInterceptContext {
                     for cookie in cookies.lines() { self.context.cookie_jar.set_cookie(cookie, url); }
                 }
                 let response = Response { url: url.clone(), status, headers: response_headers,
-                    body: bytes, redirected_from: Vec::new() };
+                    body: bytes, redirected_from: Vec::new(), hops: Vec::new() };
                 let info = obscura_net::RequestInfo { url: url.clone(), method: "GET".into(),
                     headers, resource_type: ResourceType::Script };
                 self.callbacks.fire_request(&info).await;
@@ -2154,6 +2158,7 @@ impl Page {
             .await
     }
     fn init_js(&mut self) {
+        let init_started = std::time::Instant::now();
         self.preloads_ran = false;
         let incomplete = self.dom.as_ref().is_some_and(DomTree::is_document_incomplete);
         // init_js is also the new-document path.  Only resume_js explicitly
@@ -2186,6 +2191,7 @@ impl Page {
             &self.url_string(),
             self.context.proxy_url.clone(),
         );
+        let runtime_constructed = init_started.elapsed();
         rt.set_watchdog_scope(&self.id);
         rt.set_url(&self.url_string());
         rt.set_encoding(&self.encoding);
@@ -2306,9 +2312,28 @@ impl Page {
         }
         rt.set_frame_preload_scripts(&self.preload_scripts);
         if incomplete { rt.run_incomplete_page_init(); } else { rt.run_page_init(); }
-        rt.set_media_preferences(self.reduced_motion, self.dark_color_scheme);
-        rt.set_device_pixel_ratio(self.device_scale_factor as f64);
+        // __obscura_init already applied the default media preferences,
+        // and the identity surface already carries the identity DPR:
+        // re-applying the defaults costs two script compiles on the
+        // document-start path for no observable change.
+        if self.reduced_motion || self.dark_color_scheme {
+            rt.set_media_preferences(self.reduced_motion, self.dark_color_scheme);
+        }
+        if (self.device_scale_factor as f64
+            - identity.device_pixel_ratio_milli as f64 / 1000.0).abs() > f64::EPSILON
+        {
+            rt.set_device_pixel_ratio(self.device_scale_factor as f64);
+        }
 
+        // Document-start budget: preloads (and the first author script)
+        // cannot run until this returns, so its cost is the floor under
+        // hook-install lateness. Logged for timing diffs vs Chrome.
+        tracing::debug!(
+            construct_ms = runtime_constructed.as_secs_f64() * 1000.0,
+            configure_and_page_init_ms =
+                (init_started.elapsed() - runtime_constructed).as_secs_f64() * 1000.0,
+            "init_js timing"
+        );
         self.js = Some(rt);
     }
 
@@ -2778,7 +2803,7 @@ impl Page {
             self.network_events.push(NetworkEvent { request_id: id, intercepted: true,
                 url: url.clone(), method, resource_type: "Script".into(), status,
                 headers: Default::default(), response_headers: Arc::new(response_headers),
-                body_size, timestamp, error_text });
+                body_size, timestamp, error_text, redirect_response: None });
         }
         let (_, resp) = match result {
             Ok(response) => response,
@@ -3104,7 +3129,7 @@ impl Page {
                             status: 200,
                             headers,
                             body,
-                            redirected_from: Vec::new(),
+                            redirected_from: Vec::new(), hops: Vec::new(),
                         };
                         return Some((idx, url, Ok((None, resp)), None));
                     }
@@ -3851,8 +3876,11 @@ impl Page {
         self.document_timeline_origin = std::time::Instant::now();
         self.navigation_timing.record("domLoading");
         let document_url = self.url_string();
+        let request_headers = response.hops.last()
+            .map(|hop| hop.request_headers.clone()).unwrap_or_default();
         let request_id = self.record_network_event_inner(&document_url, &method,
-            "Document", response.status, &response.headers, response.body.len());
+            "Document", response.status, &response.headers, response.body.len(),
+            &request_headers, None);
         if let Some(event) = self.network_events.last_mut() {
             event.intercepted = intercepted;
             if !body_complete { event.error_text = Some("net::ERR_TIMED_OUT".into()); }
@@ -4297,9 +4325,11 @@ impl Page {
         // The previous document's background loads end with the document.
         self.retire_render_resources();
         self.lifecycle = LifecycleState::Loading;
-        let page_id = self.id.as_str();
-        self.network_events.retain(|event| event.intercepted && event.resource_type == "Document"
-            && event.request_id.strip_prefix(page_id).is_some_and(|suffix| suffix.starts_with('.')));
+        // Network events accumulate across the whole navigation chain
+        // (guard document, script-initiated sei hop, final document):
+        // navigate_with_wait_post_inner clears them once per top-level
+        // navigation. Dropping earlier hops here made the intermediate
+        // documents invisible on CDP Network.
 
         if self.context.obey_robots {
             if url.scheme() == "http" || url.scheme() == "https" {
@@ -4354,6 +4384,7 @@ impl Page {
         }
 
         self.navigation_timing.record("fetchStart");
+        let fetch_started = std::time::Instant::now();
         let response = progress.scope(async {
             let intercepted = self.intercept_navigation(&url, method, body, initiator, user_initiated).await.map_err(|error| {
                 self.lifecycle = LifecycleState::Failed; error
@@ -4376,7 +4407,7 @@ impl Page {
                     status: 200,
                     headers,
                     body: body_bytes,
-                    redirected_from: Vec::new(),
+                    redirected_from: Vec::new(), hops: Vec::new(),
                 })
             } else if method == "POST" || initiator.is_some() {
                 self.fetch_navigation_from_document(
@@ -4395,17 +4426,48 @@ impl Page {
             })
         }).await;
         let (response, was_intercepted) = response?;
+        let fetch_ms = fetch_started.elapsed().as_secs_f64() * 1000.0;
         self.navigation_timing.record("responseEnd");
 
         // Keep transport bytes for streams; DevTools decoding happens on read.
-        let request_id = self.record_network_event_inner(
-            if was_intercepted && response.redirected_from.is_empty() { url.as_str() } else { response.url.as_str() },
-            method,
-            "Document",
-            response.status,
-            &response.headers,
-            response.body.len(),
-        );
+        // Record every redirect hop as its own Document event with the
+        // headers actually sent, so CDP Network shows the full chain
+        // (e.g. guard -> sei -> /sorry) instead of only the final hop.
+        let request_id = if response.hops.len() > 1 {
+            let mut final_id = String::new();
+            let hop_count = response.hops.len();
+            for (index, hop) in response.hops.iter().enumerate() {
+                let last = index + 1 == hop_count;
+                let redirect_response = (index > 0).then(|| {
+                    let prev = &response.hops[index - 1];
+                    (prev.url.to_string(), prev.status, Arc::new(prev.response_headers.clone()))
+                });
+                final_id = self.record_network_event_inner(
+                    hop.url.as_str(),
+                    &hop.method,
+                    "Document",
+                    hop.status,
+                    &hop.response_headers,
+                    if last { response.body.len() } else { 0 },
+                    &hop.request_headers,
+                    redirect_response,
+                );
+            }
+            final_id
+        } else {
+            let request_headers = response.hops.last()
+                .map(|hop| hop.request_headers.clone()).unwrap_or_default();
+            self.record_network_event_inner(
+                if was_intercepted && response.redirected_from.is_empty() { url.as_str() } else { response.url.as_str() },
+                method,
+                "Document",
+                response.status,
+                &response.headers,
+                response.body.len(),
+                &request_headers,
+                None,
+            )
+        };
         self.store_response_body_with(request_id, response.body.len(), || {
             CachedNetworkResponseBody::raw(&response.body, response.content_type())
         });
@@ -4433,6 +4495,7 @@ impl Page {
         // in the first 1KB → UTF-8 fallback. Without this, every non-UTF-8
         // page (GBK, Big5, Shift-JIS, Windows-125x, EUC-KR, ISO-8859-x)
         // came through as replacement characters.
+        let commit_started = std::time::Instant::now();
         let (body_text, encoding_name) =
             obscura_net::decode_response_with_name(&response.body, response.content_type());
         self.encoding = encoding_name.to_string();
@@ -4472,6 +4535,12 @@ impl Page {
         // CDP preloads run at document creation, before script prefetch,
         // stylesheet fetching, and the iframe sweep below.
         self.run_preload_scripts();
+        tracing::debug!(
+            fetch_ms,
+            parse_init_preload_ms = commit_started.elapsed().as_secs_f64() * 1000.0,
+            url = %response.url,
+            "navigate_single document-start timing"
+        );
         // Preload-scanner overlap: script fetches run concurrent with the
         // stylesheet graph below; execution still waits for both, in
         // document order, exactly as before.
@@ -5288,6 +5357,7 @@ impl Page {
                 body_size: ev.body_size,
                 timestamp: ev.timestamp,
                 error_text: ev.error_text,
+                redirect_response: None,
             });
         }
     }
@@ -5613,6 +5683,8 @@ impl Page {
             status,
             response_headers,
             body.len(),
+            &[],
+            None,
         );
         self.store_response_body(request_id, body, base64_encoded);
     }
@@ -5681,6 +5753,8 @@ impl Page {
         status: u16,
         response_headers: &std::collections::HashMap<String, String>,
         body_size: usize,
+        request_headers: &[(String, String)],
+        redirect_response: Option<(String, u16, Arc<std::collections::HashMap<String, String>>)>,
     ) -> String {
         self.network_event_counter += 1;
         let request_id = format!("{}.{}", self.id, self.network_event_counter);
@@ -5695,11 +5769,12 @@ impl Page {
             method: method.to_string(),
             resource_type: resource_type.to_string(),
             status,
-            headers: std::collections::HashMap::new(),
+            headers: request_headers.iter().cloned().collect(),
             response_headers: Arc::new(response_headers.clone()),
             body_size,
             timestamp,
             error_text: None,
+            redirect_response,
         });
         self.record_resource_timing(url, resource_type, status, response_headers, body_size);
         request_id
@@ -7222,6 +7297,26 @@ mod tests {
             assert!(request.contains(&format!("referer: {source}\r\n")));
             assert!(!request.contains("\r\norigin:"));
         }
+        // CDP Network observability: every document hop of the chain
+        // (initial, script-initiated, redirect target) is recorded with
+        // the headers actually sent, not just the final document.
+        let documents: Vec<_> = page.network_events.iter()
+            .filter(|event| event.resource_type == "Document").collect();
+        assert_eq!(documents.iter().map(|event| event.url.as_str()).collect::<Vec<_>>(),
+            [source.as_str(), format!("http://{address}/redirect").as_str(),
+             format!("http://{address}/final").as_str()]);
+        assert_eq!(documents.iter().map(|event| event.status).collect::<Vec<_>>(),
+            [200, 302, 200]);
+        for event in &documents {
+            assert!(event.headers.contains_key("user-agent"), "{event:?}");
+            assert!(event.headers.contains_key("sec-fetch-site"), "{event:?}");
+        }
+        let redirect = documents[2].redirect_response.as_ref()
+            .expect("redirect target carries redirectResponse");
+        assert_eq!(redirect.0, format!("http://{address}/redirect"));
+        assert_eq!(redirect.1, 302);
+        assert!(documents[0].redirect_response.is_none());
+        assert!(documents[1].redirect_response.is_none());
     }
 
     // A bare HTTP error (rate limiter, WAF) with no body must fail the

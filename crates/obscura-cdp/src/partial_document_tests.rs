@@ -42,7 +42,7 @@ fn stale_intercepted_document(ctx: &mut CdpContext, page: &str, url: &str) {
         request_id: format!("{page}.99999"), intercepted: true, url: url.into(),
         method: "GET".into(), resource_type: "Document".into(), status: 200,
         headers: Default::default(), response_headers: Arc::new(Default::default()),
-        body_size: 0, timestamp: 0.0, error_text: None,
+        body_size: 0, timestamp: 0.0, error_text: None, redirect_response: None,
     });
 }
 

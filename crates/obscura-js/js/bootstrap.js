@@ -10322,10 +10322,13 @@ _markObjectMethods(_cookieStore);
     var top = globalThis.screen ? (globalThis.screen.availTop || 0) : 0;
     return top + Math.max(0, Math.floor((avail - globalThis.outerHeight) / 2));
   }
-  defWindowGetter('screenX', windowLeft, true, true);
-  defWindowGetter('screenLeft', windowLeft, true, true);
-  defWindowGetter('screenY', windowTop, true, true);
-  defWindowGetter('screenTop', windowTop, true, true);
+  // Separate wrappers per name: sharing windowLeft/windowTop made the
+  // screenX getter report the name 'get screenLeft' (Chrome names each
+  // accessor after its own attribute).
+  defWindowGetter('screenX', function() { return windowLeft(); }, true, true);
+  defWindowGetter('screenLeft', function() { return windowLeft(); }, true, true);
+  defWindowGetter('screenY', function() { return windowTop(); }, true, true);
+  defWindowGetter('screenTop', function() { return windowTop(); }, true, true);
   defWindowGetter('isSecureContext', function() { return _isSecureContextValue(); });
   defWindowGetter('crossOriginIsolated', function() { return false; });
   defWindowGetter('originAgentCluster', function() { return false; });
@@ -23484,17 +23487,34 @@ globalThis.scroll = function(x, y) { _windowScroll(x, y, false); };
 _markNative(globalThis.scrollTo);
 _markNative(globalThis.scrollBy);
 _markNative(globalThis.scroll);
-// Read-only accessors, as on a real Window: assigning window.scrollY does not
-// scroll the page. These replace the hard-coded 0 data properties defined
-// earlier, so they must stay after them.
+// [Replaceable] readonly accessors, as on a real Window (same shape as
+// innerWidth/outerWidth/devicePixelRatio above): own enumerable
+// configurable accessors whose getter and setter are named after the
+// attribute, and assignment shadows with an own data property instead of
+// scrolling the page or throwing. These replace the hard-coded 0 data
+// properties defined earlier, so they must stay after them.
 for (const [name, offset] of [
   ['scrollX', 'scrollLeft'], ['pageXOffset', 'scrollLeft'],
   ['scrollY', 'scrollTop'], ['pageYOffset', 'scrollTop'],
 ]) {
+  const getter = function() {
+    const root = _scrollRoot();
+    return root ? (root[offset] || 0) : 0;
+  };
+  const setter = function(v) {
+    Object.defineProperty(this, name, {
+      value: v, writable: true, enumerable: true, configurable: true,
+    });
+  };
+  try { Object.defineProperty(getter, 'name', { value: 'get ' + name, configurable: true }); } catch (e) {}
+  try { Object.defineProperty(setter, 'name', { value: 'set ' + name, configurable: true }); } catch (e) {}
+  _markNativeAs(getter, 'function get ' + name + '() { [native code] }');
+  _markNativeAs(setter, 'function set ' + name + '() { [native code] }');
   Object.defineProperty(globalThis, name, {
     configurable: true,
     enumerable: true,
-    get() { const root = _scrollRoot(); return root ? (root[offset] || 0) : 0; },
+    get: getter,
+    set: setter,
   });
 }
 globalThis.focus = { focus() {  } }.focus; _markNative(globalThis.focus);

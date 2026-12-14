@@ -78,6 +78,22 @@ pub(crate) fn custom_cert_store_requested(
     cert_file.is_some_and(|v| !v.is_empty()) || cert_dir.is_some_and(|v| !v.is_empty())
 }
 
+/// One request/response hop of a (possibly redirected) fetch, in wire
+/// order. `request_headers` are the headers the client set for this hop
+/// (cookie, client hints, sec-fetch-*, referer, caller extras); transport
+/// defaults the HTTP stack adds itself (host, accept-encoding, and the
+/// stealth emulation profile's defaults) are not included. This exists
+/// for CDP Network observability: without it the guard/sei document hops
+/// and their cookie/client-hint headers are invisible to a CDP client.
+#[derive(Debug, Clone)]
+pub struct RequestHop {
+    pub url: Url,
+    pub method: String,
+    pub status: u16,
+    pub request_headers: Vec<(String, String)>,
+    pub response_headers: HashMap<String, String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Response {
     pub url: Url,
@@ -85,6 +101,9 @@ pub struct Response {
     pub headers: HashMap<String, String>,
     pub body: Vec<u8>,
     pub redirected_from: Vec<Url>,
+    /// Every hop including the final one, when the transport recorded
+    /// them; empty for synthesized/file/intercepted responses.
+    pub hops: Vec<RequestHop>,
 }
 
 impl Response {
@@ -801,7 +820,7 @@ pub(crate) async fn fetch_file_url(
         status: 200,
         headers,
         body,
-        redirected_from: Vec::new(),
+        redirected_from: Vec::new(), hops: Vec::new(),
     })
 }
 
@@ -1721,6 +1740,7 @@ impl ObscuraHttpClient {
 
         let mut current_url = url.clone();
         let mut redirects = Vec::new();
+        let mut hops: Vec<RequestHop> = Vec::new();
         // Follow up to 20 redirects, matching the Fetch spec and the fetch()/XHR
         // path in obscura-js. `0..=max_redirects` makes max_redirects+1 requests
         // (the initial one plus 20 hops), so the 20th redirect is still followed
@@ -1744,7 +1764,7 @@ impl ObscuraHttpClient {
                     url: current_url.clone(),
                     headers: HashMap::new(),
                     body: Vec::new(),
-                    redirected_from: redirects,
+                    redirected_from: redirects, hops: Vec::new(),
                 });
             }
             let request_info = RequestInfo {
@@ -1929,6 +1949,13 @@ impl ObscuraHttpClient {
 
             drop(extra_headers);
             let default_form_type = method == Method::POST && !headers.contains_key(reqwest::header::CONTENT_TYPE);
+            // Recorded for CDP Network observability (see RequestHop).
+            let mut sent_headers: Vec<(String, String)> = headers.iter()
+                .map(|(name, value)| (name.as_str().to_string(), value.to_str().unwrap_or("").to_string()))
+                .collect();
+            if default_form_type && body.is_some() {
+                sent_headers.push(("content-type".into(), "application/x-www-form-urlencoded".into()));
+            }
             let mut req_builder = self.get_client().await.request(method.clone(), current_url.as_str())
                 .headers(headers);
 
@@ -1972,6 +1999,13 @@ impl ObscuraHttpClient {
                 );
             }
             self.accept_ch.record(&current_url, &response_headers);
+            hops.push(RequestHop {
+                url: current_url.clone(),
+                method: method.to_string(),
+                status: status.as_u16(),
+                request_headers: sent_headers,
+                response_headers: response_headers.clone(),
+            });
 
             if status.is_redirection() {
                 if let Some(location) = resp.headers().get(reqwest::header::LOCATION) {
@@ -2013,7 +2047,7 @@ impl ObscuraHttpClient {
                 status: status.as_u16(),
                 headers: response_headers,
                 body: Vec::new(),
-                redirected_from: redirects,
+                redirected_from: redirects, hops,
             };
             let mut captured = document_request.response(response, method.as_str(), referer.as_deref().unwrap_or(""));
             let read = {
@@ -2181,7 +2215,7 @@ mod resource_cache_tests {
             status: 200,
             headers: HashMap::new(),
             body: vec![1],
-            redirected_from: Vec::new(),
+            redirected_from: Vec::new(), hops: Vec::new(),
         };
         (key, response)
     }
@@ -2257,7 +2291,7 @@ mod resource_cache_tests {
                 .map(|(name, value)| (name.to_string(), value.to_string()))
                 .collect(),
             body: vec![1],
-            redirected_from: Vec::new(),
+            redirected_from: Vec::new(), hops: Vec::new(),
         }
     }
 

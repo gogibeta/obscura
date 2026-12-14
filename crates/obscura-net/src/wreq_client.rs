@@ -719,6 +719,7 @@ impl StealthHttpClient {
         let mut current_url = url.clone();
 
         let mut redirects = Vec::new();
+        let mut hops: Vec<crate::RequestHop> = Vec::new();
         let mut redirect_tainted = false;
         let mut referrer = request.referrer.clone().or_else(|| request.initiator.clone());
         let mut request_callback_fired = false;
@@ -734,7 +735,7 @@ impl StealthHttpClient {
                     url: current_url.clone(),
                     headers: HashMap::new(),
                     body: Vec::new(),
-                    redirected_from: redirects,
+                    redirected_from: redirects, hops: Vec::new(),
                 });
             }
             let mut req = self.client.request(method.clone(), current_url.as_str())
@@ -746,22 +747,33 @@ impl StealthHttpClient {
                     },
                 ));
 
-            req = req
-                .header("accept", request.accept())
-                .header("sec-fetch-site", request_fetch_site(&request, &current_url, redirect_tainted))
-                .header("sec-fetch-mode", request.mode.header_value())
-                .header("sec-fetch-dest", request.destination());
+            // Recorded for CDP Network observability (see RequestHop):
+            // every header this path sets explicitly is logged as set, so
+            // the record cannot drift from the wire. Emulation-profile
+            // defaults (sec-ch-ua-mobile, accept-encoding) are not logged.
+            let mut sent_headers: Vec<(String, String)> = Vec::new();
+            macro_rules! set_header {
+                ($name:expr, $value:expr) => {{
+                    let value = $value;
+                    sent_headers.push(($name.to_string(), value.to_string()));
+                    req = req.header($name, value);
+                }};
+            }
+            set_header!("accept", request.accept());
+            set_header!("sec-fetch-site", request_fetch_site(&request, &current_url, redirect_tainted));
+            set_header!("sec-fetch-mode", request.mode.header_value());
+            set_header!("sec-fetch-dest", request.destination());
             if request.mode == RequestMode::Navigate {
-                req = req.header("upgrade-insecure-requests", "1");
+                set_header!("upgrade-insecure-requests", "1");
                 // Sec-Fetch-User is user-activation only; a script-driven
                 // navigation (the Google guard's sei hop) must not carry it.
                 if request.user_initiated {
-                    req = req.header("sec-fetch-user", "?1");
+                    set_header!("sec-fetch-user", "?1");
                 }
             }
             let referer = request_referrer(referrer.as_ref(), &current_url);
             if let Some(referer) = &referer {
-                req = req.header("referer", referer);
+                set_header!("referer", referer.as_str());
             }
             let request_origin = serialized_request_origin(&request, redirect_tainted);
 
@@ -778,7 +790,7 @@ impl StealthHttpClient {
                 String::new()
             };
             if !cookie_header.is_empty() {
-                req = req.header("Cookie", &cookie_header);
+                set_header!("cookie", cookie_header.as_str());
             }
 
             let extra_headers = self.extra_headers.read().await;
@@ -792,8 +804,8 @@ impl StealthHttpClient {
             // explicit caller sec-ch-ua still rides below).
             let effective_ua = header_ua.or(self.user_agent.as_deref());
             if effective_ua.is_some_and(|ua| chrome_client_hints(ua).is_none()) {
-                req = req.default_headers(false)
-                    .header("accept-encoding", "gzip, deflate, br, zstd");
+                req = req.default_headers(false);
+                set_header!("accept-encoding", "gzip, deflate, br, zstd");
             }
             if let Some(ua) = effective_ua {
                 let computed_hints = header_ua.and_then(chrome_client_hints);
@@ -802,20 +814,20 @@ impl StealthHttpClient {
                 } else {
                     self.user_agent_hints.as_ref()
                 };
-                req = req.header("user-agent", ua);
+                set_header!("user-agent", ua);
                 if let Some((sec_ch_ua, sec_ch_ua_platform)) = hints {
                     if !effective_headers.keys().any(|name| name.eq_ignore_ascii_case("sec-ch-ua")) {
-                        req = req.header("sec-ch-ua", sec_ch_ua.as_str());
+                        set_header!("sec-ch-ua", sec_ch_ua.as_str());
                     }
                     if !effective_headers.keys().any(|name| name.eq_ignore_ascii_case("sec-ch-ua-platform")) {
-                        req = req.header("sec-ch-ua-platform", sec_ch_ua_platform.as_str());
+                        set_header!("sec-ch-ua-platform", sec_ch_ua_platform.as_str());
                     }
                 }
             }
             if !effective_headers.keys().any(|k| k.eq_ignore_ascii_case("accept-language")) {
                 let al = self.accept_language.read().await;
                 if !al.is_empty() {
-                    req = req.header("accept-language", al.as_str());
+                    set_header!("accept-language", al.as_str());
                 }
             }
             // Opted-in high-entropy hints; the orig_headers table slots them
@@ -832,7 +844,7 @@ impl StealthHttpClient {
                         continue;
                     }
                     if !effective_headers.keys().any(|k| k.eq_ignore_ascii_case(name)) {
-                        req = req.header(name, value.as_str());
+                        set_header!(name, value.as_str());
                     }
                 }
             }
@@ -841,10 +853,7 @@ impl StealthHttpClient {
             // the default in place, so the wire keeps one priority header
             // in the profile's slot.
             if !effective_headers.keys().any(|k| k.eq_ignore_ascii_case("priority")) {
-                req = req.header(
-                    "priority",
-                    priority_for_resource_type(request.resource_type),
-                );
+                set_header!("priority", priority_for_resource_type(request.resource_type));
             }
             for (k, v) in effective_headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("user-agent")) {
                 if k.eq_ignore_ascii_case("origin") {
@@ -854,10 +863,10 @@ impl StealthHttpClient {
                     && !(request.mode == RequestMode::Navigate && request.user_initiated) {
                     continue;
                 }
-                req = req.header(k.as_str(), v.as_str());
+                set_header!(k.as_str(), v.as_str());
             }
             if let Some(origin) = request_origin_header(&request, &current_url, &request_origin, matches!(method, wreq::Method::GET | wreq::Method::HEAD)) {
-                req = req.header("origin", origin);
+                set_header!("origin", origin);
             }
 
             let request_info = RequestInfo {
@@ -869,7 +878,7 @@ impl StealthHttpClient {
 
             if let Some(bytes) = &body {
                 if method == wreq::Method::POST && !effective_headers.keys().any(|name| name.eq_ignore_ascii_case("content-type")) {
-                    req = req.header("content-type", "application/x-www-form-urlencoded");
+                    set_header!("content-type", "application/x-www-form-urlencoded");
                 }
                 req = req.body(bytes.clone());
             }
@@ -915,6 +924,13 @@ impl StealthHttpClient {
                 );
             }
             self.accept_ch.record(&current_url, &response_headers);
+            hops.push(crate::RequestHop {
+                url: current_url.clone(),
+                method: method.to_string(),
+                status: status.as_u16(),
+                request_headers: sent_headers,
+                response_headers: response_headers.clone(),
+            });
 
             if status.is_redirection() {
                 if let Some(location) = resp.headers().get("location") {
@@ -954,7 +970,7 @@ impl StealthHttpClient {
                 status: status.as_u16(),
                 headers: response_headers,
                 body: Vec::new(),
-                redirected_from: redirects,
+                redirected_from: redirects, hops,
             };
             let mut captured = document_request.response(response, method.as_str(), referer.as_deref().unwrap_or(""));
             let read = {
@@ -1015,7 +1031,7 @@ impl StealthHttpClient {
         ).await?;
         Ok(Response {
             url: url.clone(), status: response.status, headers: response.headers,
-            body: response.body.await?, redirected_from: Vec::new(),
+            body: response.body.await?, redirected_from: Vec::new(), hops: Vec::new(),
         })
     }
 

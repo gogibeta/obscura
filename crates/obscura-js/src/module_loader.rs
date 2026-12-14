@@ -405,7 +405,7 @@ async fn fetch_module(
         obscura_net::Response {
             url: requested.clone(), status: 200,
             headers: HashMap::from([("content-type".to_string(), content_type)]),
-            body, redirected_from: Vec::new(),
+            body, redirected_from: Vec::new(), hops: Vec::new(),
         }
     } else {
         let (client, stealth, callbacks) = page_network.map_err(io_err)?;

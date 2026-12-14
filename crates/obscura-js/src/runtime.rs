@@ -959,6 +959,7 @@ impl ObscuraJsRuntime {
     /// through `proxy_url` (#139). `None` is equivalent to `with_base_url`
     /// (direct connection).
     pub fn with_base_url_and_proxy(base_url: &str, proxy_url: Option<String>) -> Self {
+        let construct_started = std::time::Instant::now();
         // A runtime is about to initialize the V8 platform; from here on a
         // set_v8_flags call must be refused rather than aborting the process.
         crate::v8_flags::mark_platform_started();
@@ -1005,6 +1006,7 @@ impl ObscuraJsRuntime {
                 deno_core::v8::icu::set_default_locale(&locale);
             }
 
+            let js_runtime_started = std::time::Instant::now();
             let mut runtime = JsRuntime::new(RuntimeOptions {
                 extensions: if cfg!(obscura_external_bootstrap) {
                     vec![deno_core::Extension {
@@ -1057,6 +1059,10 @@ impl ObscuraJsRuntime {
                 .expect("init should not fail");
 
             ISOLATE_INITIALIZED.store(true, std::sync::atomic::Ordering::Release);
+            tracing::debug!(
+                js_runtime_new_ms = js_runtime_started.elapsed().as_secs_f64() * 1000.0,
+                "runtime construct timing"
+            );
             (runtime, isolate_handle, heap_limit_state)
         };
 
@@ -1095,7 +1101,10 @@ impl ObscuraJsRuntime {
         unsafe {
             instance.js_runtime.v8_isolate().exit();
         }
-
+        tracing::debug!(
+            total_ms = construct_started.elapsed().as_secs_f64() * 1000.0,
+            "runtime construct total"
+        );
         instance
     }
 
@@ -3186,10 +3195,15 @@ impl ObscuraJsRuntime {
     /// have been set. Must be called once per page setup, after all set_* methods.
     pub fn run_page_init(&mut self) {
         self.state.borrow_mut().navigation_timing.record("domLoading");
+        let started = std::time::Instant::now();
         let _ = self.execute_script_with_timeout(
             "<anonymous>",
             "globalThis.__obscura_init();",
             std::time::Duration::from_secs(5),
+        );
+        tracing::debug!(
+            page_init_ms = started.elapsed().as_secs_f64() * 1000.0,
+            "run_page_init timing"
         );
     }
 
@@ -6887,6 +6901,31 @@ mod tests {
             "undefined", "undefined", "undefined", "undefined",
             4, "function", "object", true, "[object NavigatorManagedData]"
         ]));
+        // The rest of the [Replaceable] geometry set (scrollX/scrollY/
+        // pageXOffset/pageYOffset/screenX/screenY/screenLeft/screenTop)
+        // has the same own-accessor shape: getter/setter named after the
+        // attribute, enumerable + configurable, nothing on
+        // Window.prototype, and assignment shadows instead of throwing
+        // or scrolling.
+        assert_eq!(rt.evaluate(
+            "(() => { const names = ['scrollX', 'scrollY', 'pageXOffset', \
+             'pageYOffset', 'screenX', 'screenY', 'screenLeft', 'screenTop', \
+             'innerHeight', 'outerHeight']; \
+             const shape = names.every(name => { \
+             const d = Object.getOwnPropertyDescriptor(window, name); \
+             return d && d.get.name === 'get ' + name \
+             && d.set.name === 'set ' + name && d.enumerable && d.configurable \
+             && Function.prototype.toString.call(d.get).includes('[native code]') \
+             && Object.getOwnPropertyDescriptor(Window.prototype, name) === undefined; }); \
+             const before = scrollY; \
+             window.scrollY = 999; const shadowed = scrollY; \
+             const shadow = Object.getOwnPropertyDescriptor(window, 'scrollY'); \
+             delete window.scrollY; \
+             window.outerWidth = 111; const outerShadowed = outerWidth; \
+             delete window.outerWidth; \
+             return [shape, before, shadowed, shadow.writable, \
+             typeof window.scrollY, outerShadowed, typeof window.outerWidth]; })()"
+        ).unwrap(), serde_json::json!([true, 0, 999, true, "undefined", 111, "undefined"]));
     }
 
     #[test]

@@ -2399,7 +2399,7 @@ impl RenderResourceFetcher {
                                 for cookie in cookies.lines() { cookie_jar.set_cookie(cookie, url); }
                             }
                         }
-                        fulfilled = Some(obscura_net::Response { url: url.clone(), status, headers, body: bytes, redirected_from: Vec::new() });
+                        fulfilled = Some(obscura_net::Response { url: url.clone(), status, headers, body: bytes, redirected_from: Vec::new(), hops: Vec::new() });
                     }
                 }
             } else { return (self.fetch_unintercepted(url, request).await, None); }
@@ -6198,6 +6198,7 @@ fn fetch_response(
         headers,
         body,
         redirected_from,
+        hops: Vec::new(),
     }
 }
 
