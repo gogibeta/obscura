@@ -36,6 +36,13 @@ struct Args {
     #[arg(long, global = true)]
     stealth: bool,
 
+    /// Identity mode. `honest` is the sparse opt-in: Obscura UA, no
+    /// client hints, no Chrome fingerprint surfaces, no stealth
+    /// transport (it wins over --stealth). Equivalent to
+    /// OBSCURA_IDENTITY=honest. Global: fetch, serve, scrape, mcp.
+    #[arg(long, global = true, value_parser = ["honest"])]
+    identity: Option<String>,
+
     /// Respect robots.txt before navigating to an HTTP(S) URL.
     /// Global: applies to fetch and scrape.
     #[arg(long, global = true)]
@@ -621,10 +628,28 @@ fn effective_proxy(args: &Args) -> Option<String> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn run_cli() -> anyhow::Result<()> {
-    let args = Args::parse();
+    let mut args = Args::parse();
+
+    // Honest sparse identity wins over stealth, and skips geoip/TZ
+    // pinning entirely (no fabricated region coherence). The env var
+    // is the single channel every context/worker reads.
+    let honest = args.identity.as_deref() == Some("honest")
+        || obscura_identity::honest_identity_from_env();
+    if honest {
+        // SAFETY: before any V8 isolate or worker thread starts.
+        unsafe {
+            std::env::set_var("OBSCURA_IDENTITY", "honest");
+        }
+        if args.stealth {
+            eprintln!("warning: --identity honest wins over --stealth; stealth disabled");
+            args.stealth = false;
+        }
+    }
 
     let geoip_proxy = effective_proxy(&args);
-    apply_geoip(geoip_proxy.as_deref(), args.allow_private_network, args.stealth).await;
+    if !honest {
+        apply_geoip(geoip_proxy.as_deref(), args.allow_private_network, args.stealth).await;
+    }
 
     // Pin the process timezone before V8/ICU reads it. V8 sources the zone for
     // both Date (getTimezoneOffset, toString) and Intl.DateTimeFormat from TZ; left
@@ -642,7 +667,7 @@ async fn run_cli() -> anyhow::Result<()> {
         unsafe {
             std::env::set_var("TZ", tz);
         }
-    } else if std::env::var_os("TZ").is_none() {
+    } else if !honest && std::env::var_os("TZ").is_none() {
         unsafe {
             std::env::set_var("TZ", "America/New_York");
         }
@@ -1825,19 +1850,31 @@ async fn fetch_original_response(
     // impersonate and the wreq client only speaks http(s), so it is excluded
     // here the same way ObscuraHttpClient::fetch_with_method excludes it
     // internally.
-    if stealth && url.scheme() != "file" {
+    let honest = obscura_identity::honest_identity_from_env();
+    if stealth && !honest && url.scheme() != "file" {
         #[cfg(feature = "stealth")]
         {
             // `false` matches the reqwest path below (`with_options`); the
             // CLI mirrors --allow-private-network into
             // OBSCURA_ALLOW_PRIVATE_NETWORK at startup, which this client
-            // honours.
-            let client = obscura_net::StealthHttpClient::with_proxy(
+            // honours. Transport and UA follow the selected stealth
+            // identity (OBSCURA_STEALTH_IDENTITY), as in Page.
+            let identity = obscura_browser::profiles::select_identity(true);
+            let client = obscura_net::StealthHttpClient::with_proxy_and_transport_major(
                 Arc::new(obscura_net::CookieJar::new()),
                 proxy.as_deref(),
                 false,
+                identity.tls_chrome_major,
             )
-            .with_user_agent(user_agent);
+            .with_user_agent(Some(
+                user_agent
+                    .clone()
+                    .unwrap_or_else(|| identity.user_agent.to_string()),
+            ))
+            .with_ua_ch_values(
+                Some(identity.ua_platform_version.to_string()),
+                Some(identity.ua_full_version.to_string()),
+            );
             return match timeout(Duration::from_secs(timeout_secs), client.fetch(&url)).await {
                 Ok(Ok(resp)) => Ok(resp),
                 Ok(Err(e)) => anyhow::bail!("Failed to fetch {}: {}", url_str, operator_network_error(e)),
@@ -1846,14 +1883,19 @@ async fn fetch_original_response(
         }
     }
 
-    let client = obscura_net::ObscuraHttpClient::with_options(
+    let mut client = obscura_net::ObscuraHttpClient::with_options(
         Arc::new(obscura_net::CookieJar::new()),
         proxy.as_deref(),
     );
+    client.honest_identity = honest;
     // Same local-user opt-in as `fetch`: `--dump original file://...` reads
     // the user's own file. The client refuses file:// unless told otherwise.
     client.set_allow_file_access(true);
-    if let Some(ua) = user_agent {
+    if honest {
+        client
+            .set_user_agent(&obscura_identity::honest_user_agent())
+            .await;
+    } else if let Some(ua) = user_agent {
         client.set_user_agent(&ua).await;
     }
 
@@ -2873,6 +2915,20 @@ mod tests {
         ])
         .expect("scrape should accept --user-agent via the global flag");
         assert_eq!(args.user_agent, Some("TestUA/1.0".to_string()));
+    }
+
+    #[test]
+    fn identity_honest_is_global_and_value_checked() {
+        let args = Args::try_parse_from(["obscura", "--identity", "honest", "fetch", "https://example.com"])
+            .expect("clap should accept --identity honest before fetch");
+        assert_eq!(args.identity, Some("honest".to_string()));
+        let args = Args::try_parse_from(["obscura", "fetch", "--identity", "honest", "https://example.com"])
+            .expect("clap should accept --identity honest after fetch");
+        assert_eq!(args.identity, Some("honest".to_string()));
+        assert!(
+            Args::try_parse_from(["obscura", "--identity", "chrome156", "fetch", "https://example.com"]).is_err(),
+            "only the honest identity mode exists"
+        );
     }
 
     #[test]

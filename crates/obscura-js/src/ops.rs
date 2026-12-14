@@ -207,6 +207,21 @@ impl AsRef<[u8]> for CanvasPixels {
 #[cfg(feature = "render")]
 pub(crate) const MAX_CANVAS_SURFACE_BYTES: usize = 256 * 1024 * 1024;
 
+/// One completed load as the Page observed it: real URL, initiator, status,
+/// body/header sizes and completion time relative to the navigation origin.
+/// Start/duration are derived in JS from the document response boundary;
+/// the transport does not expose per-request phase timestamps.
+#[derive(Clone, Debug)]
+pub struct ResourceTimingRecord {
+    pub name: String,
+    pub initiator_type: String,
+    pub end_ms: f64,
+    pub status: u16,
+    pub body_size: usize,
+    pub header_size: usize,
+    pub protocol: String,
+}
+
 const NAVIGATION_TIMING_FIELDS: [&str; 10] = [
     "navigationStart", "fetchStart", "responseEnd", "domLoading", "domInteractive",
     "domContentLoadedEventStart", "domContentLoadedEventEnd", "domComplete",
@@ -240,6 +255,14 @@ impl NavigationTiming {
     /// freeze on an integer millisecond.
     pub fn now_ms(&self) -> f64 {
         self.origin.elapsed().as_secs_f64() * 1_000.0
+    }
+
+    /// Diagnostic re-anchor (`OBSCURA_TIME_ORIGIN=commit`): move the
+    /// origin to now, so performance.now() at document commit is ~0
+    /// instead of including the fetch. Recorded milestones collapse to
+    /// the new origin. Never the default.
+    pub fn reanchor_to_now(&mut self) {
+        *self = Self::default();
     }
 
     pub fn record(&mut self, name: &str) {
@@ -544,6 +567,9 @@ pub struct ObscuraState {
     pub identity_ua_platform: Option<String>,
     pub identity_ua_platform_version: Option<String>,
     pub identity_language: Option<String>,
+    /// Honest sparse identity: bootstrap surfaces that a sparse engine
+    /// would not have report absent (see identity_value "honest").
+    pub honest: bool,
     /// CDP screen-size override (width, height, emulated), mirrored from
     /// `set_screen_size_override` so the native screen getters and the JS
     /// screen object cannot disagree.
@@ -556,6 +582,12 @@ pub struct ObscuraState {
     /// navigations set it to the source document URL.
     pub referrer: String,
     pub navigation_timing: NavigationTiming,
+    /// Completed subresource loads (script/css/img/font) the Page recorded,
+    /// surfaced to JS as PerformanceResourceTiming entries. Append-only for
+    /// one document; the bootstrap syncs the tail it has not seen yet.
+    pub resource_timings: Vec<ResourceTimingRecord>,
+    /// The document response itself, for the navigation entry's sizes.
+    pub navigation_resource: Option<ResourceTimingRecord>,
     pub blocked_urls: Vec<String>,
     pub cookie_jar: Option<Arc<CookieJar>>,
     /// BrowserContext-scoped `localStorage`. Shared by every page of one
@@ -859,6 +891,7 @@ impl ObscuraState {
         self.identity_ua_platform = parent.identity_ua_platform.clone();
         self.identity_ua_platform_version = parent.identity_ua_platform_version.clone();
         self.identity_language = parent.identity_language.clone();
+        self.honest = parent.honest;
         self.screen_override = parent.screen_override;
         self.device_pixel_ratio_override = parent.device_pixel_ratio_override;
         // A frame shares its page's Web Storage Arcs. The ops key by the frame
@@ -908,6 +941,7 @@ impl ObscuraState {
             identity_ua_platform: None,
             identity_ua_platform_version: None,
             identity_language: None,
+            honest: false,
             screen_override: None,
             device_pixel_ratio_override: None,
             referrer: String::new(),
@@ -939,6 +973,8 @@ impl ObscuraState {
             network_response_body_order: VecDeque::new(),
             fetched_urls: Vec::new(),
             js_network_events: Vec::new(),
+            resource_timings: Vec::new(),
+            navigation_resource: None,
             pending_frames: Vec::new(),
             pending_frame_bytes: 0,
             frame_id_counter: 0,
@@ -2962,7 +2998,24 @@ fn op_identity_value(state: &OpState, #[string] name: String, frame_id: u32) -> 
 /// (callers then use their standalone fallback).
 pub(crate) fn identity_value(state: &ObscuraState, name: &str) -> serde_json::Value {
     let identity = state.identity;
+    if state.honest {
+        // Sparse surface: these are absent, not fabricated. Null here
+        // plus the bootstrap honest branch yields `undefined`.
+        match name {
+            "honest" => return true.into(),
+            "deviceMemory" | "uaBrands" | "uaFullVersionList" | "uaFullVersion"
+            | "uaPlatform" | "uaPlatformVersion" | "uaArchitecture" | "uaBitness"
+            | "uaModel" | "uaMobile" | "uaWow64" | "uaFormFactors" | "chromeMajor"
+            | "gpuVendor" | "gpuRenderer" => return serde_json::Value::Null,
+            _ => {}
+        }
+    }
     match name {
+        "honest" => false.into(),
+        // Internal seed material only: the bootstrap fingerprint seed keys
+        // off the recorded device, never the UA string, so the same device
+        // on a different Chrome major keeps one canvas/storage identity.
+        "identityId" => identity.map(|i| i.id.to_string()).into(),
         "userAgent" => state
             .identity_user_agent
             .clone()
@@ -3057,7 +3110,7 @@ pub(crate) fn identity_value(state: &ObscuraState, name: &str) -> serde_json::Va
             ),
             None => serde_json::Value::Null,
         },
-        "uaFullVersion" => identity.map(|i| i.ua_full_version()).into(),
+        "uaFullVersion" => identity.map(|i| i.ua_full_version.to_string()).into(),
         "uaArchitecture" => identity.map(|i| i.ua_architecture().to_string()).into(),
         "uaBitness" => identity.map(|i| i.ua_bitness().to_string()).into(),
         "uaModel" => identity.map(|i| i.ua_model().to_string()).into(),
@@ -3111,15 +3164,19 @@ pub(crate) fn identity_getter_callback(
             return Err("illegal invocation");
         }
         let slot = scope.get_slot::<Rc<IdentityAccessorState>>().cloned();
-        let value = slot
+        let (value, honest) = slot
             .map(|slot| realm_state_from(scope, &slot.page, &slot.realms))
             .and_then(|shared| {
-                shared
-                    .try_borrow()
-                    .ok()
-                    .map(|state| identity_value(&state, &name))
+                shared.try_borrow().ok().map(|state| {
+                    (identity_value(&state, &name), state.honest)
+                })
             })
-            .unwrap_or(serde_json::Value::Null);
+            .unwrap_or((serde_json::Value::Null, false));
+        // Honest sparse identity: deviceMemory is absent, so the native
+        // getter answers undefined instead of the standalone fallback.
+        if honest && name == "deviceMemory" {
+            return Ok::<v8::Local<v8::Value>, &'static str>(v8::undefined(scope).into());
+        }
         let value = if value.is_null() {
             identity_fallback_value(scope, receiver, &name)
         } else {
@@ -3226,7 +3283,7 @@ fn json_to_v8<'s>(scope: &mut v8::PinScope<'s, '_>, value: &serde_json::Value) -
 /// surfaces, the screen object's recorded geometry for screen surfaces.
 fn identity_fallback_value(
     scope: &mut v8::PinScope,
-    receiver: v8::Local<v8::Object>,
+    _receiver: v8::Local<v8::Object>,
     name: &str,
 ) -> serde_json::Value {
     let global = scope.get_current_context().global(scope);
@@ -3242,13 +3299,6 @@ fn identity_fallback_value(
     let global_number = |scope: &mut v8::PinScope, key: &str| -> Option<f64> {
         let key = v8::String::new(scope, key)?;
         global
-            .get(scope, key.into())?
-            .number_value(scope)
-            .filter(|n| n.is_finite())
-    };
-    let receiver_number = |scope: &mut v8::PinScope, key: &str| -> Option<f64> {
-        let key = v8::String::new(scope, key)?;
-        receiver
             .get(scope, key.into())?
             .number_value(scope)
             .filter(|n| n.is_finite())
@@ -3284,14 +3334,23 @@ fn identity_fallback_value(
         "uaPlatform" => global_string(scope, "__obscura_ua_platform")
             .unwrap_or_else(|| "Windows".to_string())
             .into(),
-        "screenWidth" => receiver_number(scope, "_w").unwrap_or(1920.0).into(),
-        "screenHeight" => receiver_number(scope, "_h").unwrap_or(1080.0).into(),
-        "screenAvailWidth" => receiver_number(scope, "_availW")
-            .or_else(|| receiver_number(scope, "_w"))
+        // Screen geometry lives in bootstrap closure state now (no
+        // leaked _w/_h own fields); the host mirrors it into these
+        // globals whenever it applies a size.
+        "screenWidth" => global_number(scope, "__obscura_screen_state_w")
+            .or_else(|| global_number(scope, "__obscura_screen_w"))
             .unwrap_or(1920.0)
             .into(),
-        "screenAvailHeight" => receiver_number(scope, "_availH")
-            .or_else(|| receiver_number(scope, "_h").map(|h| h - 40.0))
+        "screenHeight" => global_number(scope, "__obscura_screen_state_h")
+            .or_else(|| global_number(scope, "__obscura_screen_h"))
+            .unwrap_or(1080.0)
+            .into(),
+        "screenAvailWidth" => global_number(scope, "__obscura_screen_avail_w")
+            .or_else(|| global_number(scope, "__obscura_screen_w"))
+            .unwrap_or(1920.0)
+            .into(),
+        "screenAvailHeight" => global_number(scope, "__obscura_screen_avail_h")
+            .or_else(|| global_number(scope, "__obscura_screen_h").map(|h| h - 40.0))
             .unwrap_or(1040.0)
             .into(),
         "screenColorDepth" => 24.into(),
@@ -3348,6 +3407,21 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
     if cmd == "performance_lifecycle" {
         shared.borrow_mut().navigation_timing.record(&arg1);
         return "null".into();
+    }
+    if cmd == "performance_resources" {
+        let state = shared.borrow();
+        let record = |r: &ResourceTimingRecord| {
+            serde_json::json!({
+                "name": r.name, "initiatorType": r.initiator_type,
+                "endMs": r.end_ms, "status": r.status,
+                "bodySize": r.body_size, "headerSize": r.header_size,
+                "protocol": r.protocol,
+            })
+        };
+        return serde_json::json!({
+            "navigation": state.navigation_resource.as_ref().map(record),
+            "resources": state.resource_timings.iter().map(record).collect::<Vec<_>>(),
+        }).to_string();
     }
     if cmd == "document_lifecycle" {
         let mut state = shared.borrow_mut();
@@ -5803,7 +5877,9 @@ async fn fetch_url_inner(
                 req = req.header("Referer", referer);
             }
         }
-        if !current_headers.keys().any(|k| k.eq_ignore_ascii_case("priority")) {
+        if !http_client.as_ref().is_some_and(|client| client.honest_identity)
+            && !current_headers.keys().any(|k| k.eq_ignore_ascii_case("priority"))
+        {
             req = req.header("priority", priority_for_resource_type(resource_type));
         }
         if let (Some(client), Ok(parsed_url)) = (&http_client, url::Url::parse(&current_url)) {
@@ -5814,16 +5890,18 @@ async fn fetch_url_inner(
             }
         } else if http_client.is_none() {
             // No context client (hence no Accept-CH store): still send the
-            // low-entropy trio navigation always carries.
-            let (sec_ch_ua, sec_ch_ua_platform) =
-                obscura_net::client::chrome_client_hints(&user_agent);
-            for (name, value) in [
-                ("sec-ch-ua", sec_ch_ua),
-                ("sec-ch-ua-mobile", "?0".to_string()),
-                ("sec-ch-ua-platform", sec_ch_ua_platform),
-            ] {
-                if !current_headers.keys().any(|k| k.eq_ignore_ascii_case(name)) {
-                    req = req.header(name, value);
+            // low-entropy trio navigation always carries, for a Chrome UA.
+            if let Some((sec_ch_ua, sec_ch_ua_platform)) =
+                obscura_net::client::chrome_client_hints(&user_agent)
+            {
+                for (name, value) in [
+                    ("sec-ch-ua", sec_ch_ua),
+                    ("sec-ch-ua-mobile", "?0".to_string()),
+                    ("sec-ch-ua-platform", sec_ch_ua_platform),
+                ] {
+                    if !current_headers.keys().any(|k| k.eq_ignore_ascii_case(name)) {
+                        req = req.header(name, value);
+                    }
                 }
             }
         }

@@ -78,8 +78,14 @@ impl AcceptChStore {
     /// Opted-in hints for `url`, with values derived from `user_agent`.
     /// Empty for HTTP, for origins that never opted in, and therefore for
     /// every cross-origin target.
-    pub(crate) fn hints_for(&self, url: &Url, user_agent: &str) -> Vec<(&'static str, String)> {
-        if url.scheme() != "https" {
+    pub(crate) fn hints_for(
+        &self,
+        url: &Url,
+        user_agent: &str,
+        ua_platform_version: Option<&str>,
+        ua_full_version: Option<&str>,
+    ) -> Vec<(&'static str, String)> {
+        if url.scheme() != "https" || chrome_client_hints(user_agent).is_none() {
             return Vec::new();
         }
         let origin = url.origin().ascii_serialization();
@@ -93,7 +99,7 @@ impl AcceptChStore {
         KNOWN_HINTS
             .iter()
             .filter(|hint| opted_in.contains(**hint))
-            .map(|hint| (*hint, hint_value(hint, user_agent)))
+            .map(|hint| (*hint, hint_value(hint, user_agent, ua_platform_version, ua_full_version)))
             .collect()
     }
 }
@@ -112,11 +118,16 @@ fn parse_accept_ch(value: &str) -> impl Iterator<Item = &'static str> + '_ {
     })
 }
 
-fn hint_value(hint: &str, ua: &str) -> String {
+fn hint_value(
+    hint: &str,
+    ua: &str,
+    ua_platform_version: Option<&str>,
+    ua_full_version: Option<&str>,
+) -> String {
     match hint {
-        "sec-ch-ua" => chrome_client_hints(ua).0,
+        "sec-ch-ua" => chrome_client_hints(ua).map(|hints| hints.0).unwrap_or_default(),
         "sec-ch-ua-mobile" => "?0".to_string(),
-        "sec-ch-ua-platform" => chrome_client_hints(ua).1,
+        "sec-ch-ua-platform" => chrome_client_hints(ua).map(|hints| hints.1).unwrap_or_default(),
         "sec-ch-ua-arch" => {
             if ua.contains("Macintosh") || ua.contains("arm") || ua.contains("aarch64") {
                 // The macOS identity is Apple silicon even though the frozen
@@ -134,9 +145,9 @@ fn hint_value(hint: &str, ua: &str) -> String {
             }
         }
         "sec-ch-ua-form-factors" => "\"Desktop\"".to_string(),
-        "sec-ch-ua-full-version-list" => full_version_list(ua),
+        "sec-ch-ua-full-version-list" => full_version_list(ua, ua_full_version),
         "sec-ch-ua-model" => "\"\"".to_string(),
-        "sec-ch-ua-platform-version" => format!("\"{}\"", platform_version(ua)),
+        "sec-ch-ua-platform-version" => format!("\"{}\"", ua_platform_version.map(str::to_string).unwrap_or_else(|| platform_version(ua))),
         "sec-ch-ua-wow64" => {
             if ua.contains("WOW64") { "?1".to_string() } else { "?0".to_string() }
         }
@@ -165,8 +176,8 @@ fn platform_version(ua: &str) -> String {
 /// Expand the GREASE brand list from `chrome_client_hints` to full versions:
 /// `"Chromium";v="145"` becomes `"Chromium";v="145.0.0.0"`, using the real
 /// build from the UA when it carries one.
-fn full_version_list(ua: &str) -> String {
-    let full = ua
+fn full_version_list(ua: &str, ua_full_version: Option<&str>) -> String {
+    let full = ua_full_version.map(str::to_string).filter(|version| version.matches('.').count() == 3).or_else(|| ua
         .split("Chrome/")
         .nth(1)
         .map(|rest| {
@@ -174,9 +185,10 @@ fn full_version_list(ua: &str) -> String {
                 .take_while(|c| c.is_ascii_digit() || *c == '.')
                 .collect::<String>()
         })
-        .filter(|version| version.matches('.').count() == 3);
+        .filter(|version| version.matches('.').count() == 3));
     chrome_client_hints(ua)
-        .0
+        .map(|hints| hints.0)
+        .unwrap_or_default()
         .split(", ")
         .map(|brand| {
             let Some((name, version)) = brand.split_once(";v=") else {
@@ -238,7 +250,7 @@ mod tests {
             )]),
         );
 
-        let hints = store.hints_for(&Url::parse("https://example.com/app.js").unwrap(), WIN_UA);
+        let hints = store.hints_for(&Url::parse("https://example.com/app.js").unwrap(), WIN_UA, None, None);
         assert_eq!(
             hints,
             vec![
@@ -265,7 +277,7 @@ mod tests {
             "http://example.com/app.js",
         ] {
             assert!(
-                store.hints_for(&Url::parse(other).unwrap(), WIN_UA).is_empty(),
+                store.hints_for(&Url::parse(other).unwrap(), WIN_UA, None, None).is_empty(),
                 "{other} must not receive opted-in hints"
             );
         }
@@ -279,7 +291,7 @@ mod tests {
             &headers(&[("accept-ch", "Sec-CH-UA-Arch")]),
         );
         assert!(store
-            .hints_for(&Url::parse("https://example.com/").unwrap(), WIN_UA)
+            .hints_for(&Url::parse("https://example.com/").unwrap(), WIN_UA, None, None)
             .is_empty());
 
         store.record(
@@ -287,8 +299,44 @@ mod tests {
             &headers(&[("critical-ch", "Sec-CH-UA-Arch")]),
         );
         assert_eq!(
-            store.hints_for(&Url::parse("https://example.com/").unwrap(), MAC_UA),
+            store.hints_for(&Url::parse("https://example.com/").unwrap(), MAC_UA, None, None),
             vec![("sec-ch-ua-arch", "\"arm\"".to_string())]
+        );
+    }
+
+    #[test]
+    fn non_chrome_ua_gets_no_hints_and_identity_values_parameterize() {
+        let store = AcceptChStore::default();
+        let url = Url::parse("https://example.com/page").unwrap();
+        store.record(
+            &url,
+            &headers(&[(
+                "accept-ch",
+                "Sec-CH-UA, Sec-CH-UA-Platform-Version, Sec-CH-UA-Full-Version-List",
+            )]),
+        );
+        assert!(store
+            .hints_for(&url, "Obscura/0.1.0", None, None)
+            .is_empty());
+        // Chrome 156 full preset: GREASE v=8, identity platform/full
+        // versions win over UA-derived guesses.
+        let ua156 = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.8078.74 Safari/537.36";
+        assert_eq!(
+            store.hints_for(&url, ua156, Some("15.0.0"), Some("156.0.8078.74")),
+            vec![
+                (
+                    "sec-ch-ua",
+                    "\"Not:A-Brand\";v=\"8\", \"Chromium\";v=\"156\", \"Google Chrome\";v=\"156\""
+                        .to_string(),
+                ),
+                (
+                    "sec-ch-ua-full-version-list",
+                    "\"Not:A-Brand\";v=\"8.0.0.0\", \"Chromium\";v=\"156.0.8078.74\", \
+                     \"Google Chrome\";v=\"156.0.8078.74\""
+                        .to_string(),
+                ),
+                ("sec-ch-ua-platform-version", "\"15.0.0\"".to_string()),
+            ]
         );
     }
 
@@ -296,6 +344,6 @@ mod tests {
     fn mac_platform_version_comes_from_the_ua() {
         assert_eq!(platform_version(MAC_UA), "10.15.7");
         assert_eq!(platform_version(WIN_UA), "15.0.0");
-        assert_eq!(hint_value("sec-ch-ua-arch", MAC_UA), "\"arm\"");
+        assert_eq!(hint_value("sec-ch-ua-arch", MAC_UA, None, None), "\"arm\"");
     }
 }

@@ -27,8 +27,8 @@ pub use robots::RobotsCache;
 pub use blocklist::{is_blocked as is_tracker_blocked, tracker_blocking_enabled, tracker_blocking_from_env};
 #[cfg(feature = "stealth")]
 pub use wreq_client::{
-    StealthHttpClient, STEALTH_NAVIGATOR_PLATFORM, STEALTH_UA_PLATFORM,
-    STEALTH_UA_PLATFORM_VERSION, STEALTH_USER_AGENT,
+    stealth_transport_major, StealthHttpClient, STEALTH_NAVIGATOR_PLATFORM, STEALTH_UA_PLATFORM,
+    STEALTH_UA_PLATFORM_VERSION, STEALTH_USER_AGENT, WREQ_MAX_CHROME_MAJOR,
 };
 
 mod operator_hint;

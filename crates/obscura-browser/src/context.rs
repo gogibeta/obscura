@@ -32,6 +32,10 @@ pub struct BrowserContext {
     pub robots_cache: Arc<RobotsCache>,
     pub obey_robots: bool,
     pub stealth: bool,
+    /// Honest sparse identity (`--identity honest` /
+    /// `OBSCURA_IDENTITY=honest`). Wins over stealth: no wreq transport,
+    /// Obscura UA, sparse JS surface. `stealth` is forced false.
+    pub honest: bool,
     /// When true, CDP-driven navigation to file:// URLs is permitted.
     /// Default is false: a remote CDP client cannot point the browser
     /// at /etc/shadow even if Obscura is running as a privileged user.
@@ -166,6 +170,15 @@ impl BrowserContext {
         storage_dir: Option<PathBuf>,
         allow_private_network: bool,
     ) -> Self {
+        let honest = obscura_identity::honest_identity_from_env();
+        let stealth = if honest && stealth {
+            tracing::warn!(
+                "honest identity wins over stealth: disabling stealth transport and fingerprint"
+            );
+            false
+        } else {
+            stealth && !honest
+        };
         let cookie_jar = Arc::new(CookieJar::new());
 
         // Restore cookies from disk if storage_dir is configured
@@ -192,7 +205,12 @@ impl BrowserContext {
         // Unified env control: OBSCURA_BLOCK_TRACKERS=0 disables blocking
         // on this reqwest transport exactly as on the wreq transport.
         client.block_trackers = stealth && obscura_net::tracker_blocking_from_env();
+        client.honest_identity = honest;
         let identity = crate::profiles::select_identity(stealth);
+        if !honest {
+            client.ua_platform_version = Some(identity.ua_platform_version.to_string());
+            client.ua_full_version = Some(identity.ua_full_version.to_string());
+        }
         let locale = std::env::var("OBSCURA_LOCALE")
             .ok()
             .filter(|l| obscura_identity::languages_for_locale(l.trim()).is_some())
@@ -201,7 +219,17 @@ impl BrowserContext {
         let accept_language = obscura_identity::languages_for_locale(&locale)
             .map(obscura_identity::accept_language_for)
             .unwrap_or_else(|| identity.accept_language());
-        let user_agent_override = user_agent.clone();
+        let user_agent_override = if honest {
+            if user_agent.is_some() {
+                tracing::warn!(
+                    "honest identity wins over --user-agent: using {}",
+                    obscura_identity::honest_user_agent()
+                );
+            }
+            None
+        } else {
+            user_agent.clone()
+        };
         if let Some(ua) = user_agent_override.as_deref() {
             if obscura_identity::user_agent_override_warning(identity, ua).is_some() {
                 tracing::warn!(
@@ -213,7 +241,7 @@ impl BrowserContext {
             }
         }
         let timezone = crate::profiles::effective_timezone();
-        if identity.timezone != timezone {
+        if !honest && identity.timezone != timezone {
             tracing::warn!(
                 "Identity {} expects timezone {} but the effective timezone is {}; \
                  set OBSCURA_TIMEZONE to match the exit IP region",
@@ -222,10 +250,21 @@ impl BrowserContext {
                 timezone
             );
         }
-        let resolved_ua = user_agent.unwrap_or_else(|| identity.user_agent.to_string());
-        let platform = identity.platform.to_string();
-        let ua_platform = identity.ua_platform.to_string();
-        let ua_platform_version = identity.ua_platform_version.to_string();
+        let (resolved_ua, platform, ua_platform, ua_platform_version) = if honest {
+            (
+                obscura_identity::honest_user_agent(),
+                obscura_identity::HONEST_PLATFORM.to_string(),
+                "Linux".to_string(),
+                String::new(),
+            )
+        } else {
+            (
+                user_agent.unwrap_or_else(|| identity.user_agent.to_string()),
+                identity.platform.to_string(),
+                identity.ua_platform.to_string(),
+                identity.ua_platform_version.to_string(),
+            )
+        };
         // Sync the http client's UA at construction so navigation requests pick it
         // up before any async setup runs. The lock has no other holders here, so
         // try_write always succeeds; we fall back silently if it ever fails.
@@ -258,6 +297,7 @@ impl BrowserContext {
             robots_cache: Arc::new(RobotsCache::new()),
             obey_robots: false,
             stealth,
+            honest,
             allow_file_access: false,
             storage_dir,
             allow_private_network,
@@ -316,6 +356,9 @@ impl BrowserContext {
         // Inherit the template value so copies cannot drift if the env
         // changes mid-process.
         client.block_trackers = self.http_client.block_trackers;
+        client.honest_identity = self.honest;
+        client.ua_platform_version = self.http_client.ua_platform_version.clone();
+        client.ua_full_version = self.http_client.ua_full_version.clone();
         client.set_allow_file_access(self.allow_file_access);
         if let Ok(mut guard) = client.user_agent.try_write() {
             *guard = self.user_agent.clone();
@@ -351,6 +394,7 @@ impl BrowserContext {
             robots_cache: Arc::new(RobotsCache::new()),
             obey_robots: self.obey_robots,
             stealth: self.stealth,
+            honest: self.honest,
             allow_file_access: self.allow_file_access,
             storage_dir: persistent.then(|| self.storage_dir.clone()).flatten(),
             allow_private_network: self.allow_private_network,

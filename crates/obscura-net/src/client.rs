@@ -932,6 +932,13 @@ pub struct ObscuraHttpClient {
     pub timeout: Duration,
     pub in_flight: Arc<std::sync::atomic::AtomicU32>,
     pub block_trackers: bool,
+    /// Honest sparse identity: no client hints and no `priority` header
+    /// are fabricated for this transport.
+    pub honest_identity: bool,
+    /// Identity UA-CH values the UA string cannot carry (platform version
+    /// is not in the frozen UA; the full build may be reduced there).
+    pub ua_platform_version: Option<String>,
+    pub ua_full_version: Option<String>,
     resource_loader: std::sync::Mutex<ResourceLoaderState>,
     /// Per-origin Accept-CH/Critical-CH opt-ins learned from responses.
     accept_ch: crate::client_hints::AcceptChStore,
@@ -1231,13 +1238,15 @@ fn heuristic_cache_lifetime(response: &Response, now: u64, response_delay: Durat
 /// User-Agent string, using Chromium's per-major-version GREASE algorithm so
 /// both HTTP paths agree with navigator.userAgentData instead of
 /// shipping a fixed Linux/Chrome-145 hint that contradicts a Windows profile.
-pub fn chrome_client_hints(ua: &str) -> (String, String) {
+/// A UA with no `Chrome/<major>` token gets no client hints at all:
+/// fabricating Chrome hints for an honest or foreign UA is the exact
+/// incoherence a guard scores.
+pub fn chrome_client_hints(ua: &str) -> Option<(String, String)> {
     let major: usize = ua
         .split("Chrome/")
         .nth(1)
         .and_then(|s| s.split('.').next())
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(145);
+        .and_then(|s| s.parse::<usize>().ok())?;
     const GREASE_CHARS: [char; 11] = [' ', '(', ':', '-', '.', '/', ')', ';', '=', '?', '_'];
     const GREASE_VER: [&str; 3] = ["8", "99", "24"];
     const PERMS: [[usize; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
@@ -1264,7 +1273,7 @@ pub fn chrome_client_hints(ua: &str) -> (String, String) {
     } else {
         "\"Linux\""
     };
-    (sec_ch_ua, platform.to_string())
+    Some((sec_ch_ua, platform.to_string()))
 }
 
 impl ObscuraHttpClient {
@@ -1298,6 +1307,9 @@ impl ObscuraHttpClient {
             in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             timeout: Duration::from_secs(30),
             block_trackers: false,
+            honest_identity: false,
+            ua_platform_version: None,
+            ua_full_version: None,
             resource_loader: std::sync::Mutex::new(ResourceLoaderState::default()),
             accept_ch: crate::client_hints::AcceptChStore::default(),
             allow_private_network,
@@ -1493,7 +1505,7 @@ impl ObscuraHttpClient {
             ));
         }
         let ua = self.user_agent.read().await.clone();
-        for (name, value) in self.accept_ch.hints_for(url, &ua) {
+        for (name, value) in self.accept_ch.hints_for(url, &ua, self.ua_platform_version.as_deref(), self.ua_full_version.as_deref()) {
             if !extra_headers.iter().any(|(existing, _)| existing == name) {
                 extra_headers.push((name.to_string(), value));
             }
@@ -1766,36 +1778,39 @@ impl ObscuraHttpClient {
             }
 
             let ua = self.user_agent.read().await.clone();
-            let (sec_ch_ua, sec_ch_ua_platform) = chrome_client_hints(&ua);
             let mut headers = HeaderMap::new();
-            // Chrome's top-level navigation header order. (reqwest appends
-            // accept-encoding/host after these, so accept-encoding lands after
-            // accept-language rather than before it; the rest matches Chrome.)
-            headers.insert(
-                HeaderName::from_static("sec-ch-ua"),
-                HeaderValue::from_str(&sec_ch_ua)
-                    .unwrap_or_else(|_| HeaderValue::from_static("\"Not:A-Brand\";v=\"99\", \"Google Chrome\";v=\"145\", \"Chromium\";v=\"145\"")),
-            );
-            headers.insert(HeaderName::from_static("sec-ch-ua-mobile"), HeaderValue::from_static("?0"));
-            headers.insert(
-                HeaderName::from_static("sec-ch-ua-platform"),
-                HeaderValue::from_str(&sec_ch_ua_platform)
-                    .unwrap_or_else(|_| HeaderValue::from_static("\"Windows\"")),
-            );
-            // High-entropy hints this origin opted in to via Accept-CH /
-            // Critical-CH, in Chrome's slot right after sec-ch-ua-platform.
-            // Explicit extra/request headers inserted below still override.
-            {
-                let effective_ua = match request_headers.as_ref() {
-                    Some(supplied) => supplied.iter()
-                        .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
-                        .map(|(_, value)| value.clone()),
-                    None => self.extra_headers.read().await.iter()
-                        .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
-                        .map(|(_, value)| value.clone()),
+            // Client hints follow the effective UA (request/extra header
+            // override wins). A non-Chrome UA sends none: no sec-ch-ua*
+            // trio and no Accept-CH high-entropy hints.
+            let effective_ua = match request_headers.as_ref() {
+                Some(supplied) => supplied.iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+                    .map(|(_, value)| value.clone()),
+                None => self.extra_headers.read().await.iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+                    .map(|(_, value)| value.clone()),
+            }
+            .unwrap_or_else(|| ua.clone());
+            if let Some((sec_ch_ua, sec_ch_ua_platform)) = chrome_client_hints(&effective_ua) {
+                // Chrome's top-level navigation header order. (reqwest appends
+                // accept-encoding/host after these, so accept-encoding lands after
+                // accept-language rather than before it; the rest matches Chrome.)
+                if let Ok(value) = HeaderValue::from_str(&sec_ch_ua) {
+                    headers.insert(HeaderName::from_static("sec-ch-ua"), value);
                 }
-                .unwrap_or_else(|| ua.clone());
-                for (name, value) in self.accept_ch.hints_for(&current_url, &effective_ua) {
+                headers.insert(HeaderName::from_static("sec-ch-ua-mobile"), HeaderValue::from_static("?0"));
+                if let Ok(value) = HeaderValue::from_str(&sec_ch_ua_platform) {
+                    headers.insert(HeaderName::from_static("sec-ch-ua-platform"), value);
+                }
+                // High-entropy hints this origin opted in to via Accept-CH /
+                // Critical-CH, in Chrome's slot right after sec-ch-ua-platform.
+                // Explicit extra/request headers inserted below still override.
+                for (name, value) in self.accept_ch.hints_for(
+                    &current_url,
+                    &effective_ua,
+                    self.ua_platform_version.as_deref(),
+                    self.ua_full_version.as_deref(),
+                ) {
                     if let Ok(value) = HeaderValue::from_str(&value) {
                         headers.insert(HeaderName::from_static(name), value);
                     }
@@ -1840,10 +1855,12 @@ impl ObscuraHttpClient {
                 }
             }
 
-            headers.insert(
-                HeaderName::from_static("priority"),
-                HeaderValue::from_static(priority_for_resource_type(request.resource_type)),
-            );
+            if !self.honest_identity {
+                headers.insert(
+                    HeaderName::from_static("priority"),
+                    HeaderValue::from_static(priority_for_resource_type(request.resource_type)),
+                );
+            }
 
             let cookie_header = if request.sends_credentials_to(&current_url) {
                 self.cookie_jar.get_cookie_header_in_context(
@@ -2027,7 +2044,9 @@ impl ObscuraHttpClient {
     /// Accept-CH/Critical-CH. Sec-Fetch-* still needs the request's
     /// destination/mode/site, which only the caller knows.
     pub fn client_hint_headers(&self, url: &Url, user_agent: &str) -> Vec<(&'static str, String)> {
-        let (sec_ch_ua, sec_ch_ua_platform) = chrome_client_hints(user_agent);
+        let Some((sec_ch_ua, sec_ch_ua_platform)) = chrome_client_hints(user_agent) else {
+            return Vec::new();
+        };
         let mut hints = vec![
             ("sec-ch-ua", sec_ch_ua),
             ("sec-ch-ua-mobile", "?0".to_string()),
@@ -2035,7 +2054,12 @@ impl ObscuraHttpClient {
         ];
         hints.extend(
             self.accept_ch
-                .hints_for(url, user_agent)
+                .hints_for(
+                    url,
+                    user_agent,
+                    self.ua_platform_version.as_deref(),
+                    self.ua_full_version.as_deref(),
+                )
                 .into_iter()
                 .filter(|(name, _)| {
                     !matches!(*name, "sec-ch-ua" | "sec-ch-ua-mobile" | "sec-ch-ua-platform")
@@ -2978,6 +3002,33 @@ mod ssrf_tests {
     #[tokio::test]
     async fn sec_fetch_user_only_on_user_navigation_in_stealth() {
         assert_sec_fetch_user_only_on_user_navigation(true).await;
+    }
+
+    #[tokio::test]
+    async fn honest_client_sends_no_client_hints_or_priority() {
+        let (target, mut received) = http_fixture(vec![ok_response("", "ok")]).await;
+        let mut client = ObscuraHttpClient::with_full_options(
+            Arc::new(CookieJar::new()), None, true,
+        );
+        client.honest_identity = true;
+        client.set_user_agent("Obscura/0.1.0").await;
+        assert!(client.client_hint_headers(&target, "Obscura/0.1.0").is_empty());
+        assert!(super::chrome_client_hints("Obscura/0.1.0").is_none());
+        assert_eq!(
+            super::chrome_client_hints(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/156.0.8078.74"
+            ),
+            Some((
+                "\"Not:A-Brand\";v=\"8\", \"Chromium\";v=\"156\", \"Google Chrome\";v=\"156\""
+                    .to_string(),
+                "\"Windows\"".to_string(),
+            ))
+        );
+        client.fetch(&target).await.unwrap();
+        let wire = received.recv().await.unwrap().to_ascii_lowercase();
+        assert!(wire.contains("user-agent: obscura/0.1.0\r\n"), "{wire}");
+        assert!(!wire.contains("sec-ch-ua"), "{wire}");
+        assert!(!wire.contains("\r\npriority:"), "{wire}");
     }
 
     #[tokio::test]

@@ -75,6 +75,30 @@ pub const STEALTH_UA_PLATFORM: &str = "Windows";
 #[cfg(feature = "stealth")]
 pub const STEALTH_UA_PLATFORM_VERSION: &str = "15.0.0";
 
+/// Newest Chrome major with a wreq emulation profile.
+#[cfg(feature = "stealth")]
+pub const WREQ_MAX_CHROME_MAJOR: u32 = 148;
+
+/// The wreq profile major closest to (never newer than) an identity's
+/// TLS major: exact inside the available range, clamped at both ends.
+/// A Chrome 156 identity therefore rides the Chrome 148 profile.
+#[cfg(feature = "stealth")]
+pub fn stealth_transport_major(identity_tls_major: u32) -> u32 {
+    identity_tls_major.clamp(143, WREQ_MAX_CHROME_MAJOR)
+}
+
+#[cfg(feature = "stealth")]
+fn wreq_profile_for_major(major: u32) -> wreq_util::Profile {
+    match stealth_transport_major(major) {
+        143 => wreq_util::Profile::Chrome143,
+        144 => wreq_util::Profile::Chrome144,
+        146 => wreq_util::Profile::Chrome146,
+        147 => wreq_util::Profile::Chrome147,
+        148 => wreq_util::Profile::Chrome148,
+        _ => wreq_util::Profile::Chrome145,
+    }
+}
+
 /// Which Chrome header-order table a request uses. The wreq emulation
 /// defaults alone order headers sec-ch-ua*, user-agent, sec-fetch-dest/mode/
 /// site, accept, accept-encoding, accept-language, priority, and every
@@ -273,6 +297,11 @@ pub struct StealthHttpClient {
     pub in_flight: Arc<std::sync::atomic::AtomicU32>,
     user_agent: Option<String>,
     user_agent_hints: Option<(String, String)>,
+    /// TLS profile major this client was built with (for tests/reporting).
+    pub transport_major: u32,
+    /// Identity UA-CH values the UA string cannot carry.
+    pub ua_platform_version: Option<String>,
+    pub ua_full_version: Option<String>,
     /// Accept-Language matching the effective locale; the wreq emulation
     /// default is en-US regardless of identity/geoip locale.
     pub accept_language: RwLock<String>,
@@ -303,8 +332,21 @@ impl StealthHttpClient {
         proxy_url: Option<&str>,
         allow_private_network: bool,
     ) -> Self {
+        Self::with_proxy_and_transport_major(cookie_jar, proxy_url, allow_private_network, 145)
+    }
+
+    /// Stealth client whose TLS/HTTP2 emulation follows the identity's
+    /// TLS major (clamped to the newest wreq profile). The caller pairs
+    /// it with `with_user_agent(identity UA)` so the wire UA and client
+    /// hints name the identity, not the transport profile.
+    pub fn with_proxy_and_transport_major(
+        cookie_jar: Arc<CookieJar>,
+        proxy_url: Option<&str>,
+        allow_private_network: bool,
+        transport_major: u32,
+    ) -> Self {
         let emulation_opts = wreq_util::Emulation::builder()
-            .profile(wreq_util::Profile::Chrome145)
+            .profile(wreq_profile_for_major(transport_major))
             .platform(wreq_util::Platform::Windows)
             .build();
 
@@ -381,17 +423,35 @@ impl StealthHttpClient {
             in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             user_agent: None,
             user_agent_hints: None,
+            transport_major: stealth_transport_major(transport_major),
+            ua_platform_version: None,
+            ua_full_version: None,
             accept_language: RwLock::new("en-US,en;q=0.9".to_string()),
             accept_ch: AcceptChStore::default(),
             resource_loader: std::sync::Mutex::new(ResourceLoaderState::default()),
         }
     }
 
-    /// Overrides the emulation's User-Agent for every request (`--user-agent`).
-    /// `None` keeps the Chrome145/Windows emulation UA untouched.
+    /// Overrides the emulation's User-Agent for every request. This is
+    /// both the `--user-agent` override and the identity UA when the
+    /// identity is not the transport profile's own (Chrome 156 on the
+    /// Chrome 148 profile). `None` keeps the emulation UA untouched. A
+    /// non-Chrome UA gets no generated client hints.
     pub fn with_user_agent(mut self, user_agent: Option<String>) -> Self {
-        self.user_agent_hints = user_agent.as_deref().map(chrome_client_hints);
+        self.user_agent_hints = user_agent.as_deref().and_then(chrome_client_hints);
         self.user_agent = user_agent;
+        self
+    }
+
+    /// Identity UA-CH values (platform version, full build) for
+    /// Accept-CH high-entropy hints.
+    pub fn with_ua_ch_values(
+        mut self,
+        ua_platform_version: Option<String>,
+        ua_full_version: Option<String>,
+    ) -> Self {
+        self.ua_platform_version = ua_platform_version;
+        self.ua_full_version = ua_full_version;
         self
     }
 
@@ -579,7 +639,7 @@ impl StealthHttpClient {
                 self.accept_language.read().await.clone(),
             ));
         }
-        for (name, value) in self.accept_ch.hints_for(url, &user_agent) {
+        for (name, value) in self.accept_ch.hints_for(url, &user_agent, self.ua_platform_version.as_deref(), self.ua_full_version.as_deref()) {
             if !extra_headers.iter().any(|(existing, _)| existing == name) {
                 extra_headers.push((name.to_string(), value));
             }
@@ -723,10 +783,25 @@ impl StealthHttpClient {
             let supplied = request_headers.as_ref();
             let effective_headers = supplied.unwrap_or(&extra_headers);
             let header_ua = effective_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v.as_str());
-            if let Some(ua) = header_ua.or(self.user_agent.as_deref()) {
-                let computed_hints = header_ua.map(chrome_client_hints);
+            // A non-Chrome effective UA must not inherit the emulation
+            // profile's sec-ch-ua*/priority defaults. Disabling default
+            // headers drops them; accept-encoding is re-added explicitly
+            // (accept/UA/language are set by this path already, and an
+            // explicit caller sec-ch-ua still rides below).
+            let effective_ua = header_ua.or(self.user_agent.as_deref());
+            if effective_ua.is_some_and(|ua| chrome_client_hints(ua).is_none()) {
+                req = req.default_headers(false)
+                    .header("accept-encoding", "gzip, deflate, br, zstd");
+            }
+            if let Some(ua) = effective_ua {
+                let computed_hints = header_ua.and_then(chrome_client_hints);
+                let hints = if header_ua.is_some() {
+                    computed_hints.as_ref()
+                } else {
+                    self.user_agent_hints.as_ref()
+                };
                 req = req.header("user-agent", ua);
-                if let Some((sec_ch_ua, sec_ch_ua_platform)) = computed_hints.as_ref().or(self.user_agent_hints.as_ref()) {
+                if let Some((sec_ch_ua, sec_ch_ua_platform)) = hints {
                     if !effective_headers.keys().any(|name| name.eq_ignore_ascii_case("sec-ch-ua")) {
                         req = req.header("sec-ch-ua", sec_ch_ua.as_str());
                     }
@@ -747,7 +822,7 @@ impl StealthHttpClient {
                 let effective_ua = header_ua
                     .or(self.user_agent.as_deref())
                     .unwrap_or(STEALTH_USER_AGENT);
-                for (name, value) in self.accept_ch.hints_for(&current_url, effective_ua) {
+                for (name, value) in self.accept_ch.hints_for(&current_url, effective_ua, self.ua_platform_version.as_deref(), self.ua_full_version.as_deref()) {
                     // Low-entropy hints already ride the emulation defaults
                     // (or the UA-override block above); appending again would
                     // duplicate them on the wire.
@@ -989,10 +1064,23 @@ impl StealthHttpClient {
         let extra_headers = self.extra_headers.read().await;
         let header_ua = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v.as_str())
             .or_else(|| extra_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v.as_str()));
-        if let Some(ua) = header_ua.or(self.user_agent.as_deref()) {
-            let computed_hints = header_ua.map(chrome_client_hints);
+        let effective_ua = header_ua.or(self.user_agent.as_deref());
+        if effective_ua.is_some_and(|ua| chrome_client_hints(ua).is_none()) {
+            req = req.default_headers(false)
+                .header("accept-encoding", "gzip, deflate, br, zstd");
+            if !headers.keys().chain(extra_headers.keys()).any(|k| k.eq_ignore_ascii_case("accept")) {
+                req = req.header("accept", "*/*");
+            }
+        }
+        if let Some(ua) = effective_ua {
+            let computed_hints = header_ua.and_then(chrome_client_hints);
+            let hints = if header_ua.is_some() {
+                computed_hints.as_ref()
+            } else {
+                self.user_agent_hints.as_ref()
+            };
             req = req.header("user-agent", ua);
-            if let Some((sec_ch_ua, sec_ch_ua_platform)) = computed_hints.as_ref().or(self.user_agent_hints.as_ref()) {
+            if let Some((sec_ch_ua, sec_ch_ua_platform)) = hints {
                 if !headers.keys().chain(extra_headers.keys()).any(|name| name.eq_ignore_ascii_case("sec-ch-ua")) {
                     req = req.header("sec-ch-ua", sec_ch_ua.as_str());
                 }
@@ -1015,7 +1103,7 @@ impl StealthHttpClient {
             let effective_ua = header_ua
                 .or(self.user_agent.as_deref())
                 .unwrap_or(STEALTH_USER_AGENT);
-            for (name, value) in self.accept_ch.hints_for(url, effective_ua) {
+            for (name, value) in self.accept_ch.hints_for(url, effective_ua, self.ua_platform_version.as_deref(), self.ua_full_version.as_deref()) {
                 if matches!(name, "sec-ch-ua" | "sec-ch-ua-mobile" | "sec-ch-ua-platform") {
                     continue;
                 }
@@ -1107,8 +1195,8 @@ mod tests {
     use url::Url;
 
     use super::{
-        StealthHttpClient, is_tracker_blocked, send_get_with_connection_reset_retry,
-        
+        stealth_transport_major, StealthHttpClient, is_tracker_blocked,
+        send_get_with_connection_reset_retry,
     };
     use crate::client::{ObscuraNetError, SsrfGuardResolver};
     use crate::cookies::CookieJar;
@@ -1184,6 +1272,91 @@ mod tests {
                     assert_eq!(values, vec![expected], "{name}: scripted={scripted}, override={override_mode}: {wire}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn stealth_transport_major_clamps_to_closest_wreq_profile() {
+        assert_eq!(stealth_transport_major(143), 143);
+        assert_eq!(stealth_transport_major(145), 145);
+        assert_eq!(stealth_transport_major(148), 148);
+        assert_eq!(stealth_transport_major(156), 148);
+        assert_eq!(stealth_transport_major(120), 143);
+    }
+
+    #[tokio::test]
+    async fn stealth_chrome156_identity_rides_148_transport_with_156_hints() {
+        for scripted in [false, true] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut bytes = [0; 4096];
+                while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                    let n = Read::read(&mut socket, &mut bytes).unwrap();
+                    assert!(n > 0);
+                    request.extend_from_slice(&bytes[..n]);
+                }
+                Write::write_all(&mut socket, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").unwrap();
+                String::from_utf8(request).unwrap()
+            });
+            let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.8078.74 Safari/537.36";
+            let client = StealthHttpClient::with_proxy_and_transport_major(
+                Arc::new(CookieJar::new()), None, true, 148,
+            )
+            .with_user_agent(Some(ua.into()))
+            .with_ua_ch_values(Some("15.0.0".into()), Some("156.0.8078.74".into()));
+            assert_eq!(client.transport_major, 148);
+            let status = if scripted {
+                client.send_single("GET", &url, &std::collections::HashMap::new(), &[], true, true).await.unwrap().status
+            } else {
+                client.fetch(&url).await.unwrap().status
+            };
+            assert_eq!(status, 200);
+            let wire = server.join().unwrap();
+            for (name, expected) in [
+                ("user-agent", ua),
+                ("sec-ch-ua", "\"Not:A-Brand\";v=\"8\", \"Chromium\";v=\"156\", \"Google Chrome\";v=\"156\""),
+                ("sec-ch-ua-platform", "\"Windows\""),
+                ("sec-ch-ua-mobile", "?0"),
+            ] {
+                let values = wire.lines().filter_map(|line| line.split_once(':'))
+                    .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+                    .map(|(_, value)| value.trim()).collect::<Vec<_>>();
+                assert_eq!(values, vec![expected], "{name}: scripted={scripted}: {wire}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stealth_non_chrome_ua_sends_no_client_hints() {
+        for scripted in [false, true] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut bytes = [0; 4096];
+                while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                    let n = Read::read(&mut socket, &mut bytes).unwrap();
+                    assert!(n > 0);
+                    request.extend_from_slice(&bytes[..n]);
+                }
+                Write::write_all(&mut socket, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").unwrap();
+                String::from_utf8(request).unwrap()
+            });
+            let client = StealthHttpClient::with_proxy(Arc::new(CookieJar::new()), None, true)
+                .with_user_agent(Some("Obscura/0.1.0".into()));
+            let status = if scripted {
+                client.send_single("GET", &url, &std::collections::HashMap::new(), &[], true, true).await.unwrap().status
+            } else {
+                client.fetch(&url).await.unwrap().status
+            };
+            assert_eq!(status, 200);
+            let wire = server.join().unwrap();
+            assert!(wire.to_ascii_lowercase().contains("user-agent: obscura/0.1.0"), "{wire}");
+            assert!(!wire.to_ascii_lowercase().contains("sec-ch-ua"), "scripted={scripted}: {wire}");
         }
     }
 
@@ -1542,6 +1715,9 @@ mod tests {
             in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             user_agent: None,
             user_agent_hints: None,
+            transport_major: 145,
+            ua_platform_version: None,
+            ua_full_version: None,
             accept_language: tokio::sync::RwLock::new("en-US,en;q=0.9".to_string()),
             accept_ch: crate::client_hints::AcceptChStore::default(),
             resource_loader: std::sync::Mutex::new(

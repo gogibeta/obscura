@@ -3,7 +3,7 @@ use std::sync::Arc;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use obscura_dom::{parse_html, DomTree};
 use obscura_js::frame::FrameRealm;
-use obscura_js::ops::{CachedNetworkResponseBody, OriginStorage, max_live_frames, NavigationTiming, StoredNetworkResponseBody};
+use obscura_js::ops::{CachedNetworkResponseBody, OriginStorage, max_live_frames, NavigationTiming, ResourceTimingRecord, StoredNetworkResponseBody};
 use obscura_js::runtime::{HistoryUpdate, ObscuraJsRuntime};
 use obscura_net::{
     CallbackRegistry, DocumentInterruption, DocumentProgress, DocumentRequest, InterruptedDocument,
@@ -331,6 +331,11 @@ pub struct Page {
     /// latency does not incorrectly advance newly-created animations.
     document_timeline_origin: std::time::Instant,
     navigation_timing: NavigationTiming,
+    /// Completed subresource loads for PerformanceResourceTiming, retained
+    /// on the Page because the document response is recorded before the JS
+    /// realm exists; pushed into the runtime at init and live thereafter.
+    resource_timings: Vec<ResourceTimingRecord>,
+    navigation_resource: Option<ResourceTimingRecord>,
     navigation_blocked: bool,
     /// Optional page-scoped ceiling for an end-to-end navigation. Automation
     /// frontends set this from their request timeout so a caller asking for a
@@ -364,6 +369,11 @@ pub struct Page {
     // contract. Includes `Runtime.addBinding` shims so puppeteer's
     // `exposeFunction` bindings exist before inline `<script>` tags execute.
     preload_scripts: Vec<String>,
+    /// Preloads already ran for the current document (they run right
+    /// after `init_js` at navigation commit, before stylesheet/script
+    /// prefetch; `execute_scripts` only runs them as a fallback for
+    /// direct init+execute callers).
+    preloads_ran: bool,
     /// Whether at least one attached CDP session enabled the Runtime domain.
     /// Page-owned so the subscription survives replacement of the JS runtime
     /// during navigation.
@@ -1206,11 +1216,25 @@ impl Page {
             // http://, which only works when the upstream happens to be a
             // Clash-style mixed-mode proxy and breaks plain SOCKS5 servers
             // like `ssh -ND` (#160).
-            let mut client = StealthHttpClient::with_proxy(
+            // Transport profile follows the identity's TLS major
+            // (clamped to the newest wreq profile: Chrome 156 rides
+            // 148); the wire UA is the identity's, not the profile's.
+            let mut client = StealthHttpClient::with_proxy_and_transport_major(
                 context.cookie_jar.clone(),
                 context.proxy_url.as_deref(),
                 context.allow_private_network,
-            ).with_user_agent(context.user_agent_override.clone());
+                context.identity.tls_chrome_major,
+            )
+            .with_user_agent(Some(
+                context
+                    .user_agent_override
+                    .clone()
+                    .unwrap_or_else(|| context.identity.user_agent.to_string()),
+            ))
+            .with_ua_ch_values(
+                Some(context.identity.ua_platform_version.to_string()),
+                Some(context.identity.ua_full_version.to_string()),
+            );
             client.allow_file_access = context.allow_file_access;
             if let Ok(mut guard) = client.accept_language.try_write() {
                 *guard = obscura_identity::languages_for_locale(&context.locale)
@@ -1251,6 +1275,8 @@ impl Page {
             content_type: String::new(),
             document_timeline_origin: std::time::Instant::now(),
             navigation_timing: NavigationTiming::default(),
+            resource_timings: Vec::new(),
+            navigation_resource: None,
             navigation_blocked: false,
             navigation_timeout: None,
             navigation_chain_limit: None,
@@ -1267,6 +1293,7 @@ impl Page {
             blocked_url_patterns: Vec::new(),
             intercept_tx: None,
             preload_scripts: Vec::new(),
+            preloads_ran: false,
             runtime_events_enabled: std::cell::Cell::new(false),
             console_messages_enabled: std::cell::Cell::new(false),
             pending_frame_work: std::collections::VecDeque::new(),
@@ -2124,6 +2151,7 @@ impl Page {
             .await
     }
     fn init_js(&mut self) {
+        self.preloads_ran = false;
         let incomplete = self.dom.as_ref().is_some_and(DomTree::is_document_incomplete);
         // init_js is also the new-document path.  Only resume_js explicitly
         // takes these IDs out before entering here and restores them after the
@@ -2164,40 +2192,66 @@ impl Page {
         let (session_history, session_index) = self.predicted_session_history();
         rt.set_session_history(session_history, session_index, session_index);
 
-        #[cfg(feature = "stealth")]
-        if self.stealth_client.is_some() {
-            rt.set_stealth(true);
-            rt.set_user_agent(self.context.user_agent_override.as_deref().unwrap_or(obscura_net::STEALTH_USER_AGENT));
-            rt.set_platform(
-                obscura_net::STEALTH_NAVIGATOR_PLATFORM,
-                obscura_net::STEALTH_UA_PLATFORM,
-                obscura_net::STEALTH_UA_PLATFORM_VERSION,
-            );
-        } else {
-            if let Ok(ua) = self.http_client.user_agent.try_read() {
-                rt.set_user_agent(&ua);
-            }
-            rt.set_platform(
-                &self.context.platform,
-                &self.context.ua_platform,
-                &self.context.ua_platform_version,
-            );
-        }
+        // One batched identity surface: UA/platform derive from the
+        // selected identity (never transport consts), so a Chrome 156
+        // identity reports 156 in JS while its TLS rides 148. Honest
+        // mode reports the Obscura UA / Linux platform from the context.
         #[cfg(not(feature = "stealth"))]
-        {
-            if let Ok(ua) = self.http_client.user_agent.try_read() {
-                rt.set_user_agent(&ua);
-            }
-            rt.set_platform(
-                &self.context.platform,
-                &self.context.ua_platform,
-                &self.context.ua_platform_version,
-            );
-        }
-        rt.set_identity(self.context.identity);
+        let stealth_enabled = false;
+        #[cfg(feature = "stealth")]
+        let stealth_enabled = self.stealth_client.is_some();
+        let identity = self.context.identity;
+        let surface_ua = if self.context.honest {
+            self.context.user_agent.clone()
+        } else if stealth_enabled {
+            self.context
+                .user_agent_override
+                .clone()
+                .unwrap_or_else(|| identity.user_agent.to_string())
+        } else {
+            self.http_client
+                .user_agent
+                .try_read()
+                .map(|ua| ua.clone())
+                .unwrap_or_else(|_| self.context.user_agent.clone())
+        };
+        let (surface_platform, surface_ua_platform, surface_ua_platform_version) =
+            if self.context.honest {
+                (
+                    self.context.platform.as_str(),
+                    self.context.ua_platform.as_str(),
+                    self.context.ua_platform_version.as_str(),
+                )
+            } else if stealth_enabled {
+                (
+                    identity.platform,
+                    identity.ua_platform,
+                    identity.ua_platform_version,
+                )
+            } else {
+                (
+                    self.context.platform.as_str(),
+                    self.context.ua_platform.as_str(),
+                    self.context.ua_platform_version.as_str(),
+                )
+            };
         // Effective locale (geoip country / OBSCURA_LOCALE) wins over the
         // identity locale; a CDP locale override wins over both.
-        rt.set_locale(self.locale_override.as_deref().unwrap_or(&self.context.locale));
+        let surface_locale = self
+            .locale_override
+            .as_deref()
+            .unwrap_or(&self.context.locale)
+            .to_string();
+        rt.set_page_identity(obscura_js::runtime::PageIdentitySurface {
+            user_agent: &surface_ua,
+            platform: surface_platform,
+            ua_platform: surface_ua_platform,
+            ua_platform_version: surface_ua_platform_version,
+            identity,
+            locale: &surface_locale,
+            stealth: stealth_enabled,
+            honest: self.context.honest,
+        });
         if let Some((lat, lon)) = env_geolocation() {
             rt.set_geolocation(lat, lon);
         }
@@ -2241,6 +2295,12 @@ impl Page {
         }
 
         rt.set_navigation_timing(self.navigation_timing.clone());
+        if let Some(record) = &self.navigation_resource {
+            rt.set_navigation_resource(record.clone());
+        }
+        for record in &self.resource_timings {
+            rt.record_resource_timing(record.clone());
+        }
         rt.set_frame_preload_scripts(&self.preload_scripts);
         if incomplete { rt.run_incomplete_page_init(); } else { rt.run_page_init(); }
         rt.set_media_preferences(self.reduced_motion, self.dark_color_scheme);
@@ -2275,6 +2335,39 @@ impl Page {
     fn retire_prefetched_scripts(&mut self) {
         for (_, (_, abort)) in self.prefetched_scripts.drain() {
             abort.abort();
+        }
+    }
+
+    /// Run CDP preload scripts (`Page.addScriptToEvaluateOnNewDocument`)
+    /// in registration order, then initialize frames. Called immediately
+    /// after `init_js` at navigation commit, before script prefetch,
+    /// stylesheet fetching, and the iframe sweep, so preload bindings
+    /// exist before any author-observable work; author scripts still run
+    /// later in `execute_scripts`. Idempotent per document.
+    fn run_preload_scripts(&mut self) {
+        if self.preloads_ran {
+            return;
+        }
+        self.preloads_ran = true;
+        if self.preload_scripts.is_empty() {
+            return;
+        }
+        let preload_sources = self.preload_scripts.clone();
+        if let Some(js) = &mut self.js {
+            let _ = js.execute_script(
+                "<anonymous>",
+                "globalThis.__documentReadyState__ = 'loading';",
+            );
+            for source in &preload_sources {
+                if let Err(e) = js.execute_script_guarded("<anonymous>", source.as_str()) {
+                    tracing::debug!("Preload script error: {}", e);
+                }
+            }
+            let _ = js.execute_script_with_timeout(
+                "<anonymous>",
+                "globalThis.__obscura_init_frames();",
+                std::time::Duration::from_secs(5),
+            );
         }
     }
 
@@ -2678,6 +2771,7 @@ impl Page {
                 }
                 Err(error) => ("GET".into(), 0, Default::default(), 0, Some(error.to_string())),
             };
+            self.record_resource_timing(&url, "Script", status, &response_headers, body_size);
             self.network_events.push(NetworkEvent { request_id: id, intercepted: true,
                 url: url.clone(), method, resource_type: "Script".into(), status,
                 headers: Default::default(), response_headers: Arc::new(response_headers),
@@ -3070,23 +3164,11 @@ impl Page {
             );
         }
 
-        // CDP `Page.addScriptToEvaluateOnNewDocument` contract: preload
-        // sources must run BEFORE any of the page's own scripts. This is
-        // also where puppeteer's `exposeFunction` wrapper installs itself —
-        // if preload runs after page scripts, every early binding call
-        // hits an undefined function and silently no-ops.
-        let preload_sources = self.preload_scripts.clone();
-        if let Some(js) = &mut self.js {
-            for source in &preload_sources {
-                if let Err(e) = js.execute_script_guarded("<anonymous>", source.as_str()) {
-                    tracing::debug!("Preload script error: {}", e);
-                }
-            }
-            if !preload_sources.is_empty() {
-                let _ = js.execute_script_with_timeout("<anonymous>", "globalThis.__obscura_init_frames();",
-                    std::time::Duration::from_secs(5));
-            }
-        }
+        // Preloads normally already ran at navigation commit (right
+        // after init_js); this fallback covers direct init+execute
+        // callers. Either way they precede every author script, which
+        // is where puppeteer's `exposeFunction` wrapper installs itself.
+        self.run_preload_scripts();
 
         // Per-module budget. Modules on an already-rendered page are
         // enhancement, not the app: give them a short budget so one slow
@@ -4206,6 +4288,8 @@ impl Page {
     ) -> Result<(), PageError> {
         let url = Url::parse(url_str).map_err(|e| PageError::InvalidUrl(e.to_string()))?;
         self.navigation_timing = NavigationTiming::default();
+        self.resource_timings.clear();
+        self.navigation_resource = None;
 
         // The previous document's background loads end with the document.
         self.retire_render_resources();
@@ -4253,21 +4337,15 @@ impl Page {
             self.navigate_blank();
             self.referrer = referrer.to_string();
             self.init_js();
-            // Preloads (Page.addScriptToEvaluateOnNewDocument, the
-            // Runtime.addBinding shim) must run on about:blank too —
-            // puppeteer's `browser.newPage()` lands on about:blank and
-            // a follow-up `exposeFunction` is unusable otherwise.
-            let preload_sources = self.preload_scripts.clone();
+            // Preloads must run on about:blank too — puppeteer's
+            // `browser.newPage()` lands on about:blank and a follow-up
+            // `exposeFunction` is unusable otherwise.
+            self.run_preload_scripts();
             if let Some(js) = &mut self.js {
-                for source in &preload_sources {
-                    if let Err(e) = js.execute_script_guarded("<anonymous>", source.as_str()) {
-                        tracing::debug!("Preload script error on about:blank: {}", e);
-                    }
-                }
-                if !preload_sources.is_empty() {
-                    let _ = js.execute_script_with_timeout("<anonymous>", "globalThis.__obscura_init_frames();",
-                        std::time::Duration::from_secs(5));
-                }
+                let _ = js.execute_script(
+                    "<anonymous>",
+                    "globalThis.__documentReadyState__ = 'complete';",
+                );
             }
             return Ok(());
         }
@@ -4378,7 +4456,19 @@ impl Page {
         self.url = Some(if response.redirected_from.is_empty() { url.clone() } else { response.url.clone() });
         self.referrer = referrer.to_string();
         self.dom = Some(dom);
+        // Diagnostic only (never default): re-anchor the time origin at
+        // document commit so performance.now() excludes the fetch.
+        if std::env::var("OBSCURA_TIME_ORIGIN")
+            .map(|value| value.trim().eq_ignore_ascii_case("commit"))
+            .unwrap_or(false)
+        {
+            self.navigation_timing.reanchor_to_now();
+            self.navigation_timing.record("domLoading");
+        }
         self.init_js();
+        // CDP preloads run at document creation, before script prefetch,
+        // stylesheet fetching, and the iframe sweep below.
+        self.run_preload_scripts();
         // Preload-scanner overlap: script fetches run concurrent with the
         // stylesheet graph below; execution still waits for both, in
         // document order, exactly as before.
@@ -4656,6 +4746,8 @@ impl Page {
     pub fn navigate_blank(&mut self) {
         self.navigation_blocked = false;
         self.navigation_timing = NavigationTiming::default();
+        self.resource_timings.clear();
+        self.navigation_resource = None;
         self.retire_render_resources();
         self.pending_frame_work.clear();
         self.frames.clear();
@@ -5522,6 +5614,62 @@ impl Page {
         self.store_response_body(request_id, body, base64_encoded);
     }
 
+    /// Mirror a completed load into the resource-timing store JS reads
+    /// as PerformanceResourceTiming / the navigation entry. Sizes and
+    /// status are the real response's; the protocol is the scheme's
+    /// usual negotiated form (the transport does not surface ALPN).
+    fn record_resource_timing(
+        &mut self,
+        url: &str,
+        resource_type: &str,
+        status: u16,
+        response_headers: &std::collections::HashMap<String, String>,
+        body_size: usize,
+    ) {
+        let initiator = match resource_type {
+            "Document" => "navigation",
+            "Script" => "script",
+            "Stylesheet" => "css",
+            // Image/Font loads are recorded by the runtime when it
+            // applies the response; recording them again here, when the
+            // page drains Network events, would duplicate the entry.
+            "Media" => "media",
+            _ => return,
+        };
+        let header_size = response_headers
+            .iter()
+            .map(|(name, value)| name.len() + value.len() + 4)
+            .sum::<usize>()
+            + 16;
+        let protocol = if url.starts_with("https://") {
+            "h2"
+        } else if url.starts_with("http://") {
+            "http/1.1"
+        } else {
+            ""
+        };
+        let record = ResourceTimingRecord {
+            name: url.to_string(),
+            initiator_type: initiator.to_string(),
+            end_ms: self.navigation_timing.now_ms(),
+            status,
+            body_size,
+            header_size,
+            protocol: protocol.to_string(),
+        };
+        if resource_type == "Document" {
+            self.navigation_resource = Some(record.clone());
+            if let Some(js) = &self.js {
+                js.set_navigation_resource(record);
+            }
+        } else if self.resource_timings.len() < 512 {
+            self.resource_timings.push(record.clone());
+            if let Some(js) = &self.js {
+                js.record_resource_timing(record);
+            }
+        }
+    }
+
     fn record_network_event_inner(
         &mut self,
         url: &str,
@@ -5550,6 +5698,7 @@ impl Page {
             timestamp,
             error_text: None,
         });
+        self.record_resource_timing(url, resource_type, status, response_headers, body_size);
         request_id
     }
 
@@ -5700,7 +5849,9 @@ impl Page {
         }
         let started_script_ids = std::mem::take(&mut self.suspended_started_script_ids);
         let cdp_object_state = std::mem::take(&mut self.suspended_cdp_object_state);
+        let preloads_ran = self.preloads_ran;
         self.init_js();
+        self.preloads_ran = preloads_ran;
         if let Some(js) = &mut self.js {
             js.restore_started_script_ids(&started_script_ids);
             js.restore_cdp_object_state(cdp_object_state);
@@ -5994,6 +6145,93 @@ mod tests {
         assert_eq!(page.evaluate_script("navigator.userAgent").unwrap(),serde_json::json!("TestingUA/1.0"));
     }
 
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn preloads_run_in_order_before_author_scripts_once() {
+        let context = Arc::new(BrowserContext::new("preload-order".into()));
+        let mut page = Page::new("preload-order".into(), context);
+        page.add_preload_script("globalThis.__order = ['preload-1'];");
+        page.add_preload_script("globalThis.__order.push('preload-2');");
+        page.navigate(
+            "data:text/html,<script>globalThis.__order.push('author')</script>",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            page.evaluate_script("globalThis.__order").unwrap(),
+            serde_json::json!(["preload-1", "preload-2", "author"])
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn honest_identity_is_sparse_and_wins_over_stealth() {
+        std::env::set_var("OBSCURA_IDENTITY", "honest");
+        let context = Arc::new(BrowserContext::with_storage_and_network(
+            "honest".into(), None, true, None, None, false,
+        ));
+        std::env::remove_var("OBSCURA_IDENTITY");
+        assert!(context.honest);
+        assert!(!context.stealth, "honest wins over stealth");
+        assert!(context.user_agent.starts_with("Obscura/"), "{}", context.user_agent);
+        let mut page = Page::new("honest".into(), context);
+        #[cfg(feature = "stealth")]
+        assert!(page.stealth_client.is_none(), "honest uses no wreq transport");
+        page.navigate("data:text/html,<body>honest</body>").await.unwrap();
+        let surface = page.evaluate_script(
+            "(() => [navigator.userAgent, navigator.platform, navigator.vendor, \
+             navigator.userAgentData, navigator.deviceMemory, navigator.connection, \
+             navigator.pdfViewerEnabled, navigator.plugins.length, \
+             navigator.mimeTypes.length, typeof window.chrome, \
+             speechSynthesis.getVoices().length, \
+             document.createElement('canvas').getContext('webgl'), \
+             document.createElement('canvas').getContext('webgl2')])()",
+        ).unwrap();
+        let values = surface.as_array().unwrap();
+        assert!(values[0].as_str().unwrap().starts_with("Obscura/"), "{surface}");
+        assert_eq!(values[1], serde_json::json!("Linux x86_64"));
+        assert_eq!(values[2], serde_json::json!(""));
+        // undefined surfaces serialize as null through evaluate.
+        assert!(values[3].is_null(), "userAgentData: {surface}");
+        assert!(values[4].is_null(), "deviceMemory: {surface}");
+        assert!(values[5].is_null(), "connection: {surface}");
+        assert_eq!(values[6], serde_json::json!(false));
+        assert_eq!(values[7], serde_json::json!(0));
+        assert_eq!(values[8], serde_json::json!(0));
+        assert_eq!(values[9], serde_json::json!("undefined"));
+        assert_eq!(values[10], serde_json::json!(0));
+        assert!(values[11].is_null(), "webgl: {surface}");
+        assert!(values[12].is_null(), "webgl2: {surface}");
+    }
+
+    #[cfg(feature = "stealth")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn stealth_chrome156_identity_reports_156_on_148_transport() {
+        std::env::set_var("OBSCURA_STEALTH_IDENTITY", "156");
+        let context = Arc::new(BrowserContext::with_storage_and_network(
+            "stealth-156".into(), None, true, None, None, false,
+        ));
+        std::env::remove_var("OBSCURA_STEALTH_IDENTITY");
+        assert_eq!(context.identity.id, "win-chrome156-nvidia");
+        let mut page = Page::new("stealth-156".into(), context);
+        assert_eq!(page.stealth_client.as_ref().unwrap().transport_major, 148);
+        page.navigate("data:text/html,<body>156</body>").await.unwrap();
+        assert_eq!(
+            page.evaluate_script(
+                "[navigator.userAgent, navigator.platform, \
+                  navigator.userAgentData.brands, navigator.userAgentData.platform]"
+            ).unwrap(),
+            serde_json::json!([
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.8078.74 Safari/537.36",
+                "Win32",
+                [
+                    {"brand": "Not:A-Brand", "version": "8"},
+                    {"brand": "Chromium", "version": "156"},
+                    {"brand": "Google Chrome", "version": "156"}
+                ],
+                "Windows"
+            ])
+        );
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn navigation_interception_fulfills_before_transport_and_preserves_bytes() {

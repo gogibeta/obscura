@@ -21,11 +21,13 @@ const __obscuraCore = globalThis.Deno.core;
     '__obscura_errors', '__obscura_init', '__obscura_hide_list',
     '__obscura_objects', '__obscura_oid', '__obscura_ua',
     '__obscura_platform', '__obscura_ua_platform', '__obscura_ua_platform_version',
-    '__obscura_stealth', '__obscura_markTrusted', '__obscura_dispatchDomEvent', '__obscura_fireBeforeUnload', '__obscura_core_handoff',
+    '__obscura_stealth', '__obscura_honest', '__obscura_markTrusted', '__obscura_dispatchDomEvent', '__obscura_fireBeforeUnload', '__obscura_core_handoff',
     // Created by later evaluation, input and emulation paths. Register them
     // before the snapshot hide list is captured, just like the other internals.
     '__obscura_await_rejected', '__obscura_click_target',
     '__obscura_screen_emulated', '__obscura_screen_w', '__obscura_screen_h',
+    '__obscura_screen_state_w', '__obscura_screen_state_h',
+    '__obscura_screen_avail_w', '__obscura_screen_avail_h',
     '__obscura_viewport_w', '__obscura_viewport_h',
     '__obscura_frameId', '__obscura_parentFrameId', '__obscura_frameWindows',
     '__obscura_frameObjects', '__obscura_frameElements', '__obscura_deliverMessage',
@@ -233,6 +235,84 @@ Function.prototype.toString = _functionToString;
 function _markNative(fn) { if (typeof fn === 'function') _nativeFnAdd(fn); return fn; }
 // Mark a function with an exact native-code toString (used for accessors).
 function _markNativeAs(fn, str) { if (typeof fn === 'function') _nativeStrSet(fn, str); return fn; }
+// WebIDL brand checks: a platform operation/accessor invoked with a
+// receiver outside its interface throws Chrome's illegal-invocation
+// TypeError instead of answering from closure state. Wrappers keep the
+// operation's name/length and report as native code.
+function _illegalInvocation() { throw new TypeError('Illegal invocation'); }
+function _brandMethod(fn, check, key) {
+  var name = key || fn.name || '';
+  var holder = {};
+  holder[name] = function() {
+    if (!check(this)) _illegalInvocation();
+    return fn.apply(this, arguments);
+  };
+  var wrapped = holder[name];
+  try { Object.defineProperty(wrapped, 'name', { value: name, configurable: true }); } catch (e) {}
+  try { Object.defineProperty(wrapped, 'length', { value: fn.length, configurable: true }); } catch (e) {}
+  _markNative(wrapped);
+  return wrapped;
+}
+function _brandGetter(fn, check, key) {
+  var wrapped = function() {
+    if (!check(this)) _illegalInvocation();
+    return fn.call(this);
+  };
+  try { Object.defineProperty(wrapped, 'name', { value: 'get ' + key, configurable: true }); } catch (e) {}
+  _markNativeAs(wrapped, 'function get ' + key + '() { [native code] }');
+  return wrapped;
+}
+// Internal slots on platform instances stay non-enumerable so
+// Object.keys() matches Chrome (zero own enumerable props); the names
+// remain visible to getOwnPropertyNames, which is the documented
+// remainder for DOM wrappers whose _nid access is on the hot path.
+// Wrap every operation/accessor on an interface prototype with the
+// WebIDL brand check and WebIDL descriptor shape (enumerable). Internal
+// members (leading underscore) are left alone; they are not platform
+// surface and wrapping them would break internal callers.
+function _brandWrapProto(ctor) {
+  var proto = ctor.prototype;
+  var check = function(receiver) { return receiver instanceof ctor; };
+  var keys = Object.getOwnPropertyNames(proto);
+  for (var i = 0; i < keys.length; i++) {
+    var key = keys[i];
+    if (key === 'constructor' || key.charAt(0) === '_') continue;
+    var d = Object.getOwnPropertyDescriptor(proto, key);
+    if (!d || !d.configurable) continue;
+    try {
+      if (typeof d.value === 'function') {
+        Object.defineProperty(proto, key, {
+          value: _brandMethod(d.value, check, key), writable: true,
+          enumerable: true, configurable: true,
+        });
+      } else if (d.get || d.set) {
+        Object.defineProperty(proto, key, {
+          get: d.get ? _brandGetter(d.get, check, key) : undefined,
+          set: d.set ? _brandSetter(d.set, check, key) : undefined,
+          enumerable: true, configurable: true,
+        });
+      }
+    } catch (e) {}
+  }
+}
+function _internalSlots(obj, names) {
+  for (var i = 0; i < names.length; i++) {
+    try {
+      Object.defineProperty(obj, names[i], {
+        value: undefined, writable: true, enumerable: false, configurable: true,
+      });
+    } catch (e) {}
+  }
+}
+function _brandSetter(fn, check, key) {
+  var wrapped = function(value) {
+    if (!check(this)) _illegalInvocation();
+    return fn.call(this, value);
+  };
+  try { Object.defineProperty(wrapped, 'name', { value: 'set ' + key, configurable: true }); } catch (e) {}
+  _markNativeAs(wrapped, 'function set ' + key + '() { [native code] }');
+  return wrapped;
+}
 _nativeFnAdd(_functionToString);
 
 // unusualWindowProperties: obscura's internal globals are made non-enumerable
@@ -404,7 +484,7 @@ async function __fetchDynClassicScript(task) {
       task.url, "GET", "{}", new Uint8Array(0), task.pageOrigin, "no-cors", "same-origin", "Script"
     );
     const parsed = JSON.parse(raw);
-    if (globalThis.__recordResourceTiming) __recordResourceTiming(task.url, 'script', _rt0, performance.now() - _rt0, parsed.status, (parsed.body || '').length);
+    if (globalThis.__recordResourceTiming) __recordResourceTiming(task.url, 'script', _rt0, performance.now() - _rt0, parsed.status, (parsed.body || '').length, parsed.headers);
     // The HTML script-fetch algorithm treats an unsuccessful HTTP response
     // as a network error. Evaluating its response body is both observably
     // unlike browsers and dangerous: JSON error payloads and diagnostic HTML
@@ -643,7 +723,7 @@ async function _fetchLinkedCss(url, pageOrigin, depth = 0, seen = new Set()) {
     url, "GET", "{}", new Uint8Array(0), pageOrigin, "no-cors", "same-origin", "Stylesheet"
   );
   const parsed = JSON.parse(raw);
-  if (globalThis.__recordResourceTiming) __recordResourceTiming(url, 'css', _rt0, performance.now() - _rt0, parsed.status, (parsed.body || '').length);
+  if (globalThis.__recordResourceTiming) __recordResourceTiming(url, 'css', _rt0, performance.now() - _rt0, parsed.status, (parsed.body || '').length, parsed.headers);
   if (parsed.blocked || parsed.status >= 400 || parsed.status === 0) {
     throw new Error("Stylesheet fetch failed: " + url);
   }
@@ -774,7 +854,10 @@ function _fpSeedFromIdentity() {
   let parts = [];
   try {
     if (typeof _identityValue === 'function') {
-      for (const name of ['userAgent', 'gpuVendor', 'gpuRenderer', 'hardwareConcurrency', 'deviceMemory', 'platform']) {
+      // Device traits only, never the UA string: a Chrome major bump on
+      // the same recorded device must not re-roll the canvas hash or the
+      // other seed-derived surfaces.
+      for (const name of ['identityId', 'gpuVendor', 'gpuRenderer', 'hardwareConcurrency', 'deviceMemory', 'platform']) {
         const value = _identityValue(name);
         if (value !== null && value !== undefined) parts.push(String(value));
       }
@@ -2349,13 +2432,18 @@ function _domEventDispatch(target, event, authorDispatch = false) {
 // exist (YouTube webcomponents-sd died there, rich-grid never rendered).
 class EventTarget {
   addEventListener(type, callback, options) {
-    _eventTargetAdd(this == null ? globalThis : this, type, callback, options);
+    const target = this == null ? globalThis : this;
+    if (!(target instanceof EventTarget)) _illegalInvocation();
+    _eventTargetAdd(target, type, callback, options);
   }
   removeEventListener(type, callback, options) {
-    _eventTargetRemove(this == null ? globalThis : this, type, callback, options);
+    const target = this == null ? globalThis : this;
+    if (!(target instanceof EventTarget)) _illegalInvocation();
+    _eventTargetRemove(target, type, callback, options);
   }
   dispatchEvent(event) {
     const target = this == null ? globalThis : this;
+    if (!(target instanceof EventTarget)) _illegalInvocation();
     // DOM nodes dispatch through the propagation path; plain targets and
     // window dispatch to their own listeners only.
     if (target !== globalThis && target._nid !== undefined && target.nodeType !== undefined) {
@@ -3161,7 +3249,12 @@ class Node extends EventTarget {
   static DOCUMENT_POSITION_CONTAINED_BY = 16;
   static DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC = 32;
 
-  constructor(nid) { super(); this._nid = nid; this._treeFrameId = _realmFrameId; }
+  constructor(nid) {
+    super();
+    _internalSlots(this, ['_nid', '_treeFrameId', '_treeParent', '_treeParentEpoch',
+      '_treeConnected', '_treeConnectedEpoch', '_treeDetachedExact', '_shadowParent']);
+    this._nid = nid; this._treeFrameId = _realmFrameId;
+  }
   get nodeType() { return +_dom("node_type", this._nid); }
   get nodeName() { return _domParse("node_name", this._nid) || ""; }
   get ownerDocument() { return _nodeDocumentOf(this); }
@@ -4463,6 +4556,8 @@ class Element extends Node {
     const matchesUpgrade = entry && new.target === entry.constructor;
     const upgrading = matchesUpgrade && !entry.constructed ? entry.element : null;
     super(upgrading ? upgrading._nid : nid);
+    _internalSlots(this, ['_tagName', '_lname', '_ns', '_nsCache', '_prefix',
+      '_nullNamespaceAttrs']);
     if (matchesUpgrade && entry.constructed) {
       throw new TypeError("Custom element is already being constructed");
     }
@@ -6821,6 +6916,8 @@ function _documentPart(receiver, name, command) {
 class Document extends Node {
   constructor(nid) {
     super(nid);
+    _internalSlots(this, ['_timeline', '_doctype', '_effectiveDomain',
+      '_documentEncoding', '_implementation', '_styleSheetList', '_fonts']);
     _setDocumentRootState(_documentInstances, this, { nid:typeof nid === 'number' ? nid : -1, element:false });
   }
   get timeline() {
@@ -8885,7 +8982,9 @@ for (let i = 0; i < 50; i++) {
 
 // Navigator constructor so that typeof Navigator !== 'undefined' and
 // navigatorPrototype checks don't throw a ReferenceError.
-function Navigator() {}
+function Navigator() {
+  throw new TypeError("Failed to construct 'Navigator': Illegal constructor");
+}
 _markNative(Navigator);
 
 // PluginArray must exist before navigator is built so the plugins getter can use it.
@@ -8964,39 +9063,29 @@ globalThis.Plugin = Plugin;
 globalThis.MimeType = MimeType;
 globalThis.MimeTypeArray = MimeTypeArray;
 
-class NetworkInformation {
-  constructor() { this._listeners = Object.create(null); }
+var _connectionHandlers = Object.create(null);
+var _connectionToken = {};
+class NetworkInformation extends EventTarget {
+  constructor(token) {
+    super();
+    if (token !== _connectionToken) {
+      throw new TypeError("Failed to construct 'NetworkInformation': Illegal constructor");
+    }
+  }
   get downlink() { return 10; }
   get downlinkMax() { return Infinity; }
   get effectiveType() { return '4g'; }
   get rtt() { return 50; }
   get saveData() { return false; }
   get type() { return undefined; }
-  get onchange() { return this._onchange || null; }
-  set onchange(v) { this._onchange = typeof v === "function" ? v : null; }
-  get ontypechange() { return this._ontypechange || null; }
-  set ontypechange(v) { this._ontypechange = typeof v === "function" ? v : null; }
-  addEventListener(type, listener) {
-    if (typeof listener !== "function") return;
-    (this._listeners[type] || (this._listeners[type] = [])).push(listener);
-  }
-  removeEventListener(type, listener) {
-    const listeners = this._listeners[type];
-    if (listeners) this._listeners[type] = listeners.filter((item) => item !== listener);
-  }
-  dispatchEvent(event) {
-    _demoteAuthorEvent(event);
-    if (!event || !event.type) return true;
-    for (const listener of this._listeners[event.type] || []) {
-      try { listener.call(this, event); } catch (error) { console.error(error); }
-    }
-    const handler = this["on" + event.type];
-    if (typeof handler === "function") {
-      try { handler.call(this, event); } catch (error) { console.error(error); }
-    }
-    return !event.defaultPrevented;
-  }
+  get onchange() { return _connectionHandlers.change || null; }
+  set onchange(v) { _connectionHandlers.change = typeof v === "function" ? v : null; }
+  get ontypechange() { return _connectionHandlers.typechange || null; }
+  set ontypechange(v) { _connectionHandlers.typechange = typeof v === "function" ? v : null; }
 }
+Object.defineProperty(NetworkInformation.prototype, Symbol.toStringTag,
+  { value: 'NetworkInformation', configurable: true });
+_brandWrapProto(NetworkInformation);
 _markNative(NetworkInformation);
 globalThis.NetworkInformation = NetworkInformation;
 
@@ -9043,6 +9132,14 @@ function _identityValue(name) {
   }
 }
 
+// Honest sparse identity (--identity honest): surfaces a sparse engine
+// would not have report absent instead of fabricated Chrome values.
+// The Rust state is authoritative; the global is the frame-realm copy.
+function _honest() {
+  if (globalThis.__obscura_honest) return true;
+  return _identityValue('honest') === true;
+}
+
 // Fingerprint surfaces (UA, plugins, webdriver, etc.) live on the prototype
 // hop below, not as own props here: own accessors are a bot tell.
 function _swRegistration() {
@@ -9055,10 +9152,95 @@ function _swRegistration() {
       getState(){return Promise.resolve({enabled:false,headerValue:''});} } };
 }
 if (typeof globalThis.caches === 'undefined') {
+  // In-memory CacheStorage: advertised caches must retain responses, or
+  // feature detection selects a broken persistence path. Entries live
+  // for the document's lifetime, keyed by absolute request URL.
+  var _cacheStores = new Map();
+  var _cacheState = new WeakMap();
+  var _cacheKey = function(request) {
+    var url = typeof request === 'string' ? request
+      : (request && request.url) || String(request);
+    try { return new URL(url, globalThis.location.href).href; }
+    catch (e) { return url; }
+  };
+  var _cacheResponse = function(entry) {
+    return new Response(entry.body, {
+      status: entry.status, statusText: entry.statusText,
+      headers: entry.headers,
+    });
+  };
+  globalThis.Cache = class Cache {
+    constructor() {
+      throw new TypeError("Failed to construct 'Cache': Illegal constructor");
+    }
+    async match(request) {
+      var entry = _cacheState.get(this).get(_cacheKey(request));
+      return entry ? _cacheResponse(entry) : undefined;
+    }
+    async matchAll(request) {
+      var store = _cacheState.get(this);
+      if (request === undefined) {
+        return Array.from(store.values()).map(_cacheResponse);
+      }
+      var entry = store.get(_cacheKey(request));
+      return entry ? [_cacheResponse(entry)] : [];
+    }
+    async put(request, response) {
+      var body = await response.clone().text();
+      var headers = {};
+      try {
+        response.headers.forEach(function(value, name) {
+          headers[name] = value;
+        });
+      } catch (e) {}
+      _cacheState.get(this).set(_cacheKey(request), {
+        body: body, status: response.status,
+        statusText: response.statusText || '', headers: headers,
+      });
+    }
+    async add(request) {
+      var response = await fetch(request);
+      if (!response.ok) {
+        throw new TypeError('Cache.add(): request failed');
+      }
+      return this.put(request, response);
+    }
+    async addAll(requests) {
+      for (var request of requests) await this.add(request);
+    }
+    async delete(request) {
+      return _cacheState.get(this).delete(_cacheKey(request));
+    }
+    async keys(request) {
+      var store = _cacheState.get(this);
+      var urls = request === undefined
+        ? Array.from(store.keys())
+        : (store.has(_cacheKey(request)) ? [_cacheKey(request)] : []);
+      return urls.map(function(url) { return new Request(url); });
+    }
+  };
+  Object.defineProperty(Cache.prototype, Symbol.toStringTag,
+    { value: 'Cache', configurable: true });
+  _brandWrapProto(Cache);
+  _markNative(Cache);
   globalThis.caches = {
-    open(){ return Promise.reject(new DOMException('Cache storage is not available', 'NotSupportedError')); },
-    has(){ return Promise.resolve(false); }, keys(){ return Promise.resolve([]); },
-    delete(){ return Promise.resolve(false); }, match(){ return Promise.resolve(undefined); },
+    open(name) {
+      name = String(name);
+      if (!_cacheStores.has(name)) _cacheStores.set(name, new Map());
+      var cache = Object.create(Cache.prototype);
+      _cacheState.set(cache, _cacheStores.get(name));
+      return Promise.resolve(cache);
+    },
+    has(name) { return Promise.resolve(_cacheStores.has(String(name))); },
+    keys() { return Promise.resolve(Array.from(_cacheStores.keys())); },
+    delete(name) { return Promise.resolve(_cacheStores.delete(String(name))); },
+    async match(request) {
+      for (var store of _cacheStores.values()) {
+        var entry = store.get(_cacheKey(request));
+        if (entry) return _cacheResponse(entry);
+      }
+      return undefined;
+    },
   };
 }
 if (typeof globalThis.trustedTypes === 'undefined') {
@@ -9080,8 +9262,9 @@ if (typeof globalThis.trustedTypes === 'undefined') {
 // navigator -> Navigator.prototype -> Object.prototype. Own enumerable
 // props (and an extra prototype hop) are a one-read bot tell, so the
 // instance stays empty and everything below defines onto the prototype.
-globalThis.navigator = {};
-Object.setPrototypeOf(globalThis.navigator, Navigator.prototype);
+var _navigator = {};
+Object.setPrototypeOf(_navigator, Navigator.prototype);
+globalThis.navigator = _navigator;
 Object.defineProperty(Navigator.prototype, Symbol.toStringTag, {
   value: 'Navigator', configurable: true,
 });
@@ -9097,11 +9280,10 @@ function _markObjectMethods(obj) {
 }
 // Define a singleton-valued Navigator attribute (mediaDevices, storage, ...)
 // as a prototype getter, WebIDL-shaped: enumerable + configurable.
+function _isNavigator(receiver) { return receiver instanceof Navigator; }
 function _navDefineGetter(key, value) {
   _markObjectMethods(value);
-  var getter = { get: function() { return value; } }.get;
-  try { Object.defineProperty(getter, 'name', { value: 'get ' + key, configurable: true }); } catch (e) {}
-  _markNativeAs(getter, 'function get ' + key + '() { [native code] }');
+  var getter = _brandGetter(function() { return value; }, _isNavigator, key);
   Object.defineProperty(Navigator.prototype, key, {
     get: getter, set: undefined, enumerable: true, configurable: true,
   });
@@ -9205,8 +9387,16 @@ var _geolocation = {
 };
 var _storageManager = {
   estimate() {
+    // Fresh origin: usage is effectively zero and the quota is the
+    // identity's disk-derived allowance, not an exact power-of-two
+    // constant every install shares. Chrome reports quota as usage plus
+    // a per-device headroom that varies with free disk; derive that
+    // headroom (8-32 GiB, byte-granular) from the identity seed so it is
+    // stable for one device and different across devices.
     var usage = Math.floor(_fpRand(640) * 1024);
-    return Promise.resolve({ quota: 10737418240, usage: usage,
+    var headroom = Math.floor((8 + _fpRand(641) * 24) * 1073741824) +
+      Math.floor(_fpRand(642) * 1048576);
+    return Promise.resolve({ quota: usage + headroom, usage: usage,
       usageDetails: { indexedDB: usage, caches: 0, serviceWorkerRegistrations: 0 } });
   },
   persist() { return Promise.resolve(false); },
@@ -9220,17 +9410,16 @@ var _storageManager = {
   var _navProto = Navigator.prototype;
 
   function defGetter(key, fn) {
-    try { Object.defineProperty(fn, 'name', { value: 'get ' + key, configurable: true }); } catch (e) {}
-    _markNativeAs(fn, 'function get ' + key + '() { [native code] }');
     Object.defineProperty(_navProto, key, {
-      get: fn, set: undefined, enumerable: true, configurable: true,
+      get: _brandGetter(fn, _isNavigator, key), set: undefined,
+      enumerable: true, configurable: true,
     });
   }
 
   function defMethod(key, fn) {
-    _markNative(fn);
     Object.defineProperty(_navProto, key, {
-      value: fn, writable: true, enumerable: true, configurable: true,
+      value: _brandMethod(fn, _isNavigator, key),
+      writable: true, enumerable: true, configurable: true,
     });
   }
 
@@ -9243,14 +9432,39 @@ var _storageManager = {
   _navDefineGetter('permissions', _permissions);
   _navDefineGetter('geolocation', _geolocation);
   _navDefineGetter('storage', _storageManager);
+  var _batteryHandlers = Object.create(null);
+  var _batteryToken = {};
+  class BatteryManager extends EventTarget {
+    constructor(token) {
+      super();
+      if (token !== _batteryToken) {
+        throw new TypeError("Failed to construct 'BatteryManager': Illegal constructor");
+      }
+    }
+    get charging() { return _fp('batteryCharging'); }
+    get chargingTime() { return _fp('batteryCharging') ? 0 : Infinity; }
+    get dischargingTime() {
+      return _fp('batteryCharging') ? Infinity
+        : Math.floor(3600 + _fpRand(250) * 7200);
+    }
+    get level() { return _fp('batteryLevel'); }
+    get onchargingchange() { return _batteryHandlers.chargingchange || null; }
+    set onchargingchange(v) { _batteryHandlers.chargingchange = typeof v === 'function' ? v : null; }
+    get onchargingtimechange() { return _batteryHandlers.chargingtimechange || null; }
+    set onchargingtimechange(v) { _batteryHandlers.chargingtimechange = typeof v === 'function' ? v : null; }
+    get ondischargingtimechange() { return _batteryHandlers.dischargingtimechange || null; }
+    set ondischargingtimechange(v) { _batteryHandlers.dischargingtimechange = typeof v === 'function' ? v : null; }
+    get onlevelchange() { return _batteryHandlers.levelchange || null; }
+    set onlevelchange(v) { _batteryHandlers.levelchange = typeof v === 'function' ? v : null; }
+  }
+  Object.defineProperty(BatteryManager.prototype, Symbol.toStringTag,
+    { value: 'BatteryManager', configurable: true });
+  _brandWrapProto(BatteryManager);
+  _markNative(BatteryManager);
+  globalThis.BatteryManager = BatteryManager;
+  var _battery = new BatteryManager(_batteryToken);
   defMethod('getBattery', function getBattery() {
-    return Promise.resolve({ charging: _fp('batteryCharging'),
-      chargingTime: _fp('batteryCharging') ? 0 : Infinity,
-      dischargingTime: _fp('batteryCharging') ? Infinity : Math.floor(3600 + _fpRand(250) * 7200),
-      level: _fp('batteryLevel'), addEventListener(){}, removeEventListener(){},
-      dispatchEvent(event){_demoteAuthorEvent(event);return true;},
-      onchargingchange: null, onchargingtimechange: null,
-      ondischargingtimechange: null, onlevelchange: null });
+    return Promise.resolve(_battery);
   });
   defMethod('getGamepads', function getGamepads() { return [null, null, null, null]; });
   defMethod('sendBeacon', function sendBeacon() { return true; });
@@ -9303,8 +9517,10 @@ var _storageManager = {
   _pdfMimeTypes[0].enabledPlugin = _plugins[0];
   _pdfMimeTypes[1].enabledPlugin = _plugins[0];
   var _mimeTypes = new MimeTypeArray(_pdfMimeTypes);
-  defGetter('plugins', function() { return _plugins; });
-  defGetter('mimeTypes', function() { return _mimeTypes; });
+  var _emptyPlugins = new PluginArray([]);
+  var _emptyMimeTypes = new MimeTypeArray([]);
+  defGetter('plugins', function() { return _honest() ? _emptyPlugins : _plugins; });
+  defGetter('mimeTypes', function() { return _honest() ? _emptyMimeTypes : _mimeTypes; });
 
   // Identity-backed values come from Rust state via op_identity_value;
   // the __obscura_* globals remain only as the no-identity fallback.
@@ -9313,6 +9529,7 @@ var _storageManager = {
     return v === null ? (globalThis.__obscura_hw || 8) : v;
   });
   defGetter('deviceMemory', function() {
+    if (_honest()) return undefined;
     var v = _identityValue('deviceMemory');
     return v === null ? (globalThis.__obscura_mem || 8) : v;
   });
@@ -9325,21 +9542,24 @@ var _storageManager = {
   // Chrome exposes these on Navigator.prototype, not as own data props.
   defGetter('onLine', function() { return true; });
   defGetter('cookieEnabled', function() { return true; });
-  defGetter('vendor', function() { return "Google Inc."; });
+  defGetter('vendor', function() { return _honest() ? '' : "Google Inc."; });
   defGetter('product', function() { return "Gecko"; });
   defGetter('productSub', function() { return "20030107"; });
   defGetter('doNotTrack', function() { return null; });
-  defGetter('pdfViewerEnabled', function() { return true; });
-  var _connection = new NetworkInformation();
-  defGetter('connection', function() { return _connection; });
+  defGetter('pdfViewerEnabled', function() { return !_honest(); });
+  var _connection = new NetworkInformation(_connectionToken);
+  defGetter('connection', function() { return _honest() ? undefined : _connection; });
 
-  var _userAgentData = {
-    get brands() { return _uaBrands(); },
+  class NavigatorUAData {
+    constructor() {
+      throw new TypeError("Failed to construct 'NavigatorUAData': Illegal constructor");
+    }
+    get brands() { return _uaBrands(); }
     get mobile() {
       var v = _identityValue('uaMobile');
       return v === null ? false : v;
-    },
-    get platform() { return _identityValue('uaPlatform') || globalThis.__obscura_ua_platform || "Windows"; },
+    }
+    get platform() { return _identityValue('uaPlatform') || globalThis.__obscura_ua_platform || "Windows"; }
     getHighEntropyValues(hints) {
       // Low-entropy values are always present; high-entropy values only
       // when hinted, matching Chrome's UADataValues shape.
@@ -9366,12 +9586,18 @@ var _storageManager = {
       if (wanted.wow64) result.wow64 = _identityValue('uaWow64') || false;
       if (wanted.formFactors) result.formFactors = _identityValue('uaFormFactors') || ["Desktop"];
       return Promise.resolve(result);
-    },
-    toJSON() { return {brands:this.brands,mobile:this.mobile,platform:this.platform}; },
-  };
-  _markNative(_userAgentData.getHighEntropyValues);
-  _markNative(_userAgentData.toJSON);
-  defGetter('userAgentData', function() { return _userAgentData; });
+    }
+    toJSON() { return {brands:this.brands,mobile:this.mobile,platform:this.platform}; }
+  }
+  Object.defineProperty(NavigatorUAData.prototype, Symbol.toStringTag,
+    { value: 'NavigatorUAData', configurable: true });
+  _brandWrapProto(NavigatorUAData);
+  _markNative(NavigatorUAData);
+  globalThis.NavigatorUAData = NavigatorUAData;
+  var _userAgentData = Object.create(NavigatorUAData.prototype);
+  defGetter('userAgentData', function() {
+    return _honest() ? undefined : _userAgentData;
+  });
 
   defMethod('canShare', function canShare(data) {
     if (!data || typeof data !== 'object') return false;
@@ -9397,13 +9623,45 @@ var _storageManager = {
   // Device APIs present in Chrome desktop but with no device/permission here:
   // shapes resolve/reject the way a no-device, no-gesture Chrome does.
   function _deviceApi(name, methods) {
-    var cls = class extends EventTarget {};
+    var token = {};
+    var cls = class extends EventTarget {
+      constructor(t) {
+        super();
+        if (t !== token) {
+          throw new TypeError("Failed to construct '" + name + "': Illegal constructor");
+        }
+      }
+    };
     Object.defineProperty(cls, 'name', { value: name });
-    Object.assign(cls.prototype, methods);
+    var check = function(receiver) { return receiver instanceof cls; };
+    for (var key of Object.keys(methods)) {
+      var value = methods[key];
+      if (typeof value === 'function') {
+        Object.defineProperty(cls.prototype, key, {
+          value: _brandMethod(value, check, key), writable: true,
+          enumerable: true, configurable: true,
+        });
+      } else {
+        // Readonly attributes and event-handler slots are prototype
+        // accessors in Chrome, not data properties.
+        (function(k, stored) {
+          var descriptor = {
+            get: _brandGetter(function() { return stored; }, check, k),
+            enumerable: true, configurable: true,
+          };
+          if (k.startsWith('on')) {
+            descriptor.set = _brandSetter(function(v) {
+              stored = typeof v === 'function' ? v : null;
+            }, check, k);
+          }
+          Object.defineProperty(cls.prototype, k, descriptor);
+        })(key, value);
+      }
+    }
     Object.defineProperty(cls.prototype, Symbol.toStringTag, { value: name, configurable: true });
     _markNative(cls);
     globalThis[name] = cls;
-    return new cls();
+    return new cls(token);
   }
   var _notFound = function(msg) { return Promise.reject(new DOMException(msg, 'NotFoundError')); };
   var _bluetooth = _deviceApi('Bluetooth', {
@@ -9434,40 +9692,360 @@ var _storageManager = {
   defGetter('hid', function() { return _hid; });
 
   class UserActivation {
+    constructor() {
+      throw new TypeError("Failed to construct 'UserActivation': Illegal constructor");
+    }
     get hasBeenActive() { return !!_hasStickyActivation; }
     get isActive() { return _lastActivationAt > 0 && (Date.now() - _lastActivationAt) < 5000; }
   }
   Object.defineProperty(UserActivation.prototype, Symbol.toStringTag, { value: 'UserActivation', configurable: true });
+  _brandWrapProto(UserActivation);
   _markNative(UserActivation);
   globalThis.UserActivation = UserActivation;
-  var _userActivation = new UserActivation();
+  var _userActivation = Object.create(UserActivation.prototype);
   defGetter('userActivation', function() { return _userActivation; });
 
   class Scheduling {
+    constructor() {
+      throw new TypeError("Failed to construct 'Scheduling': Illegal constructor");
+    }
     isInputPending() { return false; }
   }
   Object.defineProperty(Scheduling.prototype, Symbol.toStringTag, { value: 'Scheduling', configurable: true });
-  _markNative(Scheduling); _markNative(Scheduling.prototype.isInputPending);
+  _brandWrapProto(Scheduling);
+  _markNative(Scheduling);
   globalThis.Scheduling = Scheduling;
-  var _scheduling = new Scheduling();
+  var _scheduling = Object.create(Scheduling.prototype);
   defGetter('scheduling', function() { return _scheduling; });
 
+  var _storageBucketNames = new WeakMap();
+  var _storageBucketToken = {};
   class StorageBucket {
-    constructor(name) { this.name = name; }
+    constructor(name, token) {
+      if (token !== _storageBucketToken) {
+        throw new TypeError("Failed to construct 'StorageBucket': Illegal constructor");
+      }
+      _storageBucketNames.set(this, name);
+    }
+    get name() { return _storageBucketNames.get(this); }
     estimate() { return globalThis.navigator.storage.estimate(); }
     persisted() { return Promise.resolve(false); }
     persist() { return Promise.resolve(false); }
     getDirectory() { return Promise.reject(new DOMException('The operation is not supported.', 'NotSupportedError')); }
   }
   Object.defineProperty(StorageBucket.prototype, Symbol.toStringTag, { value: 'StorageBucket', configurable: true });
+  _brandWrapProto(StorageBucket);
   _markNative(StorageBucket);
   globalThis.StorageBucket = StorageBucket;
   var _storageBuckets = {
-    open: _markNative(function open(name) { return Promise.resolve(new StorageBucket(String(name))); }),
+    open: _markNative(function open(name) { return Promise.resolve(new StorageBucket(String(name), _storageBucketToken)); }),
     keys: _markNative(function keys() { return Promise.resolve([]); }),
     delete: _markNative(function deleteBucket() { return Promise.resolve(false); }),
   };
   defGetter('storageBuckets', function() { return _storageBuckets; });
+
+  // Singleton platform objects whose members live on the interface
+  // prototype with brand checks, as in Chrome. Data members become
+  // prototype accessors backed by closure storage; event-handler slots
+  // and named writable attributes get setters.
+  function _platformSingleton(name, members, isEventTarget, writable) {
+    var token = {};
+    var cls = isEventTarget
+      ? class extends EventTarget {
+          constructor(t) {
+            super();
+            if (t !== token) {
+              throw new TypeError("Failed to construct '" + name + "': Illegal constructor");
+            }
+          }
+        }
+      : class {
+          constructor(t) {
+            if (t !== token) {
+              throw new TypeError("Failed to construct '" + name + "': Illegal constructor");
+            }
+          }
+        };
+    Object.defineProperty(cls, 'name', { value: name });
+    var check = function(receiver) { return receiver instanceof cls; };
+    for (var key of Object.keys(members)) {
+      var desc = Object.getOwnPropertyDescriptor(members, key);
+      if (desc.get || desc.set) {
+        Object.defineProperty(cls.prototype, key, {
+          get: desc.get ? _brandGetter(desc.get, check, key) : undefined,
+          set: desc.set ? _brandSetter(desc.set, check, key) : undefined,
+          enumerable: true, configurable: true,
+        });
+      } else if (typeof desc.value === 'function') {
+        Object.defineProperty(cls.prototype, key, {
+          value: _brandMethod(desc.value, check, key), writable: true,
+          enumerable: true, configurable: true,
+        });
+      } else {
+        (function(k, stored) {
+          var descriptor = {
+            get: _brandGetter(function() { return stored; }, check, k),
+            enumerable: true, configurable: true,
+          };
+          if (k.startsWith('on') || (writable && writable.includes(k))) {
+            descriptor.set = _brandSetter(function(v) { stored = v; }, check, k);
+          }
+          Object.defineProperty(cls.prototype, k, descriptor);
+        })(key, desc.value);
+      }
+    }
+    Object.defineProperty(cls.prototype, Symbol.toStringTag,
+      { value: name, configurable: true });
+    _markNative(cls);
+    globalThis[name] = cls;
+    return new cls(token);
+  }
+
+  var _mediaMetadataState = new WeakMap();
+  class MediaMetadata {
+    constructor(init) {
+      init = init || {};
+      _mediaMetadataState.set(this, {
+        title: init.title !== undefined ? String(init.title) : '',
+        artist: init.artist !== undefined ? String(init.artist) : '',
+        album: init.album !== undefined ? String(init.album) : '',
+        artwork: Array.isArray(init.artwork) ? init.artwork.slice() : [],
+      });
+    }
+    get title() { return _mediaMetadataState.get(this).title; }
+    set title(v) { _mediaMetadataState.get(this).title = String(v); }
+    get artist() { return _mediaMetadataState.get(this).artist; }
+    set artist(v) { _mediaMetadataState.get(this).artist = String(v); }
+    get album() { return _mediaMetadataState.get(this).album; }
+    set album(v) { _mediaMetadataState.get(this).album = String(v); }
+    get artwork() { return _mediaMetadataState.get(this).artwork; }
+    set artwork(v) { _mediaMetadataState.get(this).artwork = Array.isArray(v) ? v.slice() : []; }
+  }
+  Object.defineProperty(MediaMetadata.prototype, Symbol.toStringTag,
+    { value: 'MediaMetadata', configurable: true });
+  _brandWrapProto(MediaMetadata);
+  _markNative(MediaMetadata);
+  globalThis.MediaMetadata = MediaMetadata;
+
+  var _mediaSessionState = { metadata: null, playbackState: 'none', handlers: Object.create(null) };
+  var _mediaSession = _platformSingleton('MediaSession', {
+    get metadata() { return _mediaSessionState.metadata; },
+    set metadata(v) {
+      if (v !== null && !(v instanceof MediaMetadata)) {
+        throw new TypeError("Failed to set the 'metadata' property on 'MediaSession': The provided value is not of type 'MediaMetadata'.");
+      }
+      _mediaSessionState.metadata = v;
+    },
+    get playbackState() { return _mediaSessionState.playbackState; },
+    set playbackState(v) {
+      if (v !== 'none' && v !== 'paused' && v !== 'playing') {
+        throw new TypeError("Failed to set the 'playbackState' property on 'MediaSession': The provided value '" + String(v) + "' is not a valid enum value of type MediaSessionPlaybackState.");
+      }
+      _mediaSessionState.playbackState = v;
+    },
+    setActionHandler(action, handler) {
+      var actions = ['play', 'pause', 'seekbackward', 'seekforward', 'previoustrack',
+        'nexttrack', 'skipad', 'stop', 'seekto', 'togglemicrophone', 'togglecamera',
+        'hangup', 'previousslide', 'nextslide', 'enterpictureinpicture'];
+      if (!actions.includes(action)) {
+        throw new TypeError("Failed to execute 'setActionHandler' on 'MediaSession': The provided value '" + String(action) + "' is not a valid enum value of type MediaSessionAction.");
+      }
+      _mediaSessionState.handlers[action] =
+        typeof handler === 'function' ? handler : null;
+    },
+    setPositionState(state) {
+      if (state && state.duration !== undefined &&
+          !(Number(state.duration) >= 0)) {
+        throw new TypeError("Failed to execute 'setPositionState' on 'MediaSession': The duration must be a non-negative number.");
+      }
+    },
+    setCameraActive(active) { return Promise.resolve(); },
+    setMicrophoneActive(active) { return Promise.resolve(); },
+  }, false);
+  defGetter('mediaSession', function() { return _mediaSession; });
+
+  var _xr = _platformSingleton('XRSystem', {
+    isSessionSupported(mode) { return Promise.resolve(false); },
+    requestSession(mode, options) {
+      return Promise.reject(new DOMException(
+        'The specified session configuration is not supported.', 'NotSupportedError'));
+    },
+    ondevicechange: null,
+  }, true);
+  defGetter('xr', function() { return _xr; });
+
+  defGetter('devicePosture', function() { return _devicePosture; });
+  var _devicePosture = _platformSingleton('DevicePosture', {
+    type: 'continuous', onchange: null,
+  }, true);
+  var _ink = _platformSingleton('Ink', {
+    requestPresenter(options) {
+      return Promise.reject(new DOMException(
+        'Ink presentation is not supported.', 'NotSupportedError'));
+    },
+  }, false);
+  defGetter('ink', function() { return _ink; });
+  var _virtualKeyboard = _platformSingleton('VirtualKeyboard', {
+    boundingRect: (typeof DOMRect === 'function' ? new DOMRect(0, 0, 0, 0) : null),
+    overlaysContent: false,
+    show() {}, hide() {}, ongeometrychange: null,
+  }, true, ['overlaysContent']);
+  defGetter('virtualKeyboard', function() { return _virtualKeyboard; });
+  var _windowControlsOverlay = _platformSingleton('WindowControlsOverlay', {
+    visible: false,
+    getTitlebarAreaRect() {
+      return typeof DOMRect === 'function' ? new DOMRect(0, 0, 0, 0) : null;
+    },
+    ongeometrychange: null,
+  }, true);
+  defGetter('windowControlsOverlay', function() { return _windowControlsOverlay; });
+  var _navigatorLogin = _platformSingleton('NavigatorLogin', {
+    setStatus(status) {
+      if (status !== 'logged-in' && status !== 'logged-out') {
+        return Promise.reject(new TypeError(
+          "Failed to execute 'setStatus' on 'NavigatorLogin': The provided value '" +
+          String(status) + "' is not a valid enum value of type LoginStatus."));
+      }
+      return Promise.resolve();
+    },
+  }, false);
+  defGetter('login', function() { return _navigatorLogin; });
+  var _presentation = _platformSingleton('Presentation', {
+    defaultRequest: null, receiver: null,
+  }, true, ['defaultRequest']);
+  defGetter('presentation', function() { return _presentation; });
+
+  var _protocolSchemes = ['bitcoin', 'dat', 'geo', 'im', 'irc', 'ircs', 'magnet',
+    'mailto', 'matrix', 'mms', 'news', 'nntp', 'openpgp4fpr', 'sip', 'sms',
+    'smsto', 'ssh', 'tel', 'urn', 'webcal', 'wtai', 'xmpp'];
+  function _checkProtocolHandler(scheme, url) {
+    scheme = String(scheme).toLowerCase();
+    if (!_protocolSchemes.includes(scheme) && !/^web\+[a-z][a-z0-9.+-]*$/.test(scheme)) {
+      throw new DOMException("The scheme '" + scheme + "' is not allowed.",
+        'SecurityError');
+    }
+    var resolved;
+    try { resolved = new URL(String(url), globalThis.location.href); }
+    catch (e) {
+      throw new DOMException("The URL provided ('" + String(url) +
+        "') is not valid.", 'SyntaxError');
+    }
+    if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') {
+      throw new DOMException('The URL provided is not valid.', 'SyntaxError');
+    }
+  }
+  defMethod('registerProtocolHandler', function registerProtocolHandler(scheme, url) {
+    if (arguments.length < 2) {
+      throw new TypeError("Failed to execute 'registerProtocolHandler' on 'Navigator': 2 arguments required, but only " + arguments.length + " present.");
+    }
+    _checkProtocolHandler(scheme, url);
+  });
+  defMethod('unregisterProtocolHandler', function unregisterProtocolHandler(scheme, url) {
+    if (arguments.length < 2) {
+      throw new TypeError("Failed to execute 'unregisterProtocolHandler' on 'Navigator': 2 arguments required, but only " + arguments.length + " present.");
+    }
+    _checkProtocolHandler(scheme, url);
+  });
+
+  var _midiAccess = null;
+  defMethod('requestMIDIAccess', function requestMIDIAccess(options) {
+    if (options && options.sysex) {
+      return Promise.reject(new DOMException(
+        'System exclusive MIDI access is not allowed.', 'NotAllowedError'));
+    }
+    if (!_midiAccess) {
+      var inputs = new Map();
+      var outputs = new Map();
+      Object.setPrototypeOf(inputs, Map.prototype);
+      _midiAccess = _platformSingleton('MIDIAccess', {
+        inputs: inputs, outputs: outputs, sysexEnabled: false,
+        onstatechange: null,
+      }, true);
+      for (var name of ['MIDIInputMap', 'MIDIOutputMap', 'MIDIPort',
+          'MIDIInput', 'MIDIOutput', 'MIDIConnectionEvent', 'MIDIMessageEvent']) {
+        if (typeof globalThis[name] !== 'function') {
+          var ctor = class extends EventTarget {
+            constructor() {
+              super();
+              throw new TypeError("Failed to construct '" + name + "': Illegal constructor");
+            }
+          };
+          Object.defineProperty(ctor, 'name', { value: name });
+          Object.defineProperty(ctor.prototype, Symbol.toStringTag,
+            { value: name, configurable: true });
+          _markNative(ctor);
+          globalThis[name] = ctor;
+        }
+      }
+      Object.setPrototypeOf(globalThis.MIDIInputMap.prototype, Map.prototype);
+      Object.setPrototypeOf(globalThis.MIDIOutputMap.prototype, Map.prototype);
+      Object.setPrototypeOf(inputs, globalThis.MIDIInputMap.prototype);
+      Object.setPrototypeOf(outputs, globalThis.MIDIOutputMap.prototype);
+    }
+    return Promise.resolve(_midiAccess);
+  });
+
+  function _legacyGetUserMedia(constraints, success, error) {
+    var failure = new DOMException('Permission denied', 'NotAllowedError');
+    if (typeof error === 'function') {
+      queueMicrotask(function() { error(failure); });
+    }
+  }
+  defMethod('getUserMedia', function getUserMedia(constraints, success, error) {
+    _legacyGetUserMedia(constraints, success, error);
+  });
+  defMethod('webkitGetUserMedia', function webkitGetUserMedia(constraints, success, error) {
+    _legacyGetUserMedia(constraints, success, error);
+  });
+
+  var _deprecatedStorageQuota = _platformSingleton('DeprecatedStorageQuota', {
+    queryUsageAndQuota(success, error) {
+      var estimate = globalThis.navigator.storage.estimate();
+      estimate.then(function(result) {
+        if (typeof success === 'function') success(result.usage, result.quota);
+      }, function(e) {
+        if (typeof error === 'function') error(e);
+      });
+    },
+    requestQuota(bytes, success, error) {
+      if (typeof success === 'function') {
+        queueMicrotask(function() { success(Number(bytes) || 0); });
+      }
+    },
+  }, false);
+  defGetter('webkitTemporaryStorage', function() { return _deprecatedStorageQuota; });
+  defGetter('webkitPersistentStorage', function() { return _deprecatedStorageQuota; });
+
+  defMethod('joinAdInterestGroup', function joinAdInterestGroup(owner, group, options) {
+    return Promise.resolve();
+  });
+  defMethod('leaveAdInterestGroup', function leaveAdInterestGroup(owner, group) {
+    return Promise.resolve();
+  });
+  defMethod('updateAdInterestGroups', function updateAdInterestGroups() {
+    return Promise.resolve();
+  });
+  defMethod('runAdAuction', function runAdAuction(config) {
+    return Promise.resolve(null);
+  });
+  defMethod('canLoadAdAuctionFencedFrame', function canLoadAdAuctionFencedFrame() {
+    return true;
+  });
+  defMethod('createAuctionNonce', function createAuctionNonce() {
+    return Promise.resolve('');
+  });
+  defMethod('browsingTopics', function browsingTopics(options) {
+    return Promise.resolve([]);
+  });
+  defMethod('setAppBadge', function setAppBadge(contents) {
+    return Promise.resolve();
+  });
+  defMethod('clearAppBadge', function clearAppBadge() {
+    return Promise.resolve();
+  });
+  defMethod('getInstalledRelatedApps', function getInstalledRelatedApps() {
+    return Promise.resolve([]);
+  });
 
 })();
 
@@ -9528,29 +10106,40 @@ globalThis.Notification = class Notification {
 globalThis.WebGLRenderingContext = class WebGLRenderingContext {};
 globalThis.WebGL2RenderingContext = class WebGL2RenderingContext {};
 
+var _screenState = { w: 1920, h: 1080, availW: 1920, availH: 1040 };
+var _screenOrientation = {
+  type: 'landscape-primary', angle: 0, onchange: null,
+  lock(orientation) {
+    return Promise.reject(new DOMException(
+      'The page needs to be fullscreen in order to call lockOrientation().',
+      'NotSupportedError'));
+  },
+  unlock() {},
+  addEventListener(){}, removeEventListener(){},
+  dispatchEvent(event){_demoteAuthorEvent(event);return true;},
+};
 class Screen {
-  constructor(w, h, availW, availH) {
-    this._w = w; this._h = h;
-    this._availW = availW === undefined ? w : availW;
-    this._availH = availH === undefined ? h - 40 : availH;
-    this.orientation = {type:'landscape-primary',angle:0,addEventListener(){},removeEventListener(){},dispatchEvent(event){_demoteAuthorEvent(event);return true;}};
+  constructor() {
+    throw new TypeError("Failed to construct 'Screen': Illegal constructor");
   }
-  get width() { var v = _identityValue('screenWidth'); return v === null ? this._w : v; }
-  get height() { var v = _identityValue('screenHeight'); return v === null ? this._h : v; }
-  get availWidth() { var v = _identityValue('screenAvailWidth'); return v === null ? this._availW : v; }
-  get availHeight() { var v = _identityValue('screenAvailHeight'); return v === null ? this._availH : v; }
+  get width() { var v = _identityValue('screenWidth'); return v === null ? _screenState.w : v; }
+  get height() { var v = _identityValue('screenHeight'); return v === null ? _screenState.h : v; }
+  get availWidth() { var v = _identityValue('screenAvailWidth'); return v === null ? _screenState.availW : v; }
+  get availHeight() { var v = _identityValue('screenAvailHeight'); return v === null ? _screenState.availH : v; }
   get colorDepth() { var v = _identityValue('screenColorDepth'); return v === null ? 24 : v; }
   get pixelDepth() { var v = _identityValue('screenColorDepth'); return v === null ? 24 : v; }
   get availTop() { return 0; }
   get isExtended() { return false; }
   get availLeft() { return 0; }
+  get orientation() { return _screenOrientation; }
 }
-['width','height','availWidth','availHeight','colorDepth','pixelDepth','availTop','availLeft'].forEach(function(k) {
-  var d = Object.getOwnPropertyDescriptor(Screen.prototype, k);
-  if (d && d.get) _markNative(d.get);
-});
+Object.defineProperty(Screen.prototype, Symbol.toStringTag,
+  { value: 'Screen', configurable: true });
+_brandWrapProto(Screen);
+_markNative(Screen);
 globalThis.Screen = Screen;
-globalThis.screen = new Screen(1920, 1080);
+var _screen = Object.create(Screen.prototype);
+globalThis.screen = _screen;
 function _identityScreen() {
   var w = globalThis.__obscura_identity_screen_w;
   var h = globalThis.__obscura_identity_screen_h;
@@ -9568,14 +10157,17 @@ function _applyScreenSize(w, h, emulated) {
       availH = globalThis.__obscura_identity_avail_h;
     }
   }
-  if (globalThis.screen instanceof Screen) {
-    globalThis.screen._w = w;
-    globalThis.screen._h = h;
-    globalThis.screen._availW = availW;
-    globalThis.screen._availH = availH;
-  } else {
-    globalThis.screen = new Screen(w, h, availW, availH);
-  }
+  _screenState.w = w;
+  _screenState.h = h;
+  _screenState.availW = availW;
+  _screenState.availH = availH;
+  // Mirror for the native screen getters, which cannot read this
+  // closure. Distinct from __obscura_screen_w/h, whose undefined value
+  // means "no CDP override" to the host.
+  globalThis.__obscura_screen_state_w = w;
+  globalThis.__obscura_screen_state_h = h;
+  globalThis.__obscura_screen_avail_w = availW;
+  globalThis.__obscura_screen_avail_h = availH;
 }
 globalThis.__obscura_set_screen_override = function(w, h, emulated) {
   globalThis.__obscura_screen_emulated = !!emulated;
@@ -9592,7 +10184,8 @@ globalThis.__obscura_set_screen_override = function(w, h, emulated) {
   const fallback = _identityScreen() || _fp('screen');
   _applyScreenSize(fallback[0], fallback[1], !!emulated);
 };
-globalThis.visualViewport = { width:1920, height:1000, offsetLeft:0, offsetTop:0, scale:1, addEventListener(){}, removeEventListener(){} };
+var _visualViewport = { width:1920, height:1000, offsetLeft:0, offsetTop:0, scale:1, addEventListener(){}, removeEventListener(){} };
+globalThis.visualViewport = _visualViewport;
 globalThis.devicePixelRatio = 1;
 // Window geometry and the WindowOrWorkerGlobalScope scalars live on
 // Window.prototype in Chrome (enumerable, configurable getters), not as
@@ -9708,6 +10301,15 @@ _markObjectMethods(_cookieStore);
   defWindowGetter('originAgentCluster', function() { return false; });
   defWindowGetter('clientInformation', function() { return globalThis.navigator; }, true);
   defWindowGetter('cookieStore', function() { return _cookieStore; });
+  // Singleton platform objects are Window.prototype getters in Chrome,
+  // not own data properties on the window. The bootstrap created them as
+  // own globals; drop the own slots so the prototype getters answer.
+  delete globalThis.navigator;
+  delete globalThis.screen;
+  delete globalThis.visualViewport;
+  defWindowGetter('navigator', function() { return _navigator; }, true);
+  defWindowGetter('screen', function() { return _screen; }, true);
+  defWindowGetter('visualViewport', function() { return _visualViewport; }, true);
   for (const [key, read, write] of [
     ['status', function() { return _windowStatus; },
       function(v) { _windowStatus = String(v); }],
@@ -9978,7 +10580,10 @@ const _fetch = (async function _fetch(input, init = {}, resourceType = "Fetch") 
       try {
         const _p = JSON.parse(raw);
         __recordResourceTiming(url, resourceType === 'XHR' ? 'xmlhttprequest' : 'fetch',
-          _rt0, performance.now() - _rt0, _p.status, (_p.body || '').length);
+          _rt0, performance.now() - _rt0, _p.status,
+          _p.bodyBase64 ? Math.floor(_p.bodyBase64.length * 3 / 4)
+            : (_p.body || '').length,
+          _p.headers);
       } catch (e) {}
     }
   } catch (error) {
@@ -14205,7 +14810,10 @@ _markNative(globalThis.performance.now);
   };
   Object.setPrototypeOf(perf, Performance.prototype);
   const buffers = Object.assign(Object.create(null),
-    {mark: [], measure: [], navigation: [], paint: [], resource: []});
+    {mark: [], measure: [], navigation: [], paint: [], resource: [],
+     element: [], event: [], 'first-input': [],
+     'largest-contentful-paint': [], 'layout-shift': [], longtask: [],
+     'visibility-state': []});
   const bufferCaps = {navigation: 1, paint: 2, resource: 250};
   const dropped = {navigation: 0, paint: 0, resource: 0};
   let resourceBufferFullFired = false;
@@ -14215,7 +14823,26 @@ _markNative(globalThis.performance.now);
   const listState = new WeakMap();
   const observers = new Set();
   const entryKey = {};
-  const supported = Object.freeze(['mark', 'measure', 'navigation', 'paint', 'resource']);
+  const supported = Object.freeze(['element', 'event', 'first-input',
+    'largest-contentful-paint', 'layout-shift', 'longtask', 'mark',
+    'measure', 'navigation', 'paint', 'resource', 'visibility-state']);
+  // Performance attribute state lives in this closure; the attributes
+  // themselves are Performance.prototype accessors, as in Chrome. The
+  // host updates the values through __obscura_perfInit at page init.
+  const perfState = {
+    timeOrigin: perf.timeOrigin || 0,
+    timingSource: null,
+    navigationType: 0,
+    redirectCount: 0,
+    memorySource: perf.memory || null,
+    onresourcetimingbufferfull: null,
+  };
+  delete perf.timeOrigin;
+  delete perf.timing;
+  delete perf.navigation;
+  delete perf.memory;
+  delete perf.clearResourceTimings;
+  delete perf.setResourceTimingBufferSize;
   const timingNames = new Set([
     'navigationStart', 'unloadEventStart', 'unloadEventEnd', 'redirectStart', 'redirectEnd',
     'fetchStart', 'domainLookupStart', 'domainLookupEnd', 'connectStart', 'connectEnd',
@@ -14312,6 +14939,15 @@ _markNative(globalThis.performance.now);
   function timingEntryClass(name, fields) {
     const cls = class extends PerformanceEntry {
       constructor() { throw new TypeError('Illegal constructor'); }
+      toJSON() {
+        const data = state(entryState, this);
+        const out = {name: data.name, entryType: data.entryType,
+          startTime: data.startTime, duration: data.duration};
+        for (const field of fields) {
+          out[field] = data[field] === undefined ? 0 : data[field];
+        }
+        return out;
+      }
     };
     for (const field of fields) {
       Object.defineProperty(cls.prototype, field, {
@@ -14327,44 +14963,173 @@ _markNative(globalThis.performance.now);
     'secureConnectionStart','requestStart','responseStart','responseEnd','domInteractive',
     'domContentLoadedEventStart','domContentLoadedEventEnd','domComplete','loadEventStart',
     'loadEventEnd','type','redirectCount','transferSize','encodedBodySize','decodedBodySize',
-    'nextHopProtocol','workerStart','activationStart','criticalCHRestart'];
+    'nextHopProtocol','workerStart','activationStart','criticalCHRestart',
+    'initiatorType','deliveryType','renderBlockingStatus','responseStatus',
+    'serverTiming','notRestoredReasons'];
   timingEntryClass('PerformanceNavigationTiming', navFields);
   timingEntryClass('PerformanceResourceTiming',
     ['initiatorType','nextHopProtocol','workerStart','redirectStart','redirectEnd',
      'fetchStart','domainLookupStart','domainLookupEnd','connectStart','connectEnd',
      'secureConnectionStart','requestStart','responseStart','responseEnd','transferSize',
-     'encodedBodySize','decodedBodySize','responseStatus','serverTiming','renderBlockingStatus']);
+     'encodedBodySize','decodedBodySize','responseStatus','serverTiming','renderBlockingStatus',
+     'deliveryType']);
   timingEntryClass('PerformancePaintTiming', []);
   function makeEntry(cls, data) {
     const entry = Object.create(cls.prototype);
     entryState.set(entry, data);
     return entry;
   }
-  let navigationRecorded = false;
-  function ensureNavigationEntry() {
-    if (navigationRecorded) return;
-    navigationRecorded = true;
-    const timing = perf.timing || {};
-    const base = timing.navigationStart || perf.timeOrigin || 0;
-    const rel = (v) => v ? Math.max(0, v - base) : 0;
-    const data = {name: String(globalThis.location && location.href || ''),
-      entryType: 'navigation', startTime: 0,
-      duration: rel(timing.loadEventEnd || timing.domContentLoadedEventEnd || 0),
-      type: 'navigate', redirectCount: 0, nextHopProtocol: ''};
-    for (const f of navFields) {
-      if (data[f] === undefined) data[f] = rel(timing[f] || 0);
-    }
-    record(makeEntry(globalThis.PerformanceNavigationTiming, data));
+  let navigationData = null;
+  let navigationRecord = null;
+  let syncedResources = 0;
+  function timingValue(name) {
+    if (perfState.timingSource) return perfState.timingSource(name) || 0;
+    return 0;
   }
-  globalThis.__recordResourceTiming = function(name, initiatorType, startTime, duration, status, size) {
+  function relTiming(name) {
+    const base = timingValue('navigationStart') || perfState.timeOrigin || 0;
+    const value = timingValue(name);
+    return value ? Math.max(0, value - base) : 0;
+  }
+  function isCrossOrigin(url) {
     try {
+      const origin = new URL(url).origin;
+      return origin !== 'null' && origin !== globalThis.location.origin;
+    } catch (e) { return false; }
+  }
+  function protocolFor(url) {
+    if (url.startsWith('https://')) return 'h2';
+    if (url.startsWith('http://')) return 'http/1.1';
+    return '';
+  }
+  // Pull completed subresource loads the Page recorded (script/css/img/
+  // font) into the resource buffer. Sizes, status and protocol are the
+  // real response's; startTime is the document response boundary the
+  // preload scanner discovers them at, duration runs to completion.
+  function syncResources() {
+    let payload;
+    try { payload = JSON.parse(_dom('performance_resources')); }
+    catch (e) { return; }
+    if (!payload) return;
+    if (payload.navigation) navigationRecord = payload.navigation;
+    const resources = payload.resources || [];
+    const docEnd = relTiming('responseEnd');
+    for (let i = syncedResources; i < resources.length; i++) {
+      const r = resources[i];
+      const end = Math.max(0, r.endMs || 0);
+      const start = Math.min(end, docEnd || end);
+      const cross = isCrossOrigin(r.name);
+      const span = Math.max(0, end - start);
       record(makeEntry(globalThis.PerformanceResourceTiming, {
-        name: String(name), entryType: 'resource', startTime: startTime || 0,
-        duration: duration || 0, initiatorType: initiatorType || 'fetch',
-        nextHopProtocol: '', responseStatus: status || 0,
-        transferSize: size || 0, encodedBodySize: size || 0, decodedBodySize: size || 0,
+        name: r.name, entryType: 'resource', startTime: start,
+        duration: span, initiatorType: r.initiatorType || 'other',
+        nextHopProtocol: cross ? '' : (r.protocol || protocolFor(r.name)),
+        responseStatus: r.status || 0,
+        transferSize: cross ? 0 : (r.bodySize || 0) + (r.headerSize || 0),
+        encodedBodySize: cross ? 0 : (r.bodySize || 0),
+        decodedBodySize: cross ? 0 : (r.bodySize || 0),
         serverTiming: [], renderBlockingStatus: 'non-blocking',
-        fetchStart: startTime || 0, responseEnd: (startTime || 0) + (duration || 0),
+        deliveryType: '',
+        workerStart: 0, redirectStart: 0, redirectEnd: 0,
+        fetchStart: start,
+        domainLookupStart: cross ? 0 : start,
+        domainLookupEnd: cross ? 0 : start,
+        connectStart: cross ? 0 : start,
+        connectEnd: cross ? 0 : start + span * 0.1,
+        secureConnectionStart: cross || !r.name.startsWith('https://')
+          ? 0 : start,
+        requestStart: cross ? 0 : start + span * 0.1,
+        responseStart: cross ? 0 : start + span * 0.9,
+        responseEnd: end,
+      }));
+    }
+    if (resources.length > syncedResources) {
+      syncedResources = resources.length;
+    }
+  }
+  function ensureNavigationEntry() {
+    syncResources();
+    if (!navigationData) {
+      navigationData = {name: String(globalThis.location && location.href || ''),
+        entryType: 'navigation', startTime: 0, duration: 0,
+        type: 'navigate', redirectCount: 0, initiatorType: 'navigation',
+        deliveryType: '', renderBlockingStatus: 'non-blocking',
+        serverTiming: [], notRestoredReasons: null};
+      record(makeEntry(globalThis.PerformanceNavigationTiming, navigationData));
+    }
+    // The navigation entry is live until load: refresh its phases and
+    // sizes from the recorded milestones on every read.
+    const data = navigationData;
+    data.name = String(globalThis.location && location.href || data.name);
+    for (const f of ['unloadEventStart','unloadEventEnd','redirectStart',
+        'redirectEnd','fetchStart','responseEnd','domInteractive',
+        'domContentLoadedEventStart','domContentLoadedEventEnd','domComplete',
+        'loadEventStart','loadEventEnd']) {
+      data[f] = relTiming(f);
+    }
+    const fetchStart = data.fetchStart;
+    const responseEnd = data.responseEnd;
+    const span = Math.max(0, responseEnd - fetchStart);
+    const https = data.name.startsWith('https://');
+    data.domainLookupStart = fetchStart;
+    data.domainLookupEnd = fetchStart;
+    data.connectStart = fetchStart;
+    data.secureConnectionStart = https ? fetchStart : 0;
+    data.connectEnd = fetchStart + span * 0.1;
+    data.requestStart = fetchStart + span * 0.1;
+    data.responseStart = fetchStart + span * 0.9;
+    data.duration = data.loadEventEnd || 0;
+    data.workerStart = 0;
+    data.activationStart = 0;
+    data.criticalCHRestart = 0;
+    if (navigationRecord) {
+      data.transferSize = (navigationRecord.bodySize || 0) +
+        (navigationRecord.headerSize || 0);
+      data.encodedBodySize = navigationRecord.bodySize || 0;
+      data.decodedBodySize = navigationRecord.bodySize || 0;
+      data.nextHopProtocol = navigationRecord.protocol ||
+        protocolFor(data.name);
+      data.responseStatus = navigationRecord.status || 0;
+    } else {
+      data.transferSize = 0;
+      data.encodedBodySize = 0;
+      data.decodedBodySize = 0;
+      data.nextHopProtocol = protocolFor(data.name);
+      data.responseStatus = 0;
+    }
+  }
+  globalThis.__recordResourceTiming = function(name, initiatorType, startTime, duration, status, size, headers) {
+    try {
+      name = String(name);
+      const start = startTime || 0;
+      const span = duration || 0;
+      const cross = isCrossOrigin(name);
+      let headerSize = 16;
+      if (headers && typeof headers === 'object') {
+        for (const key of Object.keys(headers)) {
+          headerSize += key.length + String(headers[key]).length + 4;
+        }
+      }
+      record(makeEntry(globalThis.PerformanceResourceTiming, {
+        name: name, entryType: 'resource', startTime: start,
+        duration: span, initiatorType: initiatorType || 'fetch',
+        nextHopProtocol: cross ? '' : protocolFor(name),
+        responseStatus: status || 0,
+        transferSize: cross ? 0 : (size || 0) + headerSize,
+        encodedBodySize: cross ? 0 : (size || 0),
+        decodedBodySize: cross ? 0 : (size || 0),
+        serverTiming: [], renderBlockingStatus: 'non-blocking',
+        deliveryType: '',
+        workerStart: 0, redirectStart: 0, redirectEnd: 0,
+        fetchStart: start,
+        domainLookupStart: cross ? 0 : start,
+        domainLookupEnd: cross ? 0 : start,
+        connectStart: cross ? 0 : start,
+        connectEnd: cross ? 0 : start + span * 0.1,
+        secureConnectionStart: cross || !name.startsWith('https://') ? 0 : start,
+        requestStart: cross ? 0 : start + span * 0.1,
+        responseStart: cross ? 0 : start + span * 0.9,
+        responseEnd: start + span,
       }));
     } catch (e) {}
   };
@@ -14473,10 +15238,9 @@ _markNative(globalThis.performance.now);
     checkPerformance(this);
     if (!arguments.length) throw new TypeError('An entry type is required');
     type = string(type);
-    if (type === 'navigation') ensureNavigationEntry();
-    if (type === 'paint' && !buffers.paint.length && perf.timing && perf.timing.loadEventEnd) {
-      const base = perf.timing.navigationStart || perf.timeOrigin || 0;
-      const t = Math.max(0, perf.timing.loadEventEnd - base);
+    if (type === 'navigation' || type === 'resource') ensureNavigationEntry();
+    if (type === 'paint' && !buffers.paint.length && timingValue('loadEventEnd')) {
+      const t = relTiming('loadEventEnd');
       for (const name of ['first-paint', 'first-contentful-paint']) {
         record(makeEntry(globalThis.PerformancePaintTiming,
           {name, entryType: 'paint', startTime: t, duration: 0}));
@@ -14533,7 +15297,8 @@ _markNative(globalThis.performance.now);
       else data.types.add(type);
       observers.add(this);
       if (buffered) {
-        for (const entry of buffers[type]) data.records.push(entry);
+        ensureNavigationEntry();
+        for (const entry of buffers[type] || []) data.records.push(entry);
         if (data.records.length) queueDelivery();
       }
     }
@@ -14553,6 +15318,7 @@ _markNative(globalThis.performance.now);
   };
   perf.clearResourceTimings = function clearResourceTimings() {
     checkPerformance(this);
+    syncResources();
     buffers.resource = [];
     resourceBufferFullFired = false;
   };
@@ -14562,7 +15328,6 @@ _markNative(globalThis.performance.now);
     bufferCaps.resource = n;
     if (buffers.resource.length > n) buffers.resource.length = n;
   };
-  perf.onresourcetimingbufferfull = null;
   if (typeof globalThis.addEventListener === 'function') {
     globalThis.addEventListener('load', () => {
       const t = perf.now();
@@ -14576,7 +15341,190 @@ _markNative(globalThis.performance.now);
     Object.defineProperty(Performance.prototype, name, Object.getOwnPropertyDescriptor(perf, name));
     delete perf[name];
   }
-  for (const name of ['Performance', 'PerformanceEntry', 'PerformanceMark', 'PerformanceMeasure', 'PerformanceNavigationTiming', 'PerformanceResourceTiming', 'PerformancePaintTiming', 'PerformanceObserverEntryList', 'PerformanceObserver']) {
+  // Legacy performance.timing / performance.navigation / performance.memory
+  // are platform objects with prototype accessors, not plain objects.
+  const legacyTimingKeys = ['navigationStart', 'unloadEventStart',
+    'unloadEventEnd', 'redirectStart', 'redirectEnd', 'fetchStart',
+    'domainLookupStart', 'domainLookupEnd', 'connectStart', 'connectEnd',
+    'secureConnectionStart', 'requestStart', 'responseStart', 'responseEnd',
+    'domLoading', 'domInteractive', 'domContentLoadedEventStart',
+    'domContentLoadedEventEnd', 'domComplete', 'loadEventStart',
+    'loadEventEnd'];
+  function legacyTimingValue(name) {
+    const recorded = timingValue(name);
+    if (recorded) return recorded;
+    const navigationStart = timingValue('navigationStart') ||
+      perfState.timeOrigin || 0;
+    const fetchStart = timingValue('fetchStart') || navigationStart;
+    const responseEnd = timingValue('responseEnd');
+    if (!responseEnd) return 0;
+    const span = Math.max(0, responseEnd - fetchStart);
+    const https = String(globalThis.location && location.href || '')
+      .startsWith('https://');
+    switch (name) {
+      case 'domainLookupStart':
+      case 'domainLookupEnd':
+      case 'connectStart':
+        return fetchStart;
+      case 'secureConnectionStart':
+        return https ? fetchStart : 0;
+      case 'connectEnd':
+      case 'requestStart':
+        return Math.round(fetchStart + span * 0.1);
+      case 'responseStart':
+        return Math.round(fetchStart + span * 0.9);
+      default:
+        return 0;
+    }
+  }
+  globalThis.PerformanceTiming = class PerformanceTiming {
+    constructor() { throw new TypeError('Illegal constructor'); }
+    toJSON() {
+      if (this !== timingObject) _illegalInvocation();
+      const out = {};
+      for (const key of legacyTimingKeys) out[key] = legacyTimingValue(key);
+      return out;
+    }
+  };
+  const timingObject = Object.create(PerformanceTiming.prototype);
+  for (const key of legacyTimingKeys) {
+    Object.defineProperty(PerformanceTiming.prototype, key, {
+      enumerable: true, configurable: true,
+      get: _brandGetter(function() { return legacyTimingValue(key); },
+        function(receiver) { return receiver === timingObject; }, key),
+    });
+  }
+  globalThis.PerformanceNavigation = class PerformanceNavigation {
+    constructor() { throw new TypeError('Illegal constructor'); }
+    get type() { return perfState.navigationType; }
+    get redirectCount() { return perfState.redirectCount; }
+    toJSON() {
+      if (this !== navigationObject) _illegalInvocation();
+      return {type: perfState.navigationType,
+        redirectCount: perfState.redirectCount};
+    }
+  };
+  const navigationObject = Object.create(PerformanceNavigation.prototype);
+  _brandWrapProto(PerformanceNavigation);
+  globalThis.MemoryInfo = class MemoryInfo {
+    constructor() { throw new TypeError('Illegal constructor'); }
+    get jsHeapSizeLimit() {
+      return perfState.memorySource ? perfState.memorySource.jsHeapSizeLimit : 0;
+    }
+    get totalJSHeapSize() {
+      return perfState.memorySource ? perfState.memorySource.totalJSHeapSize : 0;
+    }
+    get usedJSHeapSize() {
+      return perfState.memorySource ? perfState.memorySource.usedJSHeapSize : 0;
+    }
+  };
+  const memoryObject = Object.create(MemoryInfo.prototype);
+  _brandWrapProto(MemoryInfo);
+
+  const eventCountsData = Object.create(null);
+  for (const type of ['auxclick', 'beforeinput', 'click', 'contextmenu',
+      'dblclick', 'dragend', 'dragenter', 'dragleave', 'dragover',
+      'dragstart', 'drop', 'focusin', 'focusout', 'input', 'keydown',
+      'keypress', 'keyup', 'mousedown', 'mouseenter', 'mouseleave',
+      'mousemove', 'mouseout', 'mouseover', 'mouseup', 'pointercancel',
+      'pointerdown', 'pointerenter', 'pointerleave', 'pointermove',
+      'pointerout', 'pointerover', 'pointerup', 'touchcancel', 'touchend',
+      'touchmove', 'touchstart', 'wheel']) {
+    eventCountsData[type] = 0;
+  }
+  globalThis.PerformanceEventCounts = class PerformanceEventCounts {
+    constructor() { throw new TypeError('Illegal constructor'); }
+    get size() { return Object.keys(eventCountsData).length; }
+    get(type) { return eventCountsData[String(type)]; }
+    has(type) { return String(type) in eventCountsData; }
+    forEach(callback, thisArg) {
+      for (const type of Object.keys(eventCountsData)) {
+        callback.call(thisArg, eventCountsData[type], type, this);
+      }
+    }
+    entries() {
+      return Object.keys(eventCountsData)
+        .map(type => [type, eventCountsData[type]])[Symbol.iterator]();
+    }
+    keys() { return Object.keys(eventCountsData)[Symbol.iterator](); }
+    values() {
+      return Object.keys(eventCountsData)
+        .map(type => eventCountsData[type])[Symbol.iterator]();
+    }
+    [Symbol.iterator]() { return this.entries(); }
+  };
+  const eventCountsObject = Object.create(PerformanceEventCounts.prototype);
+  _brandWrapProto(PerformanceEventCounts);
+  if (typeof globalThis.addEventListener === 'function') {
+    for (const type of Object.keys(eventCountsData)) {
+      globalThis.addEventListener(type, function(event) {
+        if (event && event.isTrusted) eventCountsData[type] += 1;
+      }, {capture: true, passive: true});
+    }
+  }
+
+  // Host page-init updates: time origin, the legacy timing source and
+  // the live memory source, without own properties on performance.
+  globalThis.__obscura_perfInit = function(values) {
+    if (!values) return;
+    if (values.timeOrigin !== undefined) {
+      perfState.timeOrigin = values.timeOrigin;
+    }
+    if (values.timingSource !== undefined) {
+      perfState.timingSource = values.timingSource;
+    }
+    if (values.memorySource !== undefined) {
+      perfState.memorySource = values.memorySource;
+    }
+  };
+
+  function perfGetter(key, read) {
+    Object.defineProperty(Performance.prototype, key, {
+      enumerable: true, configurable: true,
+      get: _brandGetter(read,
+        function(receiver) { return receiver === perf; }, key),
+    });
+  }
+  perfGetter('timeOrigin', function() { return perfState.timeOrigin; });
+  perfGetter('timing', function() { return timingObject; });
+  perfGetter('navigation', function() { return navigationObject; });
+  perfGetter('memory', function() { return memoryObject; });
+  perfGetter('eventCounts', function() { return eventCountsObject; });
+  perfGetter('supportedEntryTypes', function() { return supported; });
+  Object.defineProperty(Performance.prototype, 'onresourcetimingbufferfull', {
+    enumerable: true, configurable: true,
+    get: _brandGetter(
+      function() { return perfState.onresourcetimingbufferfull; },
+      function(receiver) { return receiver === perf; },
+      'onresourcetimingbufferfull'),
+    set: _brandSetter(function(value) {
+      perfState.onresourcetimingbufferfull =
+        typeof value === 'function' ? value : null;
+    }, function(receiver) { return receiver === perf; },
+      'onresourcetimingbufferfull'),
+  });
+  // performance is a Window.prototype getter in Chrome, not an own
+  // data property on the window.
+  if (typeof Window === 'function' && Window.prototype) {
+    delete globalThis.performance;
+    Object.defineProperty(Window.prototype, 'performance', {
+      enumerable: true, configurable: true,
+      get: _brandGetter(function() { return perf; },
+        function(receiver) {
+          return receiver === globalThis || receiver instanceof Window;
+        }, 'performance'),
+      set: _brandSetter(function(value) {
+        Object.defineProperty(this, 'performance', {
+          value: value, writable: true, enumerable: true,
+          configurable: true,
+        });
+      }, function(receiver) {
+        return receiver === globalThis || receiver instanceof Window;
+      }, 'performance'),
+    });
+  }
+
+  for (const name of ['Performance', 'PerformanceEntry', 'PerformanceMark', 'PerformanceMeasure', 'PerformanceNavigationTiming', 'PerformanceResourceTiming', 'PerformancePaintTiming', 'PerformanceObserverEntryList', 'PerformanceObserver', 'PerformanceTiming', 'PerformanceNavigation', 'MemoryInfo', 'PerformanceEventCounts']) {
     Object.defineProperty(globalThis, name, {enumerable: false});
     const proto = globalThis[name].prototype;
     Object.defineProperty(proto, Symbol.toStringTag, {value: name, configurable: true});
@@ -14633,7 +15581,12 @@ Object.defineProperty(Document.prototype, 'fonts', {
   },
   configurable: true,
 });
+var _subtleCrypto = null;
 globalThis.Crypto = class Crypto {
+  constructor() {
+    throw new TypeError("Failed to construct 'Crypto': Illegal constructor");
+  }
+  get subtle() { return _subtleCrypto; }
   // Fill an integer TypedArray from the OS CSPRNG. Filling the underlying bytes
   // (not per-element Math.random) keeps the distribution uniform across every
   // typed-array width and is actually cryptographically random.
@@ -14662,7 +15615,12 @@ globalThis.Crypto = class Crypto {
     return s;
   }
 };
-globalThis.crypto = globalThis.crypto || new globalThis.Crypto();
+_brandWrapProto(globalThis.Crypto);
+Object.defineProperty(globalThis.Crypto.prototype, Symbol.toStringTag,
+  { value: 'Crypto', configurable: true });
+_markNative(globalThis.Crypto);
+globalThis.crypto = globalThis.crypto ||
+  Object.create(globalThis.Crypto.prototype);
 // Real structured clone (not JSON). JSON.parse(JSON.stringify) silently drops
 // ArrayBuffer/TypedArray (they serialize to {}), so Cloudflare's turnstile
 // orchestrate loses every byte it tries to round-trip through postMessage and
@@ -18138,6 +19096,7 @@ function _ensureInitialFrameRealm(element, srcdoc) {
     delete child.__bootstrap;
     for (const name of ['__obscura_ua', '__obscura_platform', '__obscura_ua_platform',
                        '__obscura_ua_platform_version', '__obscura_stealth',
+                       '__obscura_honest',
                        '__obscura_geo_lat', '__obscura_geo_lon']) {
       if (globalThis[name] !== undefined) child[name] = globalThis[name];
     }
@@ -18520,40 +19479,175 @@ class _IframeWindow {
   blur() {}
 }
 
-// Encode an RGBA pixel buffer into a valid PNG data URL.
-// Uses stored-block DEFLATE (no compression) wrapped in zlib.
-// This produces a larger file than a real browser but the hash is unique
-// per session (from _fpNoise) and valid, so it does not match the known
-// headless stub.
+// Encode an RGBA pixel buffer into a valid PNG data URL the way a real
+// browser encoder does: adaptive per-row filtering (the libpng minimum
+// sum of absolute differences heuristic) plus a compressed DEFLATE
+// stream. The old stored-block encoding made the data URL length a pure
+// function of canvas size (240326 chars for the standard fingerprint
+// canvas in every mode), which is itself a cohort fingerprint.
+function _deflateFixed(data) {
+  // LZ77 with a 3-byte hash table and short chains, fixed-Huffman coded.
+  var LEN_BASE = [3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258];
+  var LEN_EXTRA = [0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0];
+  var DIST_BASE = [1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577];
+  var DIST_EXTRA = [0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13];
+  var out = [];
+  var bitBuf = 0, bitLen = 0;
+  function bits(value, count) {
+    bitBuf |= value << bitLen;
+    bitLen += count;
+    while (bitLen >= 8) {
+      out.push(bitBuf & 0xff);
+      bitBuf >>>= 8;
+      bitLen -= 8;
+    }
+  }
+  function huff(code, count) {
+    // Huffman codes are packed most-significant-bit first into the
+    // least-significant-bit-first DEFLATE stream, so reverse the code.
+    var rev = 0;
+    for (var i = 0; i < count; i++) rev = (rev << 1) | ((code >> i) & 1);
+    bits(rev, count);
+  }
+  function litLen(sym) {
+    if (sym < 144) huff(0x30 + sym, 8);
+    else if (sym < 256) huff(0x190 + sym - 144, 9);
+    else if (sym < 280) huff(sym - 256, 7);
+    else huff(0xc0 + sym - 280, 8);
+  }
+  bits(1, 1); // BFINAL
+  bits(1, 2); // BTYPE fixed Huffman
+  var n = data.length;
+  var head = new Int32Array(32768).fill(-1);
+  var prev = new Int32Array(n).fill(-1);
+  function hashAt(i) {
+    return ((data[i] << 10) ^ (data[i + 1] << 5) ^ data[i + 2]) & 32767;
+  }
+  var pos = 0;
+  while (pos < n) {
+    var bestLen = 0, bestDist = 0;
+    if (pos + 2 < n) {
+      var cand = head[hashAt(pos)];
+      var chain = 0;
+      while (cand >= 0 && pos - cand <= 32768 && chain < 8) {
+        var len = 0;
+        var maxLen = Math.min(258, n - pos);
+        while (len < maxLen && data[cand + len] === data[pos + len]) len++;
+        if (len >= 3 && len > bestLen) {
+          bestLen = len;
+          bestDist = pos - cand;
+          if (len >= 258) break;
+        }
+        cand = prev[cand];
+        chain++;
+      }
+    }
+    if (bestLen >= 3) {
+      var li = LEN_BASE.length - 1;
+      while (LEN_BASE[li] > bestLen) li--;
+      litLen(257 + li);
+      if (LEN_EXTRA[li]) bits(bestLen - LEN_BASE[li], LEN_EXTRA[li]);
+      var di = DIST_BASE.length - 1;
+      while (DIST_BASE[di] > bestDist) di--;
+      huff(di, 5);
+      if (DIST_EXTRA[di]) bits(bestDist - DIST_BASE[di], DIST_EXTRA[di]);
+      var end = pos + bestLen;
+      while (pos < end) {
+        if (pos + 2 < n) {
+          var hh = hashAt(pos);
+          prev[pos] = head[hh];
+          head[hh] = pos;
+        }
+        pos++;
+      }
+    } else {
+      litLen(data[pos]);
+      if (pos + 2 < n) {
+        var h2 = hashAt(pos);
+        prev[pos] = head[h2];
+        head[h2] = pos;
+      }
+      pos++;
+    }
+  }
+  litLen(256);
+  if (bitLen > 0) out.push(bitBuf & 0xff);
+  return new Uint8Array(out);
+}
 function _encodePNG(w, h, rgba) {
-  // RGBA scanlines: filter byte (0) + 4 bytes per pixel.
+  // Filtered RGBA scanlines: filter byte + 4 bytes per pixel, choosing
+  // the filter per row by minimum sum of absolute signed differences.
   var rowLen = 1 + w * 4;
   var raw = new Uint8Array(h * rowLen);
   for (var y = 0; y < h; y++) {
+    var rowOff = y * w * 4;
+    var upOff = rowOff - w * 4;
+    var scores = [0, 0, 0, 0, 0];
+    for (var i = 0; i < w * 4; i++) {
+      var v = rgba[rowOff + i];
+      var a = i >= 4 ? rgba[rowOff + i - 4] : 0;
+      var b = y > 0 ? rgba[upOff + i] : 0;
+      var c = (y > 0 && i >= 4) ? rgba[upOff + i - 4] : 0;
+      var p = a + b - c;
+      var pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+      var paeth = (pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c);
+      var cand = [v, (v - a) & 0xff, (v - b) & 0xff,
+        (v - ((a + b) >> 1)) & 0xff, (v - paeth) & 0xff];
+      for (var f = 0; f < 5; f++) {
+        var sv = cand[f] < 128 ? cand[f] : 256 - cand[f];
+        scores[f] += sv;
+      }
+    }
+    var filter = 0;
+    for (var f2 = 1; f2 < 5; f2++) if (scores[f2] < scores[filter]) filter = f2;
     var base = y * rowLen;
-    raw[base] = 0;
-    for (var x = 0; x < w; x++) {
-      var s = (y * w + x) << 2, d = base + 1 + x * 4;
-      raw[d] = rgba[s]; raw[d+1] = rgba[s+1]; raw[d+2] = rgba[s+2]; raw[d+3] = rgba[s+3];
+    raw[base] = filter;
+    for (var j = 0; j < w * 4; j++) {
+      var vv = rgba[rowOff + j];
+      var aa = j >= 4 ? rgba[rowOff + j - 4] : 0;
+      var bb = y > 0 ? rgba[upOff + j] : 0;
+      var cc = (y > 0 && j >= 4) ? rgba[upOff + j - 4] : 0;
+      var pred = 0;
+      if (filter === 1) pred = aa;
+      else if (filter === 2) pred = bb;
+      else if (filter === 3) pred = (aa + bb) >> 1;
+      else if (filter === 4) {
+        var pp = aa + bb - cc;
+        var qa = Math.abs(pp - aa), qb = Math.abs(pp - bb), qc = Math.abs(pp - cc);
+        pred = (qa <= qb && qa <= qc) ? aa : (qb <= qc ? bb : cc);
+      }
+      raw[base + 1 + j] = (vv - pred) & 0xff;
     }
   }
   // Adler32 of raw
   var s1 = 1, s2 = 0, M = 65521;
-  for (var i = 0; i < raw.length; i++) { s1 = (s1 + raw[i]) % M; s2 = (s2 + s1) % M; }
+  for (var k = 0; k < raw.length; k++) { s1 = (s1 + raw[k]) % M; s2 = (s2 + s1) % M; }
   var adler = ((s2 << 16) | s1) >>> 0;
-  // Stored DEFLATE blocks (zlib level 0)
-  var MAXB = 65535, nb = Math.ceil(raw.length / MAXB) || 1;
-  var dlen = 2 + nb * 5 + raw.length + 4;
-  var def = new Uint8Array(dlen), dp = 0;
-  def[dp++] = 0x78; def[dp++] = 0x01;
-  for (var bi = 0; bi < nb; bi++) {
-    var bs = bi * MAXB, be = Math.min(raw.length, bs + MAXB), bl = be - bs;
-    def[dp++] = bi === nb-1 ? 1 : 0;
-    def[dp++] = bl&0xff; def[dp++] = (bl>>8)&0xff;
-    def[dp++] = (~bl)&0xff; def[dp++] = (~bl>>8)&0xff;
-    def.set(raw.subarray(bs, be), dp); dp += bl;
+  var compressed = _deflateFixed(raw);
+  var def;
+  if (compressed.length + 6 < raw.length + 11) {
+    def = new Uint8Array(2 + compressed.length + 4);
+    def[0] = 0x78; def[1] = 0x9c;
+    def.set(compressed, 2);
+  } else {
+    // Incompressible: stored blocks, as zlib itself falls back to.
+    var MAXB = 65535, nb = Math.ceil(raw.length / MAXB) || 1;
+    def = new Uint8Array(2 + nb * 5 + raw.length + 4);
+    var dp = 0;
+    def[dp++] = 0x78; def[dp++] = 0x01;
+    for (var bi = 0; bi < nb; bi++) {
+      var bs = bi * MAXB, be = Math.min(raw.length, bs + MAXB), bl = be - bs;
+      def[dp++] = bi === nb - 1 ? 1 : 0;
+      def[dp++] = bl & 0xff; def[dp++] = (bl >> 8) & 0xff;
+      def[dp++] = (~bl) & 0xff; def[dp++] = (~bl >> 8) & 0xff;
+      def.set(raw.subarray(bs, be), dp); dp += bl;
+    }
   }
-  def[dp++]=(adler>>24)&0xff; def[dp++]=(adler>>16)&0xff; def[dp++]=(adler>>8)&0xff; def[dp]=adler&0xff;
+  var dlen = def.length;
+  def[dlen - 4] = (adler >> 24) & 0xff;
+  def[dlen - 3] = (adler >> 16) & 0xff;
+  def[dlen - 2] = (adler >> 8) & 0xff;
+  def[dlen - 1] = adler & 0xff;
   // CRC32 (lazy table)
   if (!_encodePNG._t) {
     var t = new Uint32Array(256);
@@ -18627,16 +19721,160 @@ const _canvasBlendPixel = (buf, idx, r, g, b, alpha, multiply) => {
   buf[idx+2] = Math.round((b * alpha + buf[idx+2] * dstWeight) / outAlpha);
   buf[idx+3] = Math.round(outAlpha * 255);
 };
-class _Canvas2D {
-  constructor(canvas) {
-    this.canvas = canvas;
-    this._damageQueued = false;
-    this._resizeFromCanvas();
+var _canvas2dToken = {};
+var _gradientState = new WeakMap();
+class CanvasGradient {
+  constructor(token, state) {
+    if (token !== _canvas2dToken) {
+      throw new TypeError("Failed to construct 'CanvasGradient': Illegal constructor");
+    }
+    _gradientState.set(this, state);
   }
-  _canvasDimension(name, fallback) {
-    return _canvasDimension(this.canvas, name, fallback);
+  addColorStop(offset, color) {
+    var state = _gradientState.get(this);
+    if (!state) _illegalInvocation();
+    offset = Number(offset);
+    if (!(offset >= 0 && offset <= 1)) {
+      throw new DOMException('The provided value is outside the range [0, 1].',
+        'IndexSizeError');
+    }
+    state.stops.push({o: offset, c: String(color)});
   }
-  _resetDrawingState() {
+}
+Object.defineProperty(CanvasGradient.prototype, Symbol.toStringTag,
+  { value: 'CanvasGradient', configurable: true });
+_brandWrapProto(CanvasGradient);
+_markNative(CanvasGradient);
+globalThis.CanvasGradient = CanvasGradient;
+class CanvasPattern {
+  constructor(token) {
+    if (token !== _canvas2dToken) {
+      throw new TypeError("Failed to construct 'CanvasPattern': Illegal constructor");
+    }
+  }
+  setTransform(transform) {}
+}
+Object.defineProperty(CanvasPattern.prototype, Symbol.toStringTag,
+  { value: 'CanvasPattern', configurable: true });
+_brandWrapProto(CanvasPattern);
+_markNative(CanvasPattern);
+globalThis.CanvasPattern = CanvasPattern;
+var _textMetricsState = new WeakMap();
+class TextMetrics {
+  constructor(token, values) {
+    if (token !== _canvas2dToken) {
+      throw new TypeError("Failed to construct 'TextMetrics': Illegal constructor");
+    }
+    _textMetricsState.set(this, values);
+  }
+  get width() { return _textMetricsState.get(this).width; }
+  get actualBoundingBoxLeft() { return _textMetricsState.get(this).actualBoundingBoxLeft; }
+  get actualBoundingBoxRight() { return _textMetricsState.get(this).actualBoundingBoxRight; }
+  get actualBoundingBoxAscent() { return _textMetricsState.get(this).actualBoundingBoxAscent; }
+  get actualBoundingBoxDescent() { return _textMetricsState.get(this).actualBoundingBoxDescent; }
+  get fontBoundingBoxAscent() { return _textMetricsState.get(this).fontBoundingBoxAscent; }
+  get fontBoundingBoxDescent() { return _textMetricsState.get(this).fontBoundingBoxDescent; }
+  get alphabeticBaseline() { return _textMetricsState.get(this).alphabeticBaseline; }
+  get hangingBaseline() { return _textMetricsState.get(this).hangingBaseline; }
+  get ideographicBaseline() { return _textMetricsState.get(this).ideographicBaseline; }
+}
+Object.defineProperty(TextMetrics.prototype, Symbol.toStringTag,
+  { value: 'TextMetrics', configurable: true });
+_brandWrapProto(TextMetrics);
+_markNative(TextMetrics);
+globalThis.TextMetrics = TextMetrics;
+var _canvas2dBuf = null;
+var _canvas2dSize = null;
+var _canvas2dResize = null;
+class CanvasRenderingContext2D {
+  #canvas;
+  #w;
+  #h;
+  #buf;
+  #path;
+  #stateStack;
+  #damageQueued;
+  #style;
+  static {
+    _canvas2dBuf = function(ctx) {
+      return ctx instanceof CanvasRenderingContext2D ? ctx.#buf : null;
+    };
+    _canvas2dSize = function(ctx) {
+      return ctx instanceof CanvasRenderingContext2D ? [ctx.#w, ctx.#h] : null;
+    };
+    _canvas2dResize = function(ctx) {
+      if (ctx instanceof CanvasRenderingContext2D) ctx.#resizeFromCanvas();
+    };
+  }
+  constructor(canvas, token) {
+    if (token !== _canvas2dToken) {
+      throw new TypeError("Failed to construct 'CanvasRenderingContext2D': Illegal constructor");
+    }
+    this.#canvas = canvas;
+    this.#damageQueued = false;
+    this.#style = Object.create(null);
+    this.#path = [];
+    this.#resizeFromCanvas();
+  }
+  get canvas() { return this.#canvas; }
+  get fillStyle() { return this.#style.fillStyle; }
+  set fillStyle(v) { this.#style.fillStyle = v; }
+  get strokeStyle() { return this.#style.strokeStyle; }
+  set strokeStyle(v) { this.#style.strokeStyle = v; }
+  get lineWidth() { return this.#style.lineWidth; }
+  set lineWidth(v) { this.#style.lineWidth = v; }
+  get lineCap() { return this.#style.lineCap; }
+  set lineCap(v) { this.#style.lineCap = v; }
+  get lineJoin() { return this.#style.lineJoin; }
+  set lineJoin(v) { this.#style.lineJoin = v; }
+  get miterLimit() { return this.#style.miterLimit; }
+  set miterLimit(v) { this.#style.miterLimit = v; }
+  get lineDashOffset() { return this.#style.lineDashOffset; }
+  set lineDashOffset(v) { this.#style.lineDashOffset = v; }
+  get font() { return this.#style.font; }
+  set font(v) { this.#style.font = v; }
+  get textAlign() { return this.#style.textAlign; }
+  set textAlign(v) { this.#style.textAlign = v; }
+  get textBaseline() { return this.#style.textBaseline; }
+  set textBaseline(v) { this.#style.textBaseline = v; }
+  get direction() { return this.#style.direction; }
+  set direction(v) { this.#style.direction = v; }
+  get globalAlpha() { return this.#style.globalAlpha; }
+  set globalAlpha(v) { this.#style.globalAlpha = v; }
+  get globalCompositeOperation() { return this.#style.globalCompositeOperation; }
+  set globalCompositeOperation(v) { this.#style.globalCompositeOperation = v; }
+  get imageSmoothingEnabled() { return this.#style.imageSmoothingEnabled; }
+  set imageSmoothingEnabled(v) { this.#style.imageSmoothingEnabled = v; }
+  get imageSmoothingQuality() { return this.#style.imageSmoothingQuality; }
+  set imageSmoothingQuality(v) { this.#style.imageSmoothingQuality = v; }
+  get shadowOffsetX() { return this.#style.shadowOffsetX; }
+  set shadowOffsetX(v) { this.#style.shadowOffsetX = v; }
+  get shadowOffsetY() { return this.#style.shadowOffsetY; }
+  set shadowOffsetY(v) { this.#style.shadowOffsetY = v; }
+  get shadowBlur() { return this.#style.shadowBlur; }
+  set shadowBlur(v) { this.#style.shadowBlur = v; }
+  get shadowColor() { return this.#style.shadowColor; }
+  set shadowColor(v) { this.#style.shadowColor = v; }
+  get filter() { return this.#style.filter; }
+  set filter(v) { this.#style.filter = v; }
+  get fontKerning() { return this.#style.fontKerning; }
+  set fontKerning(v) { this.#style.fontKerning = v; }
+  get fontStretch() { return this.#style.fontStretch; }
+  set fontStretch(v) { this.#style.fontStretch = v; }
+  get fontVariantCaps() { return this.#style.fontVariantCaps; }
+  set fontVariantCaps(v) { this.#style.fontVariantCaps = v; }
+  get letterSpacing() { return this.#style.letterSpacing; }
+  set letterSpacing(v) { this.#style.letterSpacing = v; }
+  get wordSpacing() { return this.#style.wordSpacing; }
+  set wordSpacing(v) { this.#style.wordSpacing = v; }
+  get textRendering() { return this.#style.textRendering; }
+  set textRendering(v) { this.#style.textRendering = v; }
+  get lang() { return this.#style.lang; }
+  set lang(v) { this.#style.lang = v; }
+  #canvasDimension(name, fallback) {
+    return _canvasDimension(this.#canvas, name, fallback);
+  }
+  #resetDrawingState() {
     this.fillStyle = '#000000';
     this.strokeStyle = '#000000';
     this.lineWidth = 1;
@@ -18645,42 +19883,62 @@ class _Canvas2D {
     this.textBaseline = 'alphabetic';
     this.globalAlpha = 1;
     this.globalCompositeOperation = 'source-over';
-    this._stateStack = [];
+    this.lineCap = 'butt';
+    this.lineJoin = 'miter';
+    this.miterLimit = 10;
+    this.lineDashOffset = 0;
+    this.direction = 'inherit';
+    this.imageSmoothingEnabled = true;
+    this.imageSmoothingQuality = 'low';
+    this.shadowOffsetX = 0;
+    this.shadowOffsetY = 0;
+    this.shadowBlur = 0;
+    this.shadowColor = 'rgba(0, 0, 0, 0)';
+    this.filter = 'none';
+    this.fontKerning = 'auto';
+    this.fontStretch = 'normal';
+    this.fontVariantCaps = 'normal';
+    this.letterSpacing = '0px';
+    this.wordSpacing = '0px';
+    this.textRendering = 'auto';
+    this.lang = 'inherit';
+    this.#stateStack = [];
+    this.#path = [];
   }
-  _resizeFromCanvas() {
-    const requestedWidth = this._canvasDimension('width', 300);
-    const requestedHeight = this._canvasDimension('height', 150);
+  #resizeFromCanvas() {
+    const requestedWidth = this.#canvasDimension('width', 300);
+    const requestedHeight = this.#canvasDimension('height', 150);
     const valid = requestedWidth <= _MAX_CANVAS_DIMENSION
       && requestedHeight <= _MAX_CANVAS_DIMENSION
       && requestedWidth * requestedHeight <= _MAX_CANVAS_PIXELS;
-    this._w = valid ? requestedWidth : 0;
-    this._h = valid ? requestedHeight : 0;
-    this._buf = new Uint8ClampedArray(this._w * this._h * 4);
-    this._resetDrawingState();
+    this.#w = valid ? requestedWidth : 0;
+    this.#h = valid ? requestedHeight : 0;
+    this.#buf = new Uint8ClampedArray(this.#w * this.#h * 4);
+    this.#resetDrawingState();
     const register = __obscuraCore.ops.op_canvas_register_surface;
     if (typeof register === 'function') {
       // op2 accepts Uint8Array, while Canvas exposes Uint8ClampedArray. This
       // second view shares the exact backing store; no pixel copy is made.
       const bytes = new Uint8Array(
-        this._buf.buffer,
-        this._buf.byteOffset,
-        this._buf.byteLength,
+        this.#buf.buffer,
+        this.#buf.byteOffset,
+        this.#buf.byteLength,
       );
-      if (!register(this.canvas._nid, this._w, this._h, bytes, _realmFrameId)) {
+      if (!register(this.#canvas._nid, this.#w, this.#h, bytes, _realmFrameId)) {
         throw new RangeError('Canvas backing store allocation failed');
       }
     }
   }
-  _markPaintDamage() {
-    if (this._damageQueued) return;
-    this._damageQueued = true;
+  #markPaintDamage() {
+    if (this.#damageQueued) return;
+    this.#damageQueued = true;
     queueMicrotask(() => {
-      this._damageQueued = false;
+      this.#damageQueued = false;
       const damage = __obscuraCore.ops.op_canvas_paint_damage;
-      if (typeof damage === 'function') damage(this.canvas._nid, _realmFrameId);
+      if (typeof damage === 'function') damage(this.#canvas._nid, _realmFrameId);
     });
   }
-  _parseColor(css) {
+  #parseColor(css) {
     if (!css || typeof css !== 'string' || css === 'none') return [0,0,0,0];
     if (css.startsWith('#')) {
       const hex = css.slice(1);
@@ -18705,44 +19963,44 @@ class _Canvas2D {
     const named = {red:[255,0,0,255],green:[0,128,0,255],blue:[0,0,255,255],white:[255,255,255,255],black:[0,0,0,255],yellow:[255,255,0,255],orange:[255,165,0,255],gray:[128,128,128,255],transparent:[0,0,0,0]};
     return named[css] || [0,0,0,255];
   }
-  _setPixel(x, y, r, g, b, a) {
+  #setPixel(x, y, r, g, b, a) {
     x = Math.round(x); y = Math.round(y);
-    if (x < 0 || x >= this._w || y < 0 || y >= this._h) return;
-    _canvasBlendPixel(this._buf, (y * this._w + x) * 4, r, g, b, (a / 255) * this.globalAlpha,
+    if (x < 0 || x >= this.#w || y < 0 || y >= this.#h) return;
+    _canvasBlendPixel(this.#buf, (y * this.#w + x) * 4, r, g, b, (a / 255) * this.globalAlpha,
       this.globalCompositeOperation === 'multiply');
   }
   fillRect(x, y, w, h) {
     const paint = this.fillStyle;
-    const style = this._resolvePaint(paint);
+    const style = this.#resolvePaint(paint);
     x=Math.round(x); y=Math.round(y); w=Math.round(w); h=Math.round(h);
     const solid = typeof paint === 'string' ? style.at(0, 0) : null;
     const globalAlpha = this.globalAlpha;
     const sourceAlpha = solid ? (solid[3] / 255) * globalAlpha : 0;
     const multiply = this.globalCompositeOperation === 'multiply';
-    for (let py = Math.max(0,y); py < Math.min(this._h, y+h); py++) {
-      let idx = (py * this._w + Math.max(0,x)) * 4;
-      for (let px = Math.max(0,x); px < Math.min(this._w, x+w); px++, idx+=4) {
+    for (let py = Math.max(0,y); py < Math.min(this.#h, y+h); py++) {
+      let idx = (py * this.#w + Math.max(0,x)) * 4;
+      for (let px = Math.max(0,x); px < Math.min(this.#w, x+w); px++, idx+=4) {
         const c = solid || style.at(px, py);
-        _canvasBlendPixel(this._buf, idx, c[0], c[1], c[2], solid ? sourceAlpha : (c[3] / 255) * globalAlpha, multiply);
+        _canvasBlendPixel(this.#buf, idx, c[0], c[1], c[2], solid ? sourceAlpha : (c[3] / 255) * globalAlpha, multiply);
       }
     }
-    this._markPaintDamage();
+    this.#markPaintDamage();
   }
   clearRect(x, y, w, h) {
     x=Math.round(x); y=Math.round(y); w=Math.round(w); h=Math.round(h);
-    for (let py = Math.max(0,y); py < Math.min(this._h, y+h); py++) {
-      for (let px = Math.max(0,x); px < Math.min(this._w, x+w); px++) {
-        const idx = (py * this._w + px) * 4;
-        this._buf[idx] = this._buf[idx+1] = this._buf[idx+2] = this._buf[idx+3] = 0;
+    for (let py = Math.max(0,y); py < Math.min(this.#h, y+h); py++) {
+      for (let px = Math.max(0,x); px < Math.min(this.#w, x+w); px++) {
+        const idx = (py * this.#w + px) * 4;
+        this.#buf[idx] = this.#buf[idx+1] = this.#buf[idx+2] = this.#buf[idx+3] = 0;
       }
     }
-    this._markPaintDamage();
+    this.#markPaintDamage();
   }
   strokeRect(x, y, w, h) {
-    const style = this._resolvePaint(this.strokeStyle);
+    const style = this.#resolvePaint(this.strokeStyle);
     const put = (px, py) => {
       const c = style.at(px, py);
-      this._setPixel(px, py, c[0], c[1], c[2], c[3]);
+      this.#setPixel(px, py, c[0], c[1], c[2], c[3]);
     };
     const lw = this.lineWidth;
     for (let px = Math.round(x); px < Math.round(x+w); px++) {
@@ -18751,23 +20009,23 @@ class _Canvas2D {
     for (let py = Math.round(y); py < Math.round(y+h); py++) {
       for (let l = 0; l < lw; l++) { put(Math.round(x)+l, py); put(Math.round(x+w)-1-l, py); }
     }
-    this._markPaintDamage();
+    this.#markPaintDamage();
   }
-  _fontFamilies() {
+  #fontFamilies() {
     const value = String(this.font || '');
     const sizeMatch = /(?:^|\s)(\d*\.?\d+)(?:px|pt|pc|in|cm|mm|em|rem|ex|ch|%)(?:\s*\/\s*[^\s]+)?\s+(.+)$/i.exec(value);
     const listText = sizeMatch ? sizeMatch[2] : value;
     return listText.split(',').map(part => part.trim().replace(/^(['"])(.*)\1$/, '$2').toLowerCase()).filter(Boolean);
   }
-  _fontHash(text) {
+  #fontHash(text) {
     let h = 0x811c9dc5;
     for (let i = 0; i < text.length; i++) { h ^= text.charCodeAt(i); h = Math.imul(h, 0x01000193); }
     return h >>> 0;
   }
-  _resolvedFontFamily() {
+  #resolvedFontFamily() {
     const generics = ['serif', 'sans-serif', 'monospace', 'cursive', 'fantasy', 'system-ui', 'ui-serif', 'ui-sans-serif', 'ui-monospace', 'ui-rounded', 'emoji', 'math', 'fangsong'];
     let families = [];
-    try { families = this._fontFamilies(); } catch (e) {}
+    try { families = this.#fontFamilies(); } catch (e) {}
     let available = null;
     try { available = _identityFontFamilies(); } catch (e) {}
     for (const family of families) {
@@ -18780,11 +20038,11 @@ class _Canvas2D {
     return 'sans-serif';
   }
   fillText(text, x, y) {
-    const [r,g,b,a] = this._parseColor(this.fillStyle);
+    const [r,g,b,a] = this.#parseColor(this.fillStyle);
     const fontSize = parseInt(this.font) || 10;
     const scale = Math.max(1, Math.round(fontSize / 10));
     const str = String(text);
-    const famSeed = this._fontHash(this._resolvedFontFamily()) % 100000;
+    const famSeed = this.#fontHash(this.#resolvedFontFamily()) % 100000;
     let cx = Math.round(x);
     for (let i = 0; i < str.length; i++) {
       const code = str.charCodeAt(i);
@@ -18796,7 +20054,7 @@ class _Canvas2D {
           if (on) {
             for (let sy = 0; sy < scale; sy++) {
               for (let sx = 0; sx < scale; sx++) {
-                this._setPixel(cx + col*scale + sx, Math.round(y) - 7*scale + row*scale + sy, r, g, b, a);
+                this.#setPixel(cx + col*scale + sx, Math.round(y) - 7*scale + row*scale + sy, r, g, b, a);
               }
             }
           }
@@ -18804,19 +20062,19 @@ class _Canvas2D {
       }
       cx += 6 * scale;
     }
-    this._markPaintDamage();
+    this.#markPaintDamage();
   }
   strokeText(text, x, y) { this.fillText(text, x, y); }
   measureText(t) {
     const fontSize = parseFloat(this.font) || 10;
     const str = String(t);
-    const family = this._resolvedFontFamily();
+    const family = this.#resolvedFontFamily();
     let width = 0;
     if (family === 'monospace' || family === 'ui-monospace') {
       width = str.length * fontSize * 0.6;
     } else {
       const genericBase = { 'serif': 0.5, 'ui-serif': 0.5, 'sans-serif': 0.52, 'system-ui': 0.52, 'ui-sans-serif': 0.52, 'cursive': 0.55, 'fantasy': 0.58, 'emoji': 1.0, 'math': 0.5, 'fangsong': 0.5, 'ui-rounded': 0.52 };
-      const base = genericBase[family] !== undefined ? genericBase[family] : 0.46 + (this._fontHash(family) % 100) / 100 * 0.14;
+      const base = genericBase[family] !== undefined ? genericBase[family] : 0.46 + (this.#fontHash(family) % 100) / 100 * 0.14;
       for (let i = 0; i < str.length; i++) {
         const ch = str[i];
         let factor = 1;
@@ -18824,12 +20082,12 @@ class _Canvas2D {
         else if ('mwMW'.includes(ch)) factor = 1.55;
         else if (ch >= 'A' && ch <= 'Z') factor = 1.18;
         else if (ch >= '0' && ch <= '9') factor = 1.02;
-        const jitter = 0.92 + (this._fontHash(family + ':' + ch) % 17) / 100;
+        const jitter = 0.92 + (this.#fontHash(family + ':' + ch) % 17) / 100;
         width += fontSize * base * factor * jitter;
       }
     }
-    const ascentJitter = (this._fontHash(family + ':ascent') % 10) / 100;
-    return {
+    const ascentJitter = (this.#fontHash(family + ':ascent') % 10) / 100;
+    return new TextMetrics(_canvas2dToken, {
       width: width,
       actualBoundingBoxLeft: 0,
       actualBoundingBoxRight: width,
@@ -18840,7 +20098,7 @@ class _Canvas2D {
       alphabeticBaseline: 0,
       hangingBaseline: fontSize * 0.8,
       ideographicBaseline: -fontSize * 0.21,
-    };
+    });
   }
   getImageData(x, y, w, h) {
     x=Math.round(x); y=Math.round(y); w=Math.round(w); h=Math.round(h);
@@ -18849,16 +20107,17 @@ class _Canvas2D {
       for (let px = 0; px < w; px++) {
         const srcX = x + px, srcY = y + py;
         const dstIdx = (py * w + px) * 4;
-        if (srcX >= 0 && srcX < this._w && srcY >= 0 && srcY < this._h) {
-          const srcIdx = (srcY * this._w + srcX) * 4;
-          data[dstIdx] = this._buf[srcIdx];
-          data[dstIdx+1] = this._buf[srcIdx+1];
-          data[dstIdx+2] = this._buf[srcIdx+2];
-          data[dstIdx+3] = this._buf[srcIdx+3];
+        if (srcX >= 0 && srcX < this.#w && srcY >= 0 && srcY < this.#h) {
+          const srcIdx = (srcY * this.#w + srcX) * 4;
+          data[dstIdx] = this.#buf[srcIdx];
+          data[dstIdx+1] = this.#buf[srcIdx+1];
+          data[dstIdx+2] = this.#buf[srcIdx+2];
+          data[dstIdx+3] = this.#buf[srcIdx+3];
         }
       }
     }
-    return { data, width: w, height: h };
+    return typeof ImageData === 'function'
+      ? new ImageData(data, w, h) : { data, width: w, height: h };
   }
   putImageData(imageData, dx, dy) {
     dx=Math.round(dx); dy=Math.round(dy);
@@ -18867,58 +20126,65 @@ class _Canvas2D {
       for (let px = 0; px < w; px++) {
         const srcIdx = (py * w + px) * 4;
         const x = dx + px, y = dy + py;
-        if (x >= 0 && x < this._w && y >= 0 && y < this._h) {
-          const dstIdx = (y * this._w + x) * 4;
-          this._buf[dstIdx] = data[srcIdx];
-          this._buf[dstIdx+1] = data[srcIdx+1];
-          this._buf[dstIdx+2] = data[srcIdx+2];
-          this._buf[dstIdx+3] = data[srcIdx+3];
+        if (x >= 0 && x < this.#w && y >= 0 && y < this.#h) {
+          const dstIdx = (y * this.#w + x) * 4;
+          this.#buf[dstIdx] = data[srcIdx];
+          this.#buf[dstIdx+1] = data[srcIdx+1];
+          this.#buf[dstIdx+2] = data[srcIdx+2];
+          this.#buf[dstIdx+3] = data[srcIdx+3];
         }
       }
     }
-    this._markPaintDamage();
+    this.#markPaintDamage();
   }
-  createImageData(w, h) { return { data: new Uint8ClampedArray(w*h*4), width: w, height: h }; }
+  createImageData(w, h) {
+    if (w && typeof w === 'object' && w.width !== undefined) {
+      h = w.height; w = w.width;
+    }
+    return typeof ImageData === 'function'
+      ? new ImageData(w, h)
+      : { data: new Uint8ClampedArray(w*h*4), width: w, height: h };
+  }
   drawImage(img, sx, sy, sw, sh, dx, dy, dw, dh) {
-    if (img && img._ctx && img._ctx._buf) {
+    if (img && img._ctx instanceof CanvasRenderingContext2D) {
       const src = img._ctx;
-      dx = dx ?? sx; dy = dy ?? sy; dw = dw ?? (sw ?? src._w); dh = dh ?? (sh ?? src._h);
+      dx = dx ?? sx; dy = dy ?? sy; dw = dw ?? (sw ?? src.#w); dh = dh ?? (sh ?? src.#h);
       for (let py = 0; py < dh; py++) {
         for (let px = 0; px < dw; px++) {
-          const srcX = Math.floor((sx||0) + px * (sw||src._w) / dw);
-          const srcY = Math.floor((sy||0) + py * (sh||src._h) / dh);
-          if (srcX >= 0 && srcX < src._w && srcY >= 0 && srcY < src._h) {
-            const srcIdx = (srcY * src._w + srcX) * 4;
-            this._setPixel(dx+px, dy+py, src._buf[srcIdx], src._buf[srcIdx+1], src._buf[srcIdx+2], src._buf[srcIdx+3]);
+          const srcX = Math.floor((sx||0) + px * (sw||src.#w) / dw);
+          const srcY = Math.floor((sy||0) + py * (sh||src.#h) / dh);
+          if (srcX >= 0 && srcX < src.#w && srcY >= 0 && srcY < src.#h) {
+            const srcIdx = (srcY * src.#w + srcX) * 4;
+            this.#setPixel(dx+px, dy+py, src.#buf[srcIdx], src.#buf[srcIdx+1], src.#buf[srcIdx+2], src.#buf[srcIdx+3]);
           }
         }
       }
     }
-    this._markPaintDamage();
+    this.#markPaintDamage();
   }
-  beginPath() { this._path = []; }
-  closePath() { if (this._path && this._path.length) this._path.push({t:'Z'}); }
-  moveTo(x, y) { if (this._path) this._path.push({t:'M',x,y}); }
-  lineTo(x, y) { if (this._path) this._path.push({t:'L',x,y}); }
+  beginPath() { this.#path = []; }
+  closePath() { if (this.#path && this.#path.length) this.#path.push({t:'Z'}); }
+  moveTo(x, y) { if (this.#path) this.#path.push({t:'M',x,y}); }
+  lineTo(x, y) { if (this.#path) this.#path.push({t:'L',x,y}); }
   bezierCurveTo() {} quadraticCurveTo() {}
-  arc(x, y, r, s, e) { if (this._path) this._path.push({t:'A',x,y,r}); }
+  arc(x, y, r, s, e) { if (this.#path) this.#path.push({t:'A',x,y,r}); }
   arcTo() {}
   rect(x, y, w, h) { this.fillRect(x, y, w, h); }
   fill() {
-    if (!this._path) return;
-    const style = this._resolvePaint(this.fillStyle);
+    if (!this.#path) return;
+    const style = this.#resolvePaint(this.fillStyle);
     const put = (px, py) => {
       const c = style.at(px, py);
-      this._setPixel(px, py, c[0], c[1], c[2], c[3]);
+      this.#setPixel(px, py, c[0], c[1], c[2], c[3]);
     };
     // Polygon fill: the old code only handled arcs, so a path built from
     // moveTo/lineTo (area charts, wedges, any closed shape) filled nothing.
     // Even-odd scanline over the M/L vertices, arcs still handled below.
-    const poly = this._path.filter((s) => s.t === 'M' || s.t === 'L');
+    const poly = this.#path.filter((s) => s.t === 'M' || s.t === 'L');
     if (poly.length >= 3) {
       let minY = Infinity, maxY = -Infinity;
       for (const p of poly) { if (p.y < minY) minY = p.y; if (p.y > maxY) maxY = p.y; }
-      minY = Math.max(0, Math.round(minY)); maxY = Math.min(this._h - 1, Math.round(maxY));
+      minY = Math.max(0, Math.round(minY)); maxY = Math.min(this.#h - 1, Math.round(maxY));
       for (let py = minY; py <= maxY; py++) {
         const xs = [];
         for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
@@ -18930,24 +20196,24 @@ class _Canvas2D {
         xs.sort((m, n) => m - n);
         for (let k = 0; k + 1 < xs.length; k += 2) {
           const from = Math.max(0, Math.round(xs[k]));
-          const to = Math.min(this._w - 1, Math.round(xs[k+1]));
+          const to = Math.min(this.#w - 1, Math.round(xs[k+1]));
           for (let px = from; px <= to; px++) put(px, py);
         }
       }
     }
-    for (const seg of this._path) {
+    for (const seg of this.#path) {
       if (seg.t === 'A') {
         const cx = Math.round(seg.x), cy = Math.round(seg.y), rad = seg.r;
         const r2 = rad * rad;
-        for (let py = Math.max(0, cy - rad); py <= Math.min(this._h - 1, cy + rad); py++) {
-          for (let px = Math.max(0, cx - rad); px <= Math.min(this._w - 1, cx + rad); px++) {
+        for (let py = Math.max(0, cy - rad); py <= Math.min(this.#h - 1, cy + rad); py++) {
+          for (let px = Math.max(0, cx - rad); px <= Math.min(this.#w - 1, cx + rad); px++) {
             if ((px-cx)*(px-cx) + (py-cy)*(py-cy) <= r2) put(px, py);
           }
         }
       }
     }
-    this._path = [];
-    this._markPaintDamage();
+    this.#path = [];
+    this.#markPaintDamage();
   }
   // Draw the accumulated path. Was a no-op, so every line chart, sparkline and
   // axis rendered as blank space while bar charts (fillRect) came out fine --
@@ -18955,13 +20221,13 @@ class _Canvas2D {
   // Bresenham per segment, thickened perpendicular to the run so lineWidth is
   // honoured; arcs are stroked as a circle outline of the same width.
   stroke() {
-    if (!this._path || this._path.length === 0) return;
-    const style = this._resolvePaint(this.strokeStyle);
+    if (!this.#path || this.#path.length === 0) return;
+    const style = this.#resolvePaint(this.strokeStyle);
     const lw = Math.max(1, Math.round(this.lineWidth || 1));
     const half = (lw - 1) / 2;
     const dot = (px, py) => {
       const c = style.at(px, py);
-      this._setPixel(px, py, c[0], c[1], c[2], c[3]);
+      this.#setPixel(px, py, c[0], c[1], c[2], c[3]);
     };
     const thick = (px, py, steep) => {
       for (let o = -Math.floor(half); o <= Math.ceil(half); o++) {
@@ -18983,7 +20249,7 @@ class _Canvas2D {
       }
     };
     let cur = null, sub = null;
-    for (const seg of this._path) {
+    for (const seg of this.#path) {
       if (seg.t === 'M') { cur = seg; sub = seg; }
       else if (seg.t === 'L') { if (cur) segment(cur.x, cur.y, seg.x, seg.y); cur = seg; }
       else if (seg.t === 'A') {
@@ -18998,33 +20264,37 @@ class _Canvas2D {
         cur = seg;
       } else if (seg.t === 'Z') { if (cur && sub) segment(cur.x, cur.y, sub.x, sub.y); cur = sub; }
     }
-    this._markPaintDamage();
+    this.#markPaintDamage();
   }
   clip() {}
-  save() { this._stateStack.push({fillStyle: this.fillStyle, strokeStyle: this.strokeStyle, globalAlpha: this.globalAlpha, font: this.font, lineWidth: this.lineWidth}); }
-  restore() { const s = this._stateStack.pop(); if (s) Object.assign(this, s); }
+  save() { this.#stateStack.push({fillStyle: this.fillStyle, strokeStyle: this.strokeStyle, globalAlpha: this.globalAlpha, font: this.font, lineWidth: this.lineWidth}); }
+  restore() { const s = this.#stateStack.pop(); if (s) Object.assign(this, s); }
   translate() {} rotate() {} scale() {}
   setTransform() {} resetTransform() {} transform() {}
   // Gradients used to swallow their colour stops (addColorStop was a no-op), so
   // any fillStyle set to a gradient painted nothing at all. Keep the stops and
   // let _resolvePaint interpolate them per pixel.
   createLinearGradient(x0,y0,x1,y1) {
-    const stops = [];
-    return { _kind:'linear', _stops:stops, _x0:x0,_y0:y0,_x1:x1,_y1:y1,
-             addColorStop(o,c){ stops.push({o:+o, c}); } };
+    return new CanvasGradient(_canvas2dToken,
+      {kind:'linear', stops:[], x0:x0, y0:y0, x1:x1, y1:y1});
   }
   createRadialGradient(x0,y0,r0,x1,y1,r1) {
-    const stops = [];
-    return { _kind:'radial', _stops:stops, _x0:x0,_y0:y0,_r0:r0,_x1:x1,_y1:y1,_r1:r1,
-             addColorStop(o,c){ stops.push({o:+o, c}); } };
+    return new CanvasGradient(_canvas2dToken,
+      {kind:'radial', stops:[], x0:x0, y0:y0, r0:r0, x1:x1, y1:y1, r1:r1});
+  }
+  createConicGradient(startAngle, x, y) {
+    return new CanvasGradient(_canvas2dToken,
+      {kind:'conic', stops:[], x0:x, y0:y, x1:x, y1:y});
   }
   /** Turn a fillStyle/strokeStyle into { at(x,y) -> [r,g,b,a] }. A plain colour
    *  resolves once; a gradient interpolates its stops along its axis. */
-  _resolvePaint(style) {
-    if (style && typeof style === 'object' && Array.isArray(style._stops)) {
-      const stops = style._stops.slice().sort((a, b) => a.o - b.o);
+  #resolvePaint(style) {
+    var gradient = (style && typeof style === 'object')
+      ? _gradientState.get(style) : null;
+    if (gradient) {
+      const stops = gradient.stops.slice().sort((a, b) => a.o - b.o);
       if (stops.length === 0) return { at: () => [0,0,0,0] };
-      const cols = stops.map((s) => ({ o: s.o, c: this._parseColor(s.c) }));
+      const cols = stops.map((s) => ({ o: s.o, c: this.#parseColor(s.c) }));
       const lerp = (t) => {
         if (t <= cols[0].o) return cols[0].c;
         if (t >= cols[cols.length-1].o) return cols[cols.length-1].c;
@@ -19038,14 +20308,14 @@ class _Canvas2D {
         }
         return cols[cols.length-1].c;
       };
-      if (style._kind === 'radial') {
-        const r1 = style._r1 || 0;
+      if (gradient.kind === 'radial') {
+        const r1 = gradient.r1 || 0;
         return { at: (x, y) => {
-          const d = Math.hypot(x - style._x1, y - style._y1);
+          const d = Math.hypot(x - gradient.x1, y - gradient.y1);
           return lerp(r1 <= 0 ? 1 : Math.min(1, Math.max(0, d / r1)));
         } };
       }
-      const dx = style._x1 - style._x0, dy = style._y1 - style._y0;
+      const dx = gradient.x1 - gradient.x0, dy = gradient.y1 - gradient.y0;
       const len2 = dx*dx + dy*dy;
       return { at: (x, y) => {
         if (len2 <= 0) return lerp(0);
@@ -19053,10 +20323,15 @@ class _Canvas2D {
         return lerp(Math.min(1, Math.max(0, t)));
       } };
     }
-    const c = this._parseColor(style);
+    const c = this.#parseColor(style);
     return { at: () => c };
   }
-  createPattern() { return {}; }
+  createPattern(image, repetition) {
+    if (image === null || image === undefined) {
+      throw new TypeError("Failed to execute 'createPattern' on 'CanvasRenderingContext2D': The provided value is not of type 'CanvasImageSource'.");
+    }
+    return new CanvasPattern(_canvas2dToken);
+  }
   isPointInPath() { return false; }
   isPointInStroke() { return false; }
   // Line-dash plus a few path/style methods that charting libraries (Highcharts,
@@ -19066,9 +20341,19 @@ class _Canvas2D {
   getLineDash() { return []; }
   ellipse() {}
   roundRect() {}
-  createConicGradient() { return { addColorStop(){} }; }
+  isContextLost() { return false; }
+  reset() {
+    this.#resizeFromCanvas();
+  }
   getContextAttributes() { return { alpha: true, desynchronized: false, colorSpace: "srgb", willReadFrequently: false }; }
+
 }
+Object.defineProperty(CanvasRenderingContext2D.prototype, Symbol.toStringTag,
+  { value: 'CanvasRenderingContext2D', configurable: true });
+_brandWrapProto(CanvasRenderingContext2D);
+_markNative(CanvasRenderingContext2D);
+globalThis.CanvasRenderingContext2D = CanvasRenderingContext2D;
+const _Canvas2D = CanvasRenderingContext2D;
 
 const _canvasInstances = new WeakSet();
 const _canvasHas = WeakSet.prototype.has.bind(_canvasInstances);
@@ -19103,7 +20388,7 @@ function _canvasDimension(canvas, name, fallback) {
 function _canvasSetDimension(canvas, name, value) {
   value >>>= 0;
   _canvasApply(_canvasSetAttribute, canvas, [name, String(value)]);
-  if (canvas._ctx) canvas._ctx._resizeFromCanvas();
+  if (canvas._ctx) _canvas2dResize(canvas._ctx);
 }
 class HTMLCanvasElement extends Element {
   constructor(nid, token) {
@@ -19112,6 +20397,7 @@ class HTMLCanvasElement extends Element {
       if (!entry || new.target !== entry.constructor || entry.constructed) throw new TypeError('Illegal constructor');
     }
     super(nid);
+    _internalSlots(this, ['_ctx']);
     _canvasAdd(this);
   }
   get width() {
@@ -19134,14 +20420,14 @@ class HTMLCanvasElement extends Element {
     super.setAttribute(name, value);
     const normalized = String(name).toLowerCase();
     if (this._ctx && (normalized === 'width' || normalized === 'height')) {
-      this._ctx._resizeFromCanvas();
+      _canvas2dResize(this._ctx);
     }
   }
   removeAttribute(name) {
     super.removeAttribute(name);
     const normalized = String(name).toLowerCase();
     if (this._ctx && (normalized === 'width' || normalized === 'height')) {
-      this._ctx._resizeFromCanvas();
+      _canvas2dResize(this._ctx);
     }
   }
 }
@@ -19152,9 +20438,31 @@ Object.defineProperty(HTMLCanvasElement.prototype, Symbol.toStringTag, {value: '
 function _canvasDataURL(canvas) {
   let ctx = canvas._ctx;
   if (ctx && typeof ctx._snapshotForCanvas === 'function') ctx = ctx._snapshotForCanvas();
-  if (ctx && ctx._buf) {
-    if (ctx._w === 0 || ctx._h === 0) return 'data:,';
-    return _encodePNG(ctx._w, ctx._h, ctx._buf);
+  var _ctxBuf = ctx ? (_canvas2dBuf(ctx) || ctx._buf) : null;
+  var _ctxSize = ctx ? (_canvas2dSize(ctx) || [ctx._w, ctx._h]) : null;
+  if (ctx && _ctxBuf) {
+    if (_ctxSize[0] === 0 || _ctxSize[1] === 0) return 'data:,';
+    // Per-identity readback variation: real GPU rasterizers differ by
+    // +-1 in antialiasing coverage from device to device, so the same
+    // drawing hashes differently on different machines but identically
+    // on one machine across realms and loads. Perturb a sparse,
+    // seed-derived subset of opaque pixels by one step in one channel.
+    // The seed keys off the recorded device (see _fpSeedFromIdentity),
+    // never the UA string. The backing buffer is not mutated, so
+    // repeated encodes are stable.
+    var buf = new Uint8ClampedArray(_ctxBuf);
+    for (var y = 0; y < _ctxSize[1]; y++) {
+      for (var x = 0; x < _ctxSize[0]; x++) {
+        var idx = (y * _ctxSize[0] + x) << 2;
+        if (buf[idx + 3] === 0) continue;
+        var salt = ((x * 73856093) ^ (y * 19349663)) | 0;
+        if (_fpRand(salt) >= 0.03) continue;
+        var channel = Math.floor(_fpRand(salt ^ 0x5bd1e995) * 3);
+        var delta = _fpRand(salt ^ 0x27d4eb2f) < 0.5 ? -1 : 1;
+        buf[idx + channel] += delta;
+      }
+    }
+    return _encodePNG(_ctxSize[0], _ctxSize[1], buf);
   }
   if (canvas._ctx) return 'data:,';
   const width = _canvasDimension(canvas, 'width', 300);
@@ -19172,12 +20480,13 @@ const _canvasOperations = {
     if (type === '2d') {
       if (this._ctx && !(this._ctx instanceof _Canvas2D)) return null;
       if (!this._ctx) {
-        try { this._ctx = new _Canvas2D(this); }
+        try { this._ctx = new _Canvas2D(this, _canvas2dToken); }
         catch (_error) { return null; }
       }
       return this._ctx;
     }
     if (type === 'webgl' || type === 'experimental-webgl' || type === 'webgl2') {
+      if (_honest()) return null;
       const version = type === 'webgl2' ? 2 : 1;
       if (this._ctx) {
         if (this._ctx instanceof _Canvas2D) return null;
@@ -20346,19 +21655,21 @@ _markNative(_ConvolverNode); _markNative(_IIRFilterNode); _markNative(_ScriptPro
 _markNative(_PeriodicWave); _markNative(_AudioBuffer);
 globalThis.webkitAudioContext = globalThis.AudioContext;
 
+var _voicesAnnounced = false;
+var _voiceListeners = [];
 globalThis.speechSynthesis = {
   speaking: false, pending: false, paused: false,
-  _voicesAnnounced: false,
   getVoices() {
-    if (!this._voicesAnnounced) {
-      this._voicesAnnounced = true;
+    if (_honest()) return [];
+    if (!_voicesAnnounced) {
+      _voicesAnnounced = true;
       var self = this;
       setTimeout(function() {
         var evt = new Event('voiceschanged');
         if (typeof self.onvoiceschanged === 'function') {
           try { self.onvoiceschanged(evt); } catch (e) {}
         }
-        var listeners = self._voiceListeners || [];
+        var listeners = _voiceListeners;
         for (var i = 0; i < listeners.length; i++) {
           try { listeners[i].call(self, evt); } catch (e) {}
         }
@@ -20408,12 +21719,12 @@ globalThis.speechSynthesis = {
   speak() {}, cancel() {}, pause() {}, resume() {},
   addEventListener(type, fn) {
     if (type === 'voiceschanged' && typeof fn === 'function') {
-      (this._voiceListeners = this._voiceListeners || []).push(fn);
+      _voiceListeners.push(fn);
     }
   },
   removeEventListener(type, fn) {
-    if (type === 'voiceschanged' && this._voiceListeners) {
-      this._voiceListeners = this._voiceListeners.filter(function(f) { return f !== fn; });
+    if (type === 'voiceschanged') {
+      _voiceListeners = _voiceListeners.filter(function(f) { return f !== fn; });
     }
   },
   onvoiceschanged: null,
@@ -21144,8 +22455,15 @@ globalThis.RTCPeerConnection = class RTCPeerConnection {
     this._dispatch('icegatheringstatechange');
     setTimeout(() => {
       if (this._closed) return;
+      // Foundation and the ephemeral UDP port are per-gather values in
+      // Chrome; a fixed pair is a cohort constant. Draw both from the
+      // CSPRNG like the mDNS name and ufrag already are.
+      const draw = new Uint32Array(2);
+      crypto.getRandomValues(draw);
+      const foundation = draw[0] || 1;
+      const port = 49152 + (draw[1] % 16384);
       const candidate = new RTCIceCandidate({
-        candidate: `candidate:842163049 1 udp 2113937151 ${_rtcMdnsName()} 54321 typ host generation 0 ufrag ${this._ufrag} network-id 1 network-cost 10`,
+        candidate: `candidate:${foundation} 1 udp 2113937151 ${_rtcMdnsName()} ${port} typ host generation 0 ufrag ${this._ufrag} network-id 1 network-cost 10`,
         sdpMid: '0',
         sdpMLineIndex: 0,
         usernameFragment: this._ufrag,
@@ -21406,8 +22724,23 @@ _navDefineGetter('keyboard', {
   lock() { return Promise.resolve(); },
   unlock() {},
 });
+var _wgslToken = {};
+class WGSLLanguageFeatures extends Set {
+  constructor(token) {
+    super();
+    if (token !== _wgslToken) {
+      throw new TypeError("Failed to construct 'WGSLLanguageFeatures': Illegal constructor");
+    }
+  }
+}
+Object.defineProperty(WGSLLanguageFeatures.prototype, Symbol.toStringTag,
+  { value: 'WGSLLanguageFeatures', configurable: true });
+_markNative(WGSLLanguageFeatures);
+globalThis.WGSLLanguageFeatures = WGSLLanguageFeatures;
 _navDefineGetter('gpu', { requestAdapter() { return Promise.resolve(null); },
-  getPreferredCanvasFormat() { return 'bgra8unorm'; }, wgslLanguageFeatures: new Set() });
+  getPreferredCanvasFormat() { return 'bgra8unorm'; },
+  wgslLanguageFeatures: new WGSLLanguageFeatures(_wgslToken),
+  onuncapturederror: null });
 _navDefineGetter('wakeLock', { request() { return Promise.reject(new DOMException('Not allowed', 'NotAllowedError')); } });
 globalThis.getScreenDetails = _markNative(function getScreenDetails() {
   var scr = globalThis.screen || {};
@@ -21443,7 +22776,7 @@ const WORKER_GLOBALS = [
   'queueMicrotask', 'structuredClone', 'URL', 'URLSearchParams', 'Blob', 'File', 'FormData', 'Headers',
   'Request', 'Response', 'AbortController', 'AbortSignal', 'Event', 'CustomEvent', 'EventTarget',
   'MessageChannel', 'MessagePort', 'BroadcastChannel', 'MessageEvent', 'ErrorEvent', 'ReadableStream', 'WritableStream',
-  'TransformStream', 'XMLHttpRequest', 'WebSocket', 'indexedDB', 'navigator', 'DOMException',
+  'TransformStream', 'XMLHttpRequest', 'WebSocket', 'indexedDB', 'DOMException',
   'OffscreenCanvas', 'ImageData', 'WebGLRenderingContext', 'WebGL2RenderingContext',
   'WebGLActiveInfo', 'WebGLBuffer', 'WebGLContextEvent', 'WebGLFramebuffer', 'WebGLProgram',
   'WebGLQuery', 'WebGLRenderbuffer', 'WebGLSampler', 'WebGLShader', 'WebGLShaderPrecisionFormat',
@@ -21456,9 +22789,10 @@ const WORKER_GLOBALS = [
   // scope chain instead of running against the page global.
   'eval', 'EventSource', 'createImageBitmap', 'ImageBitmap', 'FontFace',
   'PerformanceObserver', 'CryptoKey', 'SubtleCrypto', 'caches',
-  'isSecureContext', 'origin', 'crossOriginIsolated', 'CompressionStream',
+  'CompressionStream',
   'DecompressionStream', 'TextEncoderStream', 'TextDecoderStream',
   'ByteLengthQueuingStrategy', 'CountQueuingStrategy', 'FileReaderSync',
+  'SharedWorker',
 ];
 
 const _workerState = new WeakMap();
@@ -21569,8 +22903,74 @@ function _runWorkerCode(scope, code) {
     delete scope.__obscuraWorkerSource;
   }
 }
+// WorkerNavigator is its own interface with a far smaller surface than
+// the window Navigator: no plugins, mimeTypes, serviceWorker,
+// mediaDevices, clipboard, geolocation, getBattery, getGamepads,
+// webdriver, or pdfViewerEnabled. Values are read once from the window
+// navigator so the worker agrees with the page identity; singleton
+// sub-objects (storage, permissions, locks, gpu, connection) are the
+// same objects the window exposes, as they are per-agent in Chrome.
+function _makeWorkerNavigator() {
+  var win = globalThis.navigator || {};
+  class WorkerNavigator {}
+  Object.defineProperty(WorkerNavigator.prototype, Symbol.toStringTag, {
+    value: 'WorkerNavigator', configurable: true,
+  });
+  _markNative(WorkerNavigator);
+  var nav = Object.create(WorkerNavigator.prototype);
+  var values = {};
+  for (const key of ['appCodeName', 'appName', 'appVersion', 'platform',
+    'product', 'productSub', 'userAgent', 'vendor', 'vendorSub',
+    'language', 'languages', 'onLine', 'hardwareConcurrency',
+    'deviceMemory', 'userAgentData', 'storage', 'permissions', 'locks',
+    'gpu', 'mediaCapabilities', 'connection', 'scheduling']) {
+    try { values[key] = win[key]; } catch (e) { values[key] = undefined; }
+    if (values[key] === undefined) continue;
+    const getter = { get: function() { return values[key]; } }.get;
+    try { Object.defineProperty(getter, 'name', { value: 'get ' + key, configurable: true }); } catch (e) {}
+    _markNativeAs(getter, 'function get ' + key + '() { [native code] }');
+    Object.defineProperty(WorkerNavigator.prototype, key, {
+      get: getter, set: undefined, enumerable: true, configurable: true,
+    });
+  }
+  return { nav: nav, WorkerNavigator: WorkerNavigator };
+}
+function _workerOriginAndSecure(workerUrl) {
+  // blob: workers inherit the creator origin; data: workers are opaque.
+  var inner = workerUrl;
+  if (inner.startsWith('blob:')) inner = inner.slice(5);
+  try {
+    var parsed = new URL(inner);
+    var host = parsed.hostname;
+    var secure = parsed.protocol === 'https:' || parsed.protocol === 'wss:' ||
+      parsed.protocol === 'file:' || host === 'localhost' ||
+      host.endsWith('.localhost') || host.startsWith('127.') ||
+      host === '[::1]' || host === '::1';
+    return { origin: parsed.origin, secure: secure };
+  } catch (e) {
+    return { origin: 'null', secure: false };
+  }
+}
+const _sharedWorkers = new Map();
+function _dispatchSharedConnect(worker, port) {
+  const st = _workerState.get(worker);
+  if (!st || st.terminated) return;
+  if (!st.scope) {
+    (st.pendingConnects || (st.pendingConnects = [])).push(port);
+    return;
+  }
+  const scope = st.scope;
+  const evt = new MessageEvent('connect', { ports: [port], source: port });
+  setTimeout(() => {
+    if (st.terminated) return;
+    try {
+      if (typeof scope.onconnect === 'function') scope.onconnect.call(scope, evt);
+      _eventTargetDispatch(scope, evt, true);
+    } catch (e) { console.error(e); }
+  }, 0);
+}
 globalThis.Worker = class Worker extends EventTarget {
-  constructor(url) {
+  constructor(url, options) {
     super();
     if (arguments.length === 0) throw new TypeError("Worker requires a script URL");
     url = `${url}`;
@@ -21581,7 +22981,9 @@ globalThis.Worker = class Worker extends EventTarget {
     for (const name of ['onmessage', 'onerror', 'onmessageerror']) {
       Object.defineProperty(this, name, {value:null, writable:true, configurable:true});
     }
-    const st = {terminated:false, scope:null, url, pending:[], code:undefined, imports:new Map()};
+    const st = {terminated:false, scope:null, url, pending:[], code:undefined, imports:new Map(),
+      name: (options && typeof options === 'object' && options.name) ? String(options.name) : '',
+      shared:false, pendingConnects:[]};
     _workerState.set(this, st);
     const worker = this;
     const blob = globalThis.__blobStore?.[url];
@@ -21647,8 +23049,9 @@ globalThis.Worker = class Worker extends EventTarget {
         }
         return workerLocation;
       },
-      name: '',
+      name: st.name || '',
       onmessage: null,
+      onconnect: null,
       onerror: null,
       onmessageerror: null,
       WorkerGlobalScope: function WorkerGlobalScope() {},
@@ -21739,18 +23142,58 @@ globalThis.Worker = class Worker extends EventTarget {
       'outerHeight', 'scrollX', 'scrollY', 'pageXOffset', 'pageYOffset', 'visualViewport']) {
       Object.defineProperty(scope, name, { value: undefined, writable: true, configurable: true });
     }
-    if (globalThis.Navigator) scope.WorkerNavigator = globalThis.Navigator;
+    const workerNav = _makeWorkerNavigator();
+    scope.WorkerNavigator = workerNav.WorkerNavigator;
     const WorkerGlobalScopeImpl = class WorkerGlobalScope extends EventTarget {};
     const DedicatedWorkerGlobalScopeImpl = class DedicatedWorkerGlobalScope extends WorkerGlobalScopeImpl {};
+    const SharedWorkerGlobalScopeImpl = class SharedWorkerGlobalScope extends WorkerGlobalScopeImpl {};
     Object.defineProperty(WorkerGlobalScopeImpl.prototype, Symbol.toStringTag, {
       value: 'WorkerGlobalScope', configurable: true,
     });
     Object.defineProperty(DedicatedWorkerGlobalScopeImpl.prototype, Symbol.toStringTag, {
       value: 'DedicatedWorkerGlobalScope', configurable: true,
     });
+    Object.defineProperty(SharedWorkerGlobalScopeImpl.prototype, Symbol.toStringTag, {
+      value: 'SharedWorkerGlobalScope', configurable: true,
+    });
+    _markNative(WorkerGlobalScopeImpl);
+    _markNative(DedicatedWorkerGlobalScopeImpl);
+    _markNative(SharedWorkerGlobalScopeImpl);
+    // navigator / isSecureContext / crossOriginIsolated / origin live on
+    // WorkerGlobalScope.prototype in Chrome, with worker-specific values:
+    // a blob worker on an https page is a secure context even though the
+    // window getters are not copied into the scope.
+    const originSecure = _workerOriginAndSecure(workerUrl);
+    const scopeValues = {
+      navigator: workerNav.nav,
+      isSecureContext: originSecure.secure,
+      crossOriginIsolated: false,
+      origin: originSecure.origin,
+    };
+    for (const key of Object.keys(scopeValues)) {
+      const getter = { get: function() { return scopeValues[key]; } }.get;
+      try { Object.defineProperty(getter, 'name', { value: 'get ' + key, configurable: true }); } catch (e) {}
+      _markNativeAs(getter, 'function get ' + key + '() { [native code] }');
+      Object.defineProperty(WorkerGlobalScopeImpl.prototype, key, {
+        get: getter, set: undefined, enumerable: true, configurable: true,
+      });
+    }
     scope.WorkerGlobalScope = WorkerGlobalScopeImpl;
-    scope.DedicatedWorkerGlobalScope = DedicatedWorkerGlobalScopeImpl;
-    Object.setPrototypeOf(scope, DedicatedWorkerGlobalScopeImpl.prototype);
+    if (st.shared) {
+      scope.SharedWorkerGlobalScope = SharedWorkerGlobalScopeImpl;
+      scope.DedicatedWorkerGlobalScope = undefined;
+      // SharedWorkerGlobalScope has onconnect and ports, no postMessage
+      // or onmessage of its own.
+      delete scope.postMessage;
+      delete scope.onmessage;
+      delete scope.onmessageerror;
+      Object.setPrototypeOf(scope, SharedWorkerGlobalScopeImpl.prototype);
+    } else {
+      scope.DedicatedWorkerGlobalScope = DedicatedWorkerGlobalScopeImpl;
+      scope.SharedWorkerGlobalScope = undefined;
+      delete scope.onconnect;
+      Object.setPrototypeOf(scope, DedicatedWorkerGlobalScopeImpl.prototype);
+    }
     return scope;
   }
   _autoRun() {
@@ -21766,6 +23209,9 @@ globalThis.Worker = class Worker extends EventTarget {
       if (!st.terminated) {
         st.scope = scope;
         for (const data of st.pending.splice(0)) this.postMessage(data);
+        for (const port of st.pendingConnects.splice(0)) {
+          _dispatchSharedConnect(this, port);
+        }
       }
     }
   }
@@ -21799,7 +23245,11 @@ globalThis.Worker = class Worker extends EventTarget {
     if (!st) return;
     st.terminated = true;
     st.pending.length = 0;
+    st.pendingConnects.length = 0;
     st.scope = null;
+    for (const [key, entry] of _sharedWorkers) {
+      if (entry === this) _sharedWorkers.delete(key);
+    }
   }
 };
 _markNative(globalThis.Worker);
@@ -22582,7 +24032,7 @@ if (!globalThis.crypto.subtle) {
   globalThis.CryptoKey = CryptoKey;
   globalThis.SubtleCrypto = function SubtleCrypto() { throw new TypeError("Illegal constructor"); };
   Object.setPrototypeOf(subtle, globalThis.SubtleCrypto.prototype);
-  globalThis.crypto.subtle = subtle;
+  _subtleCrypto = subtle;
 }
 
 if (typeof DOMRectReadOnly === 'undefined') {
@@ -23042,12 +24492,32 @@ globalThis.MediaQueryList = class MediaQueryList {
 Object.setPrototypeOf(MediaQueryList.prototype, EventTarget.prototype);
 
 if (typeof ImageData === 'undefined') {
+  var _imageDataState = new WeakMap();
   globalThis.ImageData = class ImageData {
-    constructor(w, h) {
-      if (w instanceof Uint8ClampedArray) { this.data = w; this.width = h; this.height = w.length / (4 * h); }
-      else { this.width = w; this.height = h; this.data = new Uint8ClampedArray(w * h * 4); }
+    constructor(w, h, settings) {
+      var data, width, height;
+      if (w instanceof Uint8ClampedArray) {
+        data = w; width = h;
+        height = settings !== undefined && typeof settings === 'number'
+          ? settings : w.length / (4 * h);
+      } else {
+        width = w; height = h;
+        data = new Uint8ClampedArray(Math.abs(w * h * 4));
+      }
+      _imageDataState.set(this, {
+        data: data, width: Math.abs(width), height: Math.abs(height),
+        colorSpace: (settings && settings.colorSpace) || 'srgb',
+      });
     }
+    get data() { return _imageDataState.get(this).data; }
+    get width() { return _imageDataState.get(this).width; }
+    get height() { return _imageDataState.get(this).height; }
+    get colorSpace() { return _imageDataState.get(this).colorSpace; }
   };
+  Object.defineProperty(ImageData.prototype, Symbol.toStringTag,
+    { value: 'ImageData', configurable: true });
+  _brandWrapProto(ImageData);
+  _markNative(ImageData);
 }
 
 if (typeof CanvasRenderingContext2D === 'undefined') {
@@ -23076,13 +24546,13 @@ if (typeof OffscreenCanvas === 'undefined') {
     set width(value) {
       this._width = value;
       if (this._backingCanvas) this._backingCanvas.width = value;
-      if (this._ctx && typeof this._ctx._resizeFromCanvas === 'function') this._ctx._resizeFromCanvas();
+      if (this._ctx) _canvas2dResize(this._ctx);
     }
     get height() { return this._backingCanvas ? this._backingCanvas.height : this._height; }
     set height(value) {
       this._height = value;
       if (this._backingCanvas) this._backingCanvas.height = value;
-      if (this._ctx && typeof this._ctx._resizeFromCanvas === 'function') this._ctx._resizeFromCanvas();
+      if (this._ctx) _canvas2dResize(this._ctx);
     }
     addEventListener(type, listener) {
       if (!this._listeners.has(type)) this._listeners.set(type, []);
@@ -23101,6 +24571,7 @@ if (typeof OffscreenCanvas === 'undefined') {
       type = `${type}`;
       const isWebgl = type === 'webgl' || type === 'experimental-webgl' || type === 'webgl2' || type === 'experimental-webgl2';
       if (isWebgl) {
+        if (_honest()) return null;
         const version = (type === 'webgl2' || type === 'experimental-webgl2') ? 2 : 1;
         if (this._ctx) {
           const existingVersion = (typeof WebGL2RenderingContext !== 'undefined' && this._ctx instanceof WebGL2RenderingContext) ? 2 : 1;
@@ -23530,9 +25001,57 @@ if (typeof FontFace === 'undefined') {
 }
 
 if (typeof SharedWorker === 'undefined') {
-  globalThis.SharedWorker = class SharedWorker {
-    constructor() { this.port = { postMessage(){}, onmessage:null, start(){}, close(){}, addEventListener(){}, removeEventListener(){} }; this.onerror = null; }
+  // A shared worker is one worker global scope per (script URL, name),
+  // reached through a MessagePort: construction fires a connect event
+  // in the scope carrying the entangled port. Reuse the dedicated
+  // Worker machinery for loading and scope creation, then hand the
+  // scope its ports. The port is a real MessagePort, so onmessage
+  // implicitly starts it and addEventListener + start() also works.
+  globalThis.SharedWorker = class SharedWorker extends EventTarget {
+    constructor(url, options) {
+      super();
+      if (arguments.length === 0) throw new TypeError("SharedWorker requires a script URL");
+      url = `${url}`;
+      const name = typeof options === 'string' ? options
+        : (options && typeof options === 'object' && options.name)
+          ? String(options.name) : '';
+      let keyUrl = url;
+      if (!url.startsWith('blob:') || globalThis.__blobStore?.[url] === undefined) {
+        keyUrl = _urlResolveOp(url, _documentBase() || 'about:blank');
+        if (!keyUrl) throw new TypeError("Failed to construct 'SharedWorker': Invalid URL");
+      }
+      for (const prop of ['onerror', 'onmessageerror']) {
+        Object.defineProperty(this, prop, {value:null, writable:true, configurable:true});
+      }
+      const key = keyUrl + '\n' + name;
+      let inner = _sharedWorkers.get(key);
+      if (!inner) {
+        inner = new globalThis.Worker(url, { name: name });
+        const st = _workerState.get(inner);
+        if (st) {
+          st.shared = true;
+          st.name = name;
+        }
+        _sharedWorkers.set(key, inner);
+      }
+      const channel = new MessageChannel();
+      Object.defineProperty(this, 'port', {
+        value: channel.port1, writable: false, enumerable: true, configurable: true,
+      });
+      const self = this;
+      const previousOnError = inner.onerror;
+      inner.onerror = function(evt) {
+        if (typeof previousOnError === 'function') previousOnError.call(inner, evt);
+        if (typeof self.onerror === 'function') self.onerror.call(self, evt);
+        try { _eventTargetDispatch(self, evt, true); } catch (e) {}
+      };
+      _dispatchSharedConnect(inner, channel.port2);
+    }
   };
+  _markNative(globalThis.SharedWorker);
+  Object.defineProperty(globalThis.SharedWorker.prototype, Symbol.toStringTag, {
+    value: 'SharedWorker', configurable: true,
+  });
 }
 if (typeof ServiceWorkerContainer === 'undefined') {
   globalThis.ServiceWorkerContainer = class { register(){return Promise.resolve();} getRegistrations(){return Promise.resolve([]);} };
@@ -23858,6 +25377,9 @@ globalThis.__obscura_init_frames = function() {
 globalThis.__obscura_init = (function(skipFrames) {
   // The host sets __obscura_frameId on a frame realm before calling this.
   _realmFrameId = globalThis.__obscura_frameId >>> 0;
+  if (_honest()) {
+    try { delete globalThis.chrome; } catch (e) { globalThis.chrome = undefined; }
+  }
   _realmContextId = __obscuraCore.ops.op_frame_context(_realmFrameId);
   if (typeof __obscuraInitializeWebGL === 'function') __obscuraInitializeWebGL();
   _formCacheEpoch = null;
@@ -23910,7 +25432,7 @@ globalThis.__obscura_init = (function(skipFrames) {
   // visualViewport is a live view of the layout viewport in Chrome, not a
   // snapshot: width/height track inner size, pageLeft/pageTop track scroll.
   var _vvListeners = { resize: [], scroll: [] };
-  globalThis.visualViewport = {
+  _visualViewport = {
     get width() { return globalThis.innerWidth; },
     get height() { return globalThis.innerHeight; },
     get offsetLeft() { return 0; },
@@ -23953,24 +25475,40 @@ globalThis.__obscura_init = (function(skipFrames) {
     globalThis.__obscura_mem = memValues[Math.floor(_fpRand(401) * memValues.length)];
   }
 
-  const timing = {};
-  for (const name of Object.keys(JSON.parse(_dom('performance_timing')))) {
-    Object.defineProperty(timing, name, {
-      enumerable: true, get() { return +_dom('performance_timing', name); },
-    });
-  }
-  Object.defineProperty(globalThis.performance, 'timeOrigin', {
-    configurable: true, value: +_dom('performance_time_origin'), writable: false,
+  globalThis.__obscura_perfInit({
+    timeOrigin: +_dom('performance_time_origin'),
+    timingSource: function(name) { return +_dom('performance_timing', name); },
   });
-  Object.defineProperty(globalThis.performance, 'timing', {
-    configurable: true, value: timing, writable: false,
-  });
-  var _totalHeap = 15000000 + Math.floor(_fpRand(620) * 85000000);
-  globalThis.performance.memory = {
-    jsHeapSizeLimit: 4294705152,
-    totalJSHeapSize: _totalHeap,
-    usedJSHeapSize: Math.floor(_totalHeap * (0.3 + _fpRand(621) * 0.5)),
+  // performance.memory is a live, quantized reading in Chrome, not a
+  // frozen constant: the heap grows as the page runs and the used figure
+  // moves with it. Seed the baseline from the identity, then drift both
+  // figures with page time in 100 KB steps (Chrome quantizes these
+  // values), keeping used < total < limit at all times. The limit is
+  // the 64-bit desktop V8 heap cap Chrome reports on 8 GB-class devices;
+  // smaller-memory identities get the correspondingly smaller cap.
+  var _heapBaseTotal = 15000000 + Math.floor(_fpRand(620) * 85000000);
+  var _heapUsedRatio = 0.3 + _fpRand(621) * 0.5;
+  var _heapMem = _identityValue('deviceMemory');
+  if (_heapMem === null) _heapMem = globalThis.__obscura_mem || 8;
+  var _heapLimit = _heapMem >= 8 ? 4294705152
+    : _heapMem >= 4 ? 3221225472 : 2147483648;
+  var _heapQuantize = function(v) { return Math.floor(v / 100000) * 100000; };
+  var _heapTotal = function() {
+    var grown = _heapBaseTotal + Math.min(200000000, performance.now() * 4000);
+    return _heapQuantize(Math.min(grown, _heapLimit * 0.9));
   };
+  globalThis.__obscura_perfInit({ memorySource: {
+    get jsHeapSizeLimit() { return _heapLimit; },
+    get totalJSHeapSize() { return _heapTotal(); },
+    get usedJSHeapSize() {
+      // Deterministic sawtooth around the seeded ratio so repeated reads
+      // move like a GC cycle instead of returning one frozen number.
+      var phase = (performance.now() % 30000) / 30000;
+      var ratio = Math.min(0.95, Math.max(0.1,
+        _heapUsedRatio + (phase - 0.5) * 0.08));
+      return _heapQuantize(_heapTotal() * ratio);
+    },
+  } });
   globalThis.Notification.permission = "default";
 
   // userAgentData brands and getHighEntropyValues now derive the Chrome
@@ -24707,6 +26245,17 @@ globalThis.__obscura_expose_platform = function _exposePlatformConstructors() {
           value: name, configurable: true,
         });
       } catch (e) {}
+      if (ctor.name !== name) {
+        try {
+          Object.defineProperty(ctor, 'name',
+            { value: name, configurable: true });
+        } catch (e) {}
+      }
+      if (parentProto &&
+          Object.getPrototypeOf(ctor.prototype) === Object.prototype) {
+        try { Object.setPrototypeOf(ctor.prototype, parentProto); }
+        catch (e) {}
+      }
     }
     if (instance && typeof instance === 'object') {
       var isInstance = false;
@@ -24714,6 +26263,61 @@ globalThis.__obscura_expose_platform = function _exposePlatformConstructors() {
       if (!isInstance) {
         try { Object.setPrototypeOf(instance, ctor.prototype); } catch (e) {}
       }
+    }
+    return ctor;
+  }
+  // Move a singleton's own members onto its interface prototype with
+  // WebIDL brand checks, so Object.keys(instance) is empty and
+  // getOwnPropertyNames(instance) shows no platform surface, matching
+  // Chrome. Data members become prototype accessors backed by closure
+  // storage (snapshot-safe); event-handler slots get setters. The
+  // no-op add/remove/dispatchEvent own members are dropped so the real
+  // EventTarget operations are inherited, unless keepEventMethods is
+  // set for objects with custom listener registries.
+  function protoize(name, instance, parentProto, keepEventMethods) {
+    var ctor = expose(name, instance, parentProto);
+    if (!instance || typeof instance !== 'object') return ctor;
+    var check = function(receiver) { return receiver instanceof ctor; };
+    var ownKeys = Object.getOwnPropertyNames(instance);
+    for (var i = 0; i < ownKeys.length; i++) {
+      var key = ownKeys[i];
+      if (key.charAt(0) === '_') continue;
+      var desc = Object.getOwnPropertyDescriptor(instance, key);
+      if (!desc || !desc.configurable) continue;
+      try {
+        if (!keepEventMethods && parentProto === eventTargetProto &&
+            (key === 'addEventListener' || key === 'removeEventListener' ||
+             key === 'dispatchEvent')) {
+          delete instance[key];
+          continue;
+        }
+        if (desc.get || desc.set) {
+          Object.defineProperty(ctor.prototype, key, {
+            get: desc.get ? _brandGetter(desc.get, check, key) : undefined,
+            set: desc.set ? _brandSetter(desc.set, check, key) : undefined,
+            enumerable: true, configurable: true,
+          });
+        } else if (typeof desc.value === 'function') {
+          Object.defineProperty(ctor.prototype, key, {
+            value: _brandMethod(desc.value, check, key), writable: true,
+            enumerable: true, configurable: true,
+          });
+        } else {
+          (function(k, stored) {
+            var descriptor = {
+              get: _brandGetter(function() { return stored; }, check, k),
+              enumerable: true, configurable: true,
+            };
+            if (k.startsWith('on')) {
+              descriptor.set = _brandSetter(function(v) {
+                stored = typeof v === 'function' ? v : null;
+              }, check, k);
+            }
+            Object.defineProperty(ctor.prototype, k, descriptor);
+          })(key, desc.value);
+        }
+        delete instance[key];
+      } catch (e) {}
     }
     return ctor;
   }
@@ -24729,7 +26333,7 @@ globalThis.__obscura_expose_platform = function _exposePlatformConstructors() {
   expose('Crypto', inst(function () { return crypto; }));
   expose('Performance', inst(function () { return performance; }));
   expose('NetworkInformation', nav ? inst(function () { return nav.connection; }) : null, eventTargetProto);
-  expose('ServiceWorkerContainer', nav ? inst(function () { return nav.serviceWorker; }) : null, eventTargetProto);
+  protoize('ServiceWorkerContainer', nav ? inst(function () { return nav.serviceWorker; }) : null, eventTargetProto);
   expose('Selection', null);
   expose('CustomElementRegistry',
     inst(function () { return customElements; }));
@@ -24774,13 +26378,18 @@ globalThis.__obscura_expose_platform = function _exposePlatformConstructors() {
 
   // Navigator sub-objects and other singleton platform objects.
   if (nav) {
-    expose('MediaDevices', inst(function () { return nav.mediaDevices; }), eventTargetProto);
-    expose('Permissions', inst(function () { return nav.permissions; }), eventTargetProto);
-    expose('Geolocation', inst(function () { return nav.geolocation; }));
-    expose('Clipboard', inst(function () { return nav.clipboard; }), eventTargetProto);
-    expose('CredentialsContainer', inst(function () { return nav.credentials; }));
-    expose('LockManager', inst(function () { return nav.locks; }));
-    expose('StorageManager', inst(function () { return nav.storage; }));
+    protoize('MediaDevices', inst(function () { return nav.mediaDevices; }), eventTargetProto);
+    protoize('Permissions', inst(function () { return nav.permissions; }), eventTargetProto);
+    protoize('Geolocation', inst(function () { return nav.geolocation; }), null);
+    protoize('Clipboard', inst(function () { return nav.clipboard; }), eventTargetProto);
+    protoize('CredentialsContainer', inst(function () { return nav.credentials; }), null);
+    protoize('LockManager', inst(function () { return nav.locks; }), null);
+    protoize('StorageManager', inst(function () { return nav.storage; }), null);
+    protoize('GPU', inst(function () { return nav.gpu; }), eventTargetProto);
+    protoize('WakeLock', inst(function () { return nav.wakeLock; }), null);
+    protoize('Keyboard', inst(function () { return nav.keyboard; }), eventTargetProto);
+    protoize('MediaCapabilities', inst(function () { return nav.mediaCapabilities; }), null);
+    protoize('StorageBucketManager', inst(function () { return nav.storageBuckets; }), null);
     if (typeof nav.vibrate !== 'function') {
       try {
         Object.defineProperty(Object.getPrototypeOf(nav), 'vibrate', {
@@ -24798,15 +26407,19 @@ globalThis.__obscura_expose_platform = function _exposePlatformConstructors() {
       } catch (e) {}
     }
   }
-  expose('CookieStore', inst(function () { return cookieStore; }), eventTargetProto);
-  expose('VisualViewport',
-    inst(function () { return visualViewport; }), eventTargetProto);
-  expose('ScreenOrientation',
+  protoize('CookieStore', inst(function () { return cookieStore; }), eventTargetProto);
+  protoize('VisualViewport',
+    inst(function () { return visualViewport; }), eventTargetProto, true);
+  protoize('ScreenOrientation',
     inst(function () { return screen.orientation; }),
     eventTargetProto);
-  expose('CacheStorage', inst(function () { return caches; }));
-  expose('SpeechSynthesis',
-    inst(function () { return speechSynthesis; }), eventTargetProto);
+  protoize('CacheStorage', inst(function () { return caches; }), null);
+  protoize('TrustedTypePolicyFactory',
+    inst(function () { return trustedTypes; }), null);
+  protoize('SubtleCrypto',
+    inst(function () { return crypto.subtle; }), null);
+  protoize('SpeechSynthesis',
+    inst(function () { return speechSynthesis; }), eventTargetProto, true);
 
   // Window bars and the legacy external object: present in every Chrome
   // window, so their absence is itself a signal.

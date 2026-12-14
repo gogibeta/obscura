@@ -318,6 +318,20 @@ struct CdpObjectRecord {
     frame: Option<(u32, v8::Global<v8::Context>)>,
 }
 
+/// Everything `Page::init_js` applies to a fresh realm's identity
+/// surface, batched into one state update and one script instead of a
+/// setter (and V8 entry) per field.
+pub struct PageIdentitySurface<'a> {
+    pub user_agent: &'a str,
+    pub platform: &'a str,
+    pub ua_platform: &'a str,
+    pub ua_platform_version: &'a str,
+    pub identity: &'static obscura_identity::Identity,
+    pub locale: &'a str,
+    pub stealth: bool,
+    pub honest: bool,
+}
+
 pub struct ObscuraJsRuntime {
     state: Rc<RefCell<ObscuraState>>,
     object_store: HashMap<String, CdpObjectRecord>,
@@ -696,7 +710,15 @@ fn install_native_identity_accessors(
                 define_native_identity_getter(scope, nav_proto, name, name, false);
             }
         }
-        if let Some(user_agent_data) = child_object(scope, navigator, "userAgentData") {
+        // NavigatorUAData.platform lives on NavigatorUAData.prototype in
+        // Chrome; defining it on the instance would leave an own accessor
+        // where Chrome has none. Fall back to the instance only if the
+        // interface object is missing.
+        if let Some(uad_ctor) = child_object(scope, global, "NavigatorUAData") {
+            if let Some(uad_proto) = child_object(scope, uad_ctor, "prototype") {
+                define_native_identity_getter(scope, uad_proto, "platform", "uaPlatform", false);
+            }
+        } else if let Some(user_agent_data) = child_object(scope, navigator, "userAgentData") {
             define_native_identity_getter(scope, user_agent_data, "platform", "uaPlatform", true);
         }
     }
@@ -1987,6 +2009,65 @@ impl ObscuraJsRuntime {
         );
     }
 
+    pub fn set_honest(&mut self, honest: bool) {
+        self.state.borrow_mut().honest = honest;
+        let _ = self.execute_runtime_script(
+            "<anonymous>",
+            format!("globalThis.__obscura_honest = {};", honest),
+        );
+    }
+
+    /// Batched equivalent of set_user_agent + set_platform + set_stealth
+    /// + set_identity + set_locale + set_honest for a fresh realm: one
+    /// state update, one script. Must run before `run_page_init`.
+    pub fn set_page_identity(&mut self, surface: PageIdentitySurface<'_>) {
+        {
+            let mut state = self.state.borrow_mut();
+            state.identity_user_agent = Some(surface.user_agent.to_string());
+            state.identity_platform = Some(surface.platform.to_string());
+            state.identity_ua_platform = Some(surface.ua_platform.to_string());
+            state.identity_ua_platform_version =
+                Some(surface.ua_platform_version.to_string());
+            state.identity = Some(surface.identity);
+            state.identity_language = Some(surface.locale.to_string());
+            state.honest = surface.honest;
+        }
+        let identity = surface.identity;
+        let mem = identity.device_memory_milli as f64 / 1000.0;
+        let dpr = identity.device_pixel_ratio_milli as f64 / 1000.0;
+        let _ = self.execute_runtime_script(
+            "<anonymous>",
+            format!(
+                "globalThis.__obscura_ua={};globalThis.__obscura_platform={};\
+                 globalThis.__obscura_ua_platform={};\
+                 globalThis.__obscura_ua_platform_version={};\
+                 globalThis.__obscura_stealth={};globalThis.__obscura_honest={};\
+                 globalThis.__obscura_hw={};globalThis.__obscura_mem={};\
+                 globalThis.__obscura_language={};\
+                 globalThis.__obscura_identity_screen_w={};\
+                 globalThis.__obscura_identity_screen_h={};\
+                 globalThis.__obscura_identity_avail_w={};\
+                 globalThis.__obscura_identity_avail_h={};\
+                 globalThis.__obscura_dpr={};globalThis.__obscura_touch={};",
+                js_string_literal(surface.user_agent),
+                js_string_literal(surface.platform),
+                js_string_literal(surface.ua_platform),
+                js_string_literal(surface.ua_platform_version),
+                surface.stealth,
+                surface.honest,
+                identity.hardware_concurrency,
+                mem,
+                js_string_literal(surface.locale),
+                identity.screen.width,
+                identity.screen.height,
+                identity.screen.avail_width,
+                identity.screen.avail_height,
+                dpr,
+                identity.max_touch_points,
+            ),
+        );
+    }
+
     /// Set the CSS viewport exposed to page JavaScript. This must run before
     /// `run_page_init` for navigation-time responsive code; it may also be
     /// called later by CDP emulation to update the live window surfaces.
@@ -2984,6 +3065,33 @@ impl ObscuraJsRuntime {
                 None => self.seed_shared_render_resource(load.url, bytes),
             }
             if let Some(response) = load.response.filter(|_| !intercepted) {
+                // The resource-timing entry exists from load completion,
+                // not from whenever the page next drains Network events.
+                {
+                    let mut state = self.state.borrow_mut();
+                    if state.resource_timings.len() < 512 {
+                        let header_size = response.headers.iter()
+                            .map(|(name, value)| name.len() + value.len() + 4)
+                            .sum::<usize>() + 16;
+                        let protocol = if response.url.starts_with("https://") {
+                            "h2"
+                        } else if response.url.starts_with("http://") {
+                            "http/1.1"
+                        } else { "" };
+                        let end_ms = state.navigation_timing.now_ms();
+                        state.resource_timings.push(
+                            crate::ops::ResourceTimingRecord {
+                                name: response.url.clone(),
+                                initiator_type: if is_font { "font" } else { "img" }
+                                    .to_string(),
+                                end_ms,
+                                status: response.status,
+                                body_size: response.body.len(),
+                                header_size,
+                                protocol: protocol.to_string(),
+                            });
+                    }
+                }
                 self.state
                     .borrow_mut()
                     .render_resource_events
@@ -3051,6 +3159,19 @@ impl ObscuraJsRuntime {
 
     pub fn record_navigation_timing(&self, name: &str) {
         self.state.borrow_mut().navigation_timing.record(name);
+    }
+
+    /// Record a completed subresource load for PerformanceResourceTiming.
+    pub fn record_resource_timing(&self, record: crate::ops::ResourceTimingRecord) {
+        let mut state = self.state.borrow_mut();
+        if state.resource_timings.len() < 512 {
+            state.resource_timings.push(record);
+        }
+    }
+
+    /// Record the document response for the navigation entry's sizes.
+    pub fn set_navigation_resource(&self, record: crate::ops::ResourceTimingRecord) {
+        self.state.borrow_mut().navigation_resource = Some(record);
     }
 
     /// Override the coordinates the navigator.geolocation shim reports. The
@@ -9026,7 +9147,7 @@ mod tests {
             performance.clearMeasures();
             return [before, performance.getEntries().map(e => e.name)];
         })()"#).unwrap();
-        assert_eq!(result, serde_json::json!([["measure:same", "mark:other"], ["other"]]));
+        assert_eq!(result, serde_json::json!([["navigation:http://example.com/test", "measure:same", "mark:other"], ["http://example.com/test", "other"]]));
     }
 
     #[test]
@@ -9054,7 +9175,7 @@ mod tests {
         assert_eq!(result, serde_json::json!([[
             "TypeError", "TypeError", "SyntaxError", "TypeError", "TypeError", "DataCloneError",
             "SyntaxError", "TypeError", "TypeError", "TypeError", "TypeError", "TypeError",
-            "TypeError", "TypeError", "TypeError", "TypeError"], 0]));
+            "TypeError", "TypeError", "TypeError", "TypeError"], 1]));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -9243,6 +9364,359 @@ mod tests {
             "fetch", "alert", "setTimeout", "requestAnimationFrame",
             true, true, false, false, "", true, "function", false
         ]));
+    }
+
+
+    #[test]
+    fn navigator_brand_checks_and_platform_shapes_match_chrome() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let result = rt.evaluate(r#"(() => {
+            const tag = (o) => Object.prototype.toString.call(o);
+            const illegal = (fn) => {
+                try { fn(); return 'none'; }
+                catch (e) { return e.name + ':' + e.message; }
+            };
+            const navProto = Navigator.prototype;
+            const getter = (name) =>
+                Object.getOwnPropertyDescriptor(navProto, name).get;
+            const canvas = document.createElement('canvas');
+            const ctx = canvas.getContext('2d');
+            const nav = performance.getEntriesByType('navigation')[0];
+            return [
+                // Every Navigator accessor/method brand-checks its receiver.
+                ['appName', 'appCodeName', 'vendorSub', 'vendor', 'product',
+                 'onLine', 'cookieEnabled', 'doNotTrack', 'pdfViewerEnabled',
+                 'plugins', 'mimeTypes', 'userAgentData', 'serviceWorker',
+                 'mediaDevices', 'clipboard', 'permissions', 'geolocation',
+                 'storage', 'credentials', 'mediaCapabilities', 'locks',
+                 'keyboard', 'gpu', 'wakeLock', 'mediaSession', 'xr',
+                 'connection', 'bluetooth', 'usb', 'serial', 'hid',
+                 'scheduling', 'userActivation', 'storageBuckets',
+                 'devicePosture', 'ink', 'virtualKeyboard',
+                 'windowControlsOverlay', 'login', 'presentation',
+                 'webkitTemporaryStorage'].map(
+                    (name) => illegal(() => getter(name).call({}))),
+                ['getBattery', 'getGamepads', 'sendBeacon', 'javaEnabled',
+                 'vibrate', 'canShare', 'share',
+                 'requestMediaKeySystemAccess', 'registerProtocolHandler',
+                 'requestMIDIAccess', 'setAppBadge', 'browsingTopics'].map(
+                    (name) => illegal(() => navProto[name].call({}))),
+                navigator.appName, navigator.mediaSession.playbackState,
+                typeof navigator.xr.isSessionSupported,
+                illegal(() => navigator.registerProtocolHandler('foo', 'https://example.com/?q=%s')),
+                // Plain-object surfaces are platform objects now.
+                tag(navigator.userAgentData),
+                Object.getOwnPropertyNames(navigator.userAgentData),
+                navigator.userAgentData instanceof NavigatorUAData,
+                illegal(() => Object.getOwnPropertyDescriptor(
+                    NavigatorUAData.prototype, 'brands').get.call({})),
+                tag(navigator.gpu), tag(navigator.wakeLock),
+                tag(navigator.keyboard), tag(navigator.mediaCapabilities),
+                tag(navigator.storageBuckets), tag(navigator.mediaSession),
+                tag(navigator.xr),
+                Object.getOwnPropertyNames(navigator.gpu),
+                Object.getOwnPropertyNames(navigator.mediaDevices),
+                illegal(() => navigator.mediaDevices.enumerateDevices.call({})),
+                illegal(() => navigator.permissions.query.call({}, {name: 'geolocation'})),
+                tag(screen), Object.getOwnPropertyNames(screen),
+                Object.keys(screen), tag(screen.orientation),
+                Object.getOwnPropertyNames(screen.orientation),
+                tag(navigator.connection),
+                Object.getOwnPropertyNames(navigator.connection),
+                illegal(() => Object.getOwnPropertyDescriptor(
+                    Screen.prototype, 'width').get.call({})),
+                Object.keys(document),
+                // Canvas context: real interface, no leaked fields.
+                tag(ctx), ctx instanceof CanvasRenderingContext2D,
+                Object.getOwnPropertyNames(ctx),
+                typeof CanvasRenderingContext2D.prototype.fillText,
+                typeof ctx.isContextLost, typeof ctx.reset,
+                tag(ctx.createLinearGradient(0, 0, 1, 1)),
+                tag(ctx.measureText('x')),
+                illegal(() => ctx.fillRect.call({}, 0, 0, 1, 1)),
+                illegal(() => new CanvasRenderingContext2D()),
+                // Performance surface.
+                Object.getOwnPropertyNames(performance),
+                tag(performance.timing), tag(performance.navigation),
+                tag(performance.memory), tag(performance.eventCounts),
+                performance.supportedEntryTypes.includes('resource'),
+                performance.eventCounts.get('click'),
+                (() => { let n = 0; for (const k in performance.timing) n++; return n; })(),
+                'domainLookupStart' in performance.timing,
+                'connectStart' in performance.timing,
+                'requestStart' in performance.timing,
+                'responseStart' in performance.timing,
+                nav.entryType, nav.initiatorType, nav.nextHopProtocol,
+                typeof nav.transferSize, nav.serverTiming.length,
+                nav.notRestoredReasons,
+                illegal(() => Performance.prototype.getEntries.call({})),
+                illegal(() => Object.getOwnPropertyDescriptor(
+                    Performance.prototype, 'timing').get.call({})),
+            ];
+        })()"#).unwrap();
+        let illegal = "TypeError:Illegal invocation";
+        assert_eq!(result[0], serde_json::json!(vec![illegal; 41]));
+        assert_eq!(result[1], serde_json::json!(vec![illegal; 12]));
+        assert_eq!(result[2], serde_json::json!("Netscape"));
+        assert_eq!(result[3], serde_json::json!("none"));
+        assert_eq!(result[4], serde_json::json!("function"));
+        assert_eq!(result[5], serde_json::json!("SecurityError:The scheme 'foo' is not allowed."));
+        assert_eq!(result[6], serde_json::json!("[object NavigatorUAData]"));
+        assert_eq!(result[7], serde_json::json!([]));
+        assert_eq!(result[8], serde_json::json!(true));
+        assert_eq!(result[9], serde_json::json!(illegal));
+        assert_eq!(result[10], serde_json::json!("[object GPU]"));
+        assert_eq!(result[11], serde_json::json!("[object WakeLock]"));
+        assert_eq!(result[12], serde_json::json!("[object Keyboard]"));
+        assert_eq!(result[13], serde_json::json!("[object MediaCapabilities]"));
+        assert_eq!(result[14], serde_json::json!("[object StorageBucketManager]"));
+        assert_eq!(result[15], serde_json::json!("[object MediaSession]"));
+        assert_eq!(result[16], serde_json::json!("[object XRSystem]"));
+        assert_eq!(result[17], serde_json::json!([]));
+        assert_eq!(result[18], serde_json::json!([]));
+        assert_eq!(result[19], serde_json::json!(illegal));
+        assert_eq!(result[20], serde_json::json!(illegal));
+        assert_eq!(result[21], serde_json::json!("[object Screen]"));
+        assert_eq!(result[22], serde_json::json!([]));
+        assert_eq!(result[23], serde_json::json!([]));
+        assert_eq!(result[24], serde_json::json!("[object ScreenOrientation]"));
+        assert_eq!(result[25], serde_json::json!([]));
+        assert_eq!(result[26], serde_json::json!("[object NetworkInformation]"));
+        assert_eq!(result[27], serde_json::json!([]));
+        assert_eq!(result[28], serde_json::json!(illegal));
+        assert_eq!(result[29], serde_json::json!([]));
+        assert_eq!(result[30], serde_json::json!("[object CanvasRenderingContext2D]"));
+        assert_eq!(result[31], serde_json::json!(true));
+        assert_eq!(result[32], serde_json::json!([]));
+        assert_eq!(result[33], serde_json::json!("function"));
+        assert_eq!(result[34], serde_json::json!("function"));
+        assert_eq!(result[35], serde_json::json!("function"));
+        assert_eq!(result[36], serde_json::json!("[object CanvasGradient]"));
+        assert_eq!(result[37], serde_json::json!("[object TextMetrics]"));
+        assert_eq!(result[38], serde_json::json!(illegal));
+        assert_eq!(result[39], serde_json::json!("TypeError:Failed to construct 'CanvasRenderingContext2D': Illegal constructor"));
+        assert_eq!(result[40], serde_json::json!([]));
+        assert_eq!(result[41], serde_json::json!("[object PerformanceTiming]"));
+        assert_eq!(result[42], serde_json::json!("[object PerformanceNavigation]"));
+        assert_eq!(result[43], serde_json::json!("[object MemoryInfo]"));
+        assert_eq!(result[44], serde_json::json!("[object PerformanceEventCounts]"));
+        assert_eq!(result[45], serde_json::json!(true));
+        assert_eq!(result[46], serde_json::json!(0));
+        assert_eq!(result[47], serde_json::json!(22));
+        assert_eq!(result[48], serde_json::json!(true));
+        assert_eq!(result[49], serde_json::json!(true));
+        assert_eq!(result[50], serde_json::json!(true));
+        assert_eq!(result[51], serde_json::json!(true));
+        assert_eq!(result[52], serde_json::json!("navigation"));
+        assert_eq!(result[53], serde_json::json!("navigation"));
+        assert_eq!(result[54], serde_json::json!("http/1.1"));
+        assert_eq!(result[55], serde_json::json!("number"));
+        assert_eq!(result[56], serde_json::json!(0));
+        assert_eq!(result[57], serde_json::json!(null));
+        assert_eq!(result[58], serde_json::json!(illegal));
+        assert_eq!(result[59], serde_json::json!(illegal));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn frozen_constants_are_derived_not_cohort_constants() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        rt.execute_script(
+            "frozen-constants",
+            r#"
+            globalThis.__frozen = {};
+            const out = globalThis.__frozen;
+            out.downlinkMaxInf = navigator.connection.downlinkMax === Infinity;
+            out.gamepads = navigator.getGamepads().length === 4 &&
+                navigator.getGamepads().every(g => g === null);
+            out.memoryOrdered = performance.memory.usedJSHeapSize > 0 &&
+                performance.memory.usedJSHeapSize < performance.memory.totalJSHeapSize &&
+                performance.memory.totalJSHeapSize < performance.memory.jsHeapSizeLimit;
+            out.csi = chrome.csi().pageT > 0 && chrome.csi().tran !== 5;
+            const lt = chrome.loadTimes();
+            out.loadTimes = lt.navigationType === 'Other' &&
+                lt.finishLoadTime < 1e11 && lt.startLoadTime > 1e9 &&
+                lt.firstPaintTime >= lt.commitLoadTime;
+            Promise.all([
+                navigator.storage.estimate(),
+                navigator.storage.estimate(),
+                navigator.getBattery(),
+                navigator.permissions.query({name: 'geolocation'}),
+                navigator.permissions.query({name: 'clipboard-read'}),
+                navigator.permissions.query({name: 'notifications'}),
+                navigator.permissions.query({name: 'push'}),
+                navigator.permissions.query({name: 'accelerometer'}),
+            ]).then(([a, b, battery, geo, clip, notif, push, accel]) => {
+                out.storage = a.usage < 1024 && a.quota === b.quota &&
+                    a.quota - a.usage > 8 * 1073741824 &&
+                    a.quota - a.usage !== 10737418240;
+                out.battery = battery.charging === true &&
+                    battery.dischargingTime === Infinity && battery.level === 1;
+                out.permissions = [geo.state, clip.state, notif.state,
+                    push.state, accel.state].join(',');
+            });
+            try {
+                navigator.permissions.query({name: 'not-a-permission'});
+                out.unknownPermission = 'no-throw';
+            } catch (e) { out.unknownPermission = e.name; }
+            out.ice = [];
+            for (let i = 0; i < 2; i++) {
+                const pc = new RTCPeerConnection();
+                pc.onicecandidate = (e) => {
+                    if (e.candidate) out.ice.push(e.candidate.candidate);
+                };
+                pc.createDataChannel('x');
+                pc.createOffer().then(o => pc.setLocalDescription(o));
+            }
+            const canvas = document.createElement('canvas');
+            canvas.width = 300; canvas.height = 150;
+            const ctx = canvas.getContext('2d');
+            ctx.fillStyle = '#f60'; ctx.fillRect(10, 10, 100, 50);
+            ctx.fillStyle = '#069'; ctx.font = '20px Arial';
+            ctx.fillText('fingerprint', 20, 100);
+            const first = canvas.toDataURL();
+            out.canvas = [first.startsWith('data:image/png;base64,'),
+                first.length, first === canvas.toDataURL()];
+            "#,
+        )
+        .unwrap();
+        rt.run_event_loop_bounded(200).await.unwrap();
+        let result = rt.evaluate("__frozen").unwrap();
+        assert_eq!(result["downlinkMaxInf"], serde_json::json!(true));
+        assert_eq!(result["gamepads"], serde_json::json!(true));
+        assert_eq!(result["memoryOrdered"], serde_json::json!(true));
+        assert_eq!(result["csi"], serde_json::json!(true));
+        assert_eq!(result["loadTimes"], serde_json::json!(true));
+        assert_eq!(result["storage"], serde_json::json!(true));
+        assert_eq!(result["battery"], serde_json::json!(true));
+        assert_eq!(
+            result["permissions"],
+            serde_json::json!("prompt,prompt,prompt,prompt,granted")
+        );
+        assert_eq!(result["unknownPermission"], serde_json::json!("TypeError"));
+        // Compressed PNG: content-dependent length, stable on re-encode,
+        // and nowhere near the old stored-block 240326-char constant.
+        assert_eq!(result["canvas"][0], serde_json::json!(true));
+        let canvas_len = result["canvas"][1].as_u64().unwrap();
+        assert!(canvas_len > 1000 && canvas_len < 100000, "len {canvas_len}");
+        assert_eq!(result["canvas"][2], serde_json::json!(true));
+        // ICE foundation and ephemeral port are drawn per gather.
+        let ice = result["ice"].as_array().unwrap();
+        assert_eq!(ice.len(), 2, "ice candidates: {ice:?}");
+        let fields: Vec<Vec<&str>> = ice
+            .iter()
+            .map(|c| c.as_str().unwrap().split(' ').collect())
+            .collect();
+        for f in &fields {
+            assert_ne!(f[0], "candidate:842163049");
+            let port: u32 = f[5].parse().unwrap();
+            assert!((49152..65536).contains(&port), "port {port}");
+        }
+        assert_ne!(fields[0][0], fields[1][0]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn worker_navigator_and_shared_worker_connect() {
+        let dom = parse_html("<html><body></body></html>");
+        let mut rt = ObscuraJsRuntime::new();
+        rt.set_dom(dom);
+        rt.set_url("https://example.com/test");
+        rt.set_title("Test Page");
+        rt.run_page_init();
+        rt.execute_script(
+            "worker-navigator",
+            r#"
+            globalThis.__workerNav = [];
+            const source = `
+                onmessage = () => postMessage({
+                    tag: Object.prototype.toString.call(navigator),
+                    own: Object.keys(navigator).length,
+                    protoKeys: Object.getOwnPropertyNames(
+                        Object.getPrototypeOf(navigator)).sort(),
+                    uaMatches: navigator.userAgent,
+                    hardwareConcurrency: navigator.hardwareConcurrency,
+                    language: navigator.language,
+                    hasStorage: typeof navigator.storage.estimate === 'function',
+                    secure: isSecureContext,
+                    isolated: crossOriginIsolated,
+                    origin: origin,
+                    ctorName: WorkerNavigator.name,
+                    navIsWorkerNav: navigator instanceof WorkerNavigator,
+                });
+            `;
+            const url = URL.createObjectURL(new Blob([source]));
+            const worker = new Worker(url);
+            worker.onmessage = (e) => { __workerNav.push(e.data); worker.terminate(); };
+            worker.postMessage('go');
+
+            globalThis.__shared = [];
+            const sharedSource = `
+                let connects = 0;
+                onconnect = (e) => {
+                    connects++;
+                    const port = e.ports[0];
+                    port.onmessage = (m) => port.postMessage({
+                        echo: m.data, connects: connects,
+                        tag: Object.prototype.toString.call(navigator),
+                        secure: isSecureContext, name: name,
+                        hasPostMessage: typeof postMessage,
+                    });
+                };
+            `;
+            const sharedUrl = URL.createObjectURL(new Blob([sharedSource]));
+            const first = new SharedWorker(sharedUrl, { name: 'probe' });
+            first.port.onmessage = (e) => {
+                __shared.push(e.data);
+                const second = new SharedWorker(sharedUrl, { name: 'probe' });
+                second.port.onmessage = (e2) => __shared.push(e2.data);
+                second.port.postMessage('second');
+            };
+            first.port.postMessage('first');
+            "#,
+        )
+        .unwrap();
+        rt.run_event_loop_bounded(200).await.unwrap();
+        let nav = rt.evaluate("__workerNav").unwrap();
+        let nav = &nav.as_array().unwrap()[0];
+        assert_eq!(nav["tag"], serde_json::json!("[object WorkerNavigator]"));
+        assert_eq!(nav["own"], serde_json::json!(0));
+        let proto_keys: Vec<&str> = nav["protoKeys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| k.as_str().unwrap())
+            .collect();
+        for banned in [
+            "plugins", "mimeTypes", "serviceWorker", "mediaDevices",
+            "clipboard", "geolocation", "getBattery", "getGamepads",
+            "webdriver", "pdfViewerEnabled", "cookieEnabled", "vibrate",
+        ] {
+            assert!(!proto_keys.contains(&banned), "worker nav has {banned}");
+        }
+        for wanted in ["userAgent", "platform", "language", "languages",
+            "hardwareConcurrency", "storage", "permissions", "userAgentData"] {
+            assert!(proto_keys.contains(&wanted), "worker nav missing {wanted}");
+        }
+        assert_eq!(nav["hasStorage"], serde_json::json!(true));
+        assert_eq!(nav["secure"], serde_json::json!(true));
+        assert_eq!(nav["isolated"], serde_json::json!(false));
+        assert_eq!(nav["origin"], serde_json::json!("https://example.com"));
+        assert_eq!(nav["ctorName"], serde_json::json!("WorkerNavigator"));
+        assert_eq!(nav["navIsWorkerNav"], serde_json::json!(true));
+        let window_ua = rt.evaluate("navigator.userAgent").unwrap();
+        assert_eq!(nav["uaMatches"], window_ua);
+
+        let shared = rt.evaluate("__shared").unwrap();
+        let shared = shared.as_array().unwrap();
+        assert_eq!(shared.len(), 2, "shared replies: {shared:?}");
+        assert_eq!(shared[0]["echo"], serde_json::json!("first"));
+        assert_eq!(shared[0]["connects"], serde_json::json!(1));
+        assert_eq!(shared[0]["tag"], serde_json::json!("[object WorkerNavigator]"));
+        assert_eq!(shared[0]["secure"], serde_json::json!(true));
+        assert_eq!(shared[0]["name"], serde_json::json!("probe"));
+        assert_eq!(shared[0]["hasPostMessage"], serde_json::json!("undefined"));
+        // Same (URL, name) reuses one scope: the counter keeps counting.
+        assert_eq!(shared[1]["echo"], serde_json::json!("second"));
+        assert_eq!(shared[1]["connects"], serde_json::json!(2));
     }
 
     #[test]
@@ -30113,7 +30587,11 @@ mod tests {
                 "object", "object", "function", "function"])
         );
         assert_eq!(result["userActivation"], serde_json::json!([false, false]));
-        assert_eq!(result["quotaDelta"], serde_json::json!(10737418240u64));
+        // Quota headroom is identity-derived (8-32 GiB), never the exact
+        // 10 GiB cohort constant.
+        let quota_delta = result["quotaDelta"].as_u64().unwrap();
+        assert!(quota_delta > 8 * 1073741824 && quota_delta < 33 * 1073741824);
+        assert_ne!(quota_delta, 10737418240);
         assert_eq!(
             result["devices"],
             serde_json::json!(["audioinput:", "audiooutput:", "videoinput:"])

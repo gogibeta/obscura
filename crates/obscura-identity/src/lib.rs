@@ -48,6 +48,10 @@ pub struct Identity {
     pub id: &'static str,
     pub os: Os,
     pub chrome_major: u32,
+    /// Full build version for UA-CH (`uaFullVersion` / fullVersionList).
+    /// Reduced presets carry `<major>.0.0.0`; a full preset carries the
+    /// recorded build (and its UA string carries it too).
+    pub ua_full_version: &'static str,
     pub user_agent: &'static str,
     pub platform: &'static str,
     pub ua_platform: &'static str,
@@ -140,8 +144,22 @@ impl Identity {
     pub fn validate(&self) -> Vec<Leak> {
         let mut leaks = Vec::new();
 
-        let ua_marker = format!("Chrome/{}.0.0.0", self.chrome_major);
-        if !self.user_agent.contains(&ua_marker) {
+        // The UA may carry the reduced version (`Chrome/145.0.0.0`) or the
+        // full recorded build (`Chrome/156.0.8078.74`); either is coherent
+        // as long as the full version's major is the identity major.
+        let reduced_marker = format!("Chrome/{}.0.0.0", self.chrome_major);
+        let full_marker = format!("Chrome/{}", self.ua_full_version);
+        let full_major_ok = self
+            .ua_full_version
+            .split('.')
+            .next()
+            .and_then(|major| major.parse::<u32>().ok())
+            == Some(self.chrome_major)
+            && self.ua_full_version.matches('.').count() == 3;
+        if !full_major_ok
+            || (!self.user_agent.contains(&reduced_marker)
+                && !self.user_agent.contains(&full_marker))
+        {
             leaks.push(Leak::UserAgentChromeMismatch {
                 expected: self.chrome_major,
             });
@@ -191,7 +209,10 @@ impl Identity {
             leaks.push(Leak::LanguagesLocaleMismatch);
         }
 
-        if self.tls_chrome_major != self.chrome_major {
+        // The TLS transport may lag the identity (the newest wreq profile
+        // is older than the newest Chrome): a ClientHello from an older
+        // Chrome than the UA claims is plausible, the reverse is not.
+        if self.tls_chrome_major > self.chrome_major {
             leaks.push(Leak::TlsChromeMismatch {
                 identity: self.chrome_major,
                 tls: self.tls_chrome_major,
@@ -241,17 +262,12 @@ impl Identity {
         ]
     }
 
-    /// Reduced full version matching the frozen UA (`Chrome/<major>.0.0.0`).
-    pub fn ua_full_version(&self) -> String {
-        format!("{}.0.0.0", self.chrome_major)
-    }
-
     pub fn ua_full_version_list(&self) -> Vec<(String, String)> {
         self.ua_brands()
             .into_iter()
             .map(|(brand, version)| {
-                let version = if version.contains('.') {
-                    version
+                let version = if brand == "Chromium" || brand == "Google Chrome" {
+                    self.ua_full_version.to_string()
                 } else {
                     format!("{version}.0.0.0")
                 };
@@ -345,6 +361,7 @@ pub static IDENTITIES: &[Identity] = &[
         id: "win-chrome143-intel-uhd",
         os: Os::Windows,
         chrome_major: 143,
+        ua_full_version: "143.0.0.0",
         user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36",
         platform: "Win32",
         ua_platform: "Windows",
@@ -369,6 +386,7 @@ pub static IDENTITIES: &[Identity] = &[
         id: "win-chrome144-intel-uhd",
         os: Os::Windows,
         chrome_major: 144,
+        ua_full_version: "144.0.0.0",
         user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
         platform: "Win32",
         ua_platform: "Windows",
@@ -393,6 +411,7 @@ pub static IDENTITIES: &[Identity] = &[
         id: "win-chrome145-nvidia",
         os: Os::Windows,
         chrome_major: 145,
+        ua_full_version: "145.0.0.0",
         user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36",
         platform: "Win32",
         ua_platform: "Windows",
@@ -417,6 +436,7 @@ pub static IDENTITIES: &[Identity] = &[
         id: "win-chrome146-nvidia",
         os: Os::Windows,
         chrome_major: 146,
+        ua_full_version: "146.0.0.0",
         user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
         platform: "Win32",
         ua_platform: "Windows",
@@ -441,6 +461,7 @@ pub static IDENTITIES: &[Identity] = &[
         id: "mac-chrome143-apple",
         os: Os::MacOS,
         chrome_major: 143,
+        ua_full_version: "143.0.0.0",
         user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36",
         platform: "MacIntel",
         ua_platform: "macOS",
@@ -465,6 +486,7 @@ pub static IDENTITIES: &[Identity] = &[
         id: "mac-chrome144-apple",
         os: Os::MacOS,
         chrome_major: 144,
+        ua_full_version: "144.0.0.0",
         user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
         platform: "MacIntel",
         ua_platform: "macOS",
@@ -489,6 +511,7 @@ pub static IDENTITIES: &[Identity] = &[
         id: "mac-chrome145-apple",
         os: Os::MacOS,
         chrome_major: 145,
+        ua_full_version: "145.0.0.0",
         user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36",
         platform: "MacIntel",
         ua_platform: "macOS",
@@ -513,6 +536,7 @@ pub static IDENTITIES: &[Identity] = &[
         id: "mac-chrome146-apple",
         os: Os::MacOS,
         chrome_major: 146,
+        ua_full_version: "146.0.0.0",
         user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
         platform: "MacIntel",
         ua_platform: "macOS",
@@ -533,7 +557,55 @@ pub static IDENTITIES: &[Identity] = &[
         audio: Audio { sample_rate: 48000, output_latency_ms: 10, max_channel_count: 2 },
         tls_chrome_major: 146,
     },
+    // Index 8: full-version Chrome 156 on the same recorded Windows device
+    // as index 2. The UA carries the full build, UA-CH reports it as
+    // uaFullVersion, and the TLS transport uses the closest wreq profile
+    // (Chrome 148) because no 156 profile exists yet. Opt-in only via
+    // OBSCURA_STEALTH_IDENTITY / OBSCURA_PROFILE=8; defaults stay on 145.
+    Identity {
+        id: "win-chrome156-nvidia",
+        os: Os::Windows,
+        chrome_major: 156,
+        ua_full_version: "156.0.8078.74",
+        user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.8078.74 Safari/537.36",
+        platform: "Win32",
+        ua_platform: "Windows",
+        ua_platform_version: "15.0.0",
+        screen: screen(2560, 1440, 48),
+        device_pixel_ratio_milli: 1000,
+        hardware_concurrency: 16,
+        device_memory_milli: 8000,
+        max_touch_points: 0,
+        gpu: Gpu {
+            vendor: "Google Inc. (NVIDIA)",
+            renderer: "ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Direct3D11 vs_5_0 ps_5_0, D3D11)",
+            webgl2: true,
+        },
+        timezone: "America/New_York",
+        locale: "en-US",
+        languages: &["en-US", "en"],
+        audio: Audio { sample_rate: 48000, output_latency_ms: 10, max_channel_count: 2 },
+        tls_chrome_major: 148,
+    },
 ];
+
+/// Honest sparse identity (`--identity honest` / `OBSCURA_IDENTITY=honest`):
+/// no Chrome impersonation at all. The UA names Obscura and its version,
+/// the platform is the host class Obscura actually runs on, and the
+/// surfaces a sparse engine would not have (UA-CH, plugins, WebGL, ...)
+/// are absent rather than fabricated. See the context/page/net wiring.
+pub fn honest_user_agent() -> String {
+    format!("Obscura/{}", env!("CARGO_PKG_VERSION"))
+}
+
+pub const HONEST_PLATFORM: &str = "Linux x86_64";
+
+/// True when `OBSCURA_IDENTITY=honest` is set in the environment.
+pub fn honest_identity_from_env() -> bool {
+    std::env::var("OBSCURA_IDENTITY")
+        .map(|value| value.trim().eq_ignore_ascii_case("honest"))
+        .unwrap_or(false)
+}
 
 /// The stable default identity (mirrors Obscura's stable-profile default).
 pub fn default_identity() -> &'static Identity {
@@ -568,8 +640,7 @@ pub fn rotation_allowed(candidate: &Identity, tls_chrome_major: u32, timezone: &
 /// Leak warning for a manual User-Agent override that disagrees with the
 /// identity (Obscura's current `--user-agent` footgun).
 pub fn user_agent_override_warning(identity: &Identity, override_ua: &str) -> Option<Leak> {
-    let marker = format!("Chrome/{}.0.0.0", identity.chrome_major);
-    if override_ua.contains(&marker) && override_ua == identity.user_agent {
+    if override_ua == identity.user_agent {
         None
     } else {
         Some(Leak::UserAgentChromeMismatch {
@@ -609,10 +680,52 @@ mod tests {
     }
 
     #[test]
-    fn tls_mismatch_is_rejected() {
+    fn tls_newer_than_identity_is_rejected_but_older_is_coherent() {
         let mut bad = IDENTITIES[0];
-        bad.tls_chrome_major = 120;
+        bad.tls_chrome_major = bad.chrome_major + 1;
         assert!(bad.validate().iter().any(|l| matches!(l, Leak::TlsChromeMismatch { .. })));
+        // The transport may lag the identity (Chrome 156 identity on the
+        // Chrome 148 wreq profile is the shipped example).
+        let mut lagging = IDENTITIES[8];
+        assert_eq!(lagging.tls_chrome_major, 148);
+        assert!(lagging.validate().is_empty());
+        lagging.tls_chrome_major = 120;
+        assert!(lagging.validate().is_empty());
+    }
+
+    #[test]
+    fn chrome156_full_preset_is_coherent_with_grease_v8() {
+        let id = &IDENTITIES[8];
+        assert_eq!(id.id, "win-chrome156-nvidia");
+        assert!(id.user_agent.contains("Chrome/156.0.8078.74"));
+        assert_eq!(id.ua_full_version, "156.0.8078.74");
+        assert_eq!(id.ua_platform_version, "15.0.0");
+        assert_eq!(
+            id.ua_brands(),
+            vec![
+                ("Not:A-Brand".to_string(), "8".to_string()),
+                ("Chromium".to_string(), "156".to_string()),
+                ("Google Chrome".to_string(), "156".to_string()),
+            ]
+        );
+        assert_eq!(
+            id.ua_full_version_list(),
+            vec![
+                ("Not:A-Brand".to_string(), "8.0.0.0".to_string()),
+                ("Chromium".to_string(), "156.0.8078.74".to_string()),
+                ("Google Chrome".to_string(), "156.0.8078.74".to_string()),
+            ]
+        );
+        assert!(rotation_allowed(id, 148, "America/New_York").is_ok());
+        assert!(rotation_allowed(id, 145, "America/New_York").is_err());
+    }
+
+    #[test]
+    fn honest_user_agent_names_obscura_and_version() {
+        let ua = honest_user_agent();
+        assert!(ua.starts_with("Obscura/"), "{ua}");
+        assert!(!ua.contains("Chrome/"));
+        assert_eq!(HONEST_PLATFORM, "Linux x86_64");
     }
 
     #[test]
@@ -640,7 +753,7 @@ mod tests {
                 ("Chromium".to_string(), "145".to_string()),
             ]
         );
-        assert_eq!(id.ua_full_version(), "145.0.0.0");
+        assert_eq!(id.ua_full_version, "145.0.0.0");
         assert_eq!(id.ua_architecture(), "x86");
         assert_eq!(IDENTITIES[6].ua_architecture(), "arm");
     }
