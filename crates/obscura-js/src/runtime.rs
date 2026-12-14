@@ -6439,6 +6439,53 @@ mod tests {
     }
 
     #[test]
+    fn platform_constructors_and_tags_match_instances() {
+        // Singleton platform objects must have the constructor, prototype
+        // chain, and Symbol.toStringTag Chrome gives them. Plain-object
+        // location/navigator/mediaDevices with undefined Location and
+        // MediaDevices constructors is a trivial bot signal (Google's
+        // search-guard script scores this class of mismatch).
+        let mut rt = setup_runtime("<!doctype html><html><head><title>t</title></head><body>hi</body></html>");
+        assert_eq!(rt.evaluate(r#"(() => {
+            let illegal = "";
+            try { new Location(); } catch (e) { illegal = e.message; }
+            return [
+                typeof Location, location instanceof Location,
+                Object.prototype.toString.call(location), Object.keys(location).length,
+                location.href,
+                document.constructor.name, document instanceof HTMLDocument,
+                document instanceof Document,
+                Object.prototype.toString.call(navigator),
+                Object.prototype.toString.call(screen),
+                typeof MediaDevices, navigator.mediaDevices instanceof MediaDevices,
+                Object.prototype.toString.call(navigator.mediaDevices),
+                typeof VisualViewport, visualViewport instanceof VisualViewport,
+                Object.prototype.toString.call(visualViewport),
+                typeof BarProp, locationbar.visible, locationbar instanceof BarProp,
+                typeof external, external instanceof External,
+                Object.prototype.toString.call(caches),
+                Object.prototype.toString.call(screen.orientation),
+                Object.prototype.toString.call(navigator.permissions),
+                navigator.vibrate(0), navigator.taintEnabled(),
+                illegal,
+            ];
+        })()"#).unwrap(), serde_json::json!([
+            "function", true, "[object Location]", 0,
+            "http://example.com/test",
+            "HTMLDocument", true, true,
+            "[object Navigator]", "[object Screen]",
+            "function", true, "[object MediaDevices]",
+            "function", true, "[object VisualViewport]",
+            "function", true, true,
+            "object", true,
+            "[object CacheStorage]", "[object ScreenOrientation]",
+            "[object Permissions]",
+            true, false,
+            "Failed to construct 'Location': Illegal constructor",
+        ]));
+    }
+
+    #[test]
     fn document_all_is_undetectable_html_all_collection() {
         // Polymer-resin (YouTube) sanitizes a binding value when
         // `value || value === document.all`. With document.all missing,

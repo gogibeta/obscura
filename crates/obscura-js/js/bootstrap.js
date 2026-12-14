@@ -23782,6 +23782,9 @@ globalThis.__obscura_init = (function(skipFrames) {
   // function definition) and reuse it on every page init. Was an
   // Object.keys + filter on every navigation, ~5-40ms per page on
   // SPAs that load 1000+ globals.
+  if (typeof globalThis.__obscura_expose_platform === 'function') {
+    try { globalThis.__obscura_expose_platform(); } catch (e) {}
+  }
   const toHide = globalThis.__obscura_hide_list || [];
   for (let i = 0; i < toHide.length; i++) {
     try { Object.defineProperty(globalThis, toHide[i], { enumerable: false }); } catch(e) {}
@@ -24423,6 +24426,180 @@ if (typeof Response !== 'undefined' && Response.prototype && !Response.prototype
     }
   }
 })();
+
+// Platform objects that exist as instances must also exist as constructors
+// with a matching prototype and Symbol.toStringTag. A Chrome-shaped identity
+// whose location/navigator/screen/mediaDevices report [object Object] and
+// whose Location/MediaDevices/VisualViewport constructors are undefined is
+// trivially distinguishable from the browser it claims to be (Google's
+// search-guard script scores exactly this class of signal). Constructors
+// are illegal to construct, as in Chrome; instances keep their identity and
+// own properties, only their prototype chain becomes truthful.
+globalThis.__obscura_expose_platform = function _exposePlatformConstructors() {
+  function illegalCtor(name) {
+    var ctor = function () {
+      throw new TypeError("Failed to construct '" + name + "': Illegal constructor");
+    };
+    Object.defineProperty(ctor, 'name', { value: name, configurable: true });
+    Object.defineProperty(ctor.prototype, Symbol.toStringTag, {
+      value: name, configurable: true,
+    });
+    return ctor;
+  }
+  function expose(name, instance, parentProto) {
+    var ctor = globalThis[name];
+    if (typeof ctor !== 'function') {
+      ctor = illegalCtor(name);
+      if (parentProto) {
+        try { Object.setPrototypeOf(ctor.prototype, parentProto); } catch (e) {}
+      }
+      Object.defineProperty(globalThis, name, {
+        value: ctor, writable: true, enumerable: false, configurable: true,
+      });
+    } else {
+      try {
+        Object.defineProperty(ctor.prototype, Symbol.toStringTag, {
+          value: name, configurable: true,
+        });
+      } catch (e) {}
+    }
+    if (instance && typeof instance === 'object') {
+      var isInstance = false;
+      try { isInstance = instance instanceof ctor; } catch (e) {}
+      if (!isInstance) {
+        try { Object.setPrototypeOf(instance, ctor.prototype); } catch (e) {}
+      }
+    }
+    return ctor;
+  }
+  var eventTargetProto = typeof EventTarget === 'function' ? EventTarget.prototype : null;
+  function inst(getter) { try { return getter(); } catch (e) { return null; } }
+  var nav = inst(function () { return typeof navigator === 'object' ? navigator : null; });
+
+  // Constructors that already exist: give their instances a truthful tag
+  // and prototype where the instance was a plain object.
+  expose('Navigator', nav);
+  expose('Screen', inst(function () { return screen; }));
+  expose('History', inst(function () { return history; }));
+  expose('Crypto', inst(function () { return crypto; }));
+  expose('Performance', inst(function () { return performance; }));
+  expose('NetworkInformation', nav ? inst(function () { return nav.connection; }) : null, eventTargetProto);
+  expose('ServiceWorkerContainer', nav ? inst(function () { return nav.serviceWorker; }) : null, eventTargetProto);
+  expose('Selection', null);
+  expose('CustomElementRegistry',
+    inst(function () { return customElements; }));
+  expose('IDBFactory', inst(function () { return indexedDB; }));
+  expose('Storage', null);
+  try { expose('Storage', globalThis.localStorage); } catch (e) {}
+  try { expose('Storage', globalThis.sessionStorage); } catch (e) {}
+
+  // The document is an HTMLDocument in a browsing context.
+  if (typeof document === 'object' && document &&
+      typeof Document === 'function') {
+    expose('Document', null);
+    expose('HTMLDocument', document, Document.prototype);
+  }
+
+  // Location: move the own accessors/methods onto Location.prototype so
+  // Object.keys(location) is empty and location instanceof Location holds,
+  // matching Chrome. The object identity (and its navigation behavior) is
+  // unchanged.
+  if (typeof location === 'object' && location) {
+    var locationCtor = expose('Location', location);
+    var ownKeys = Object.getOwnPropertyNames(location);
+    for (var i = 0; i < ownKeys.length; i++) {
+      var key = ownKeys[i];
+      var desc = Object.getOwnPropertyDescriptor(location, key);
+      if (!desc || !desc.configurable) { continue; }
+      try {
+        if (desc.get || desc.set) {
+          Object.defineProperty(locationCtor.prototype, key, {
+            get: desc.get, set: desc.set, enumerable: true, configurable: true,
+          });
+        } else {
+          Object.defineProperty(locationCtor.prototype, key, {
+            value: desc.value, writable: desc.writable,
+            enumerable: true, configurable: true,
+          });
+        }
+        delete location[key];
+      } catch (e) {}
+    }
+  }
+
+  // Navigator sub-objects and other singleton platform objects.
+  if (nav) {
+    expose('MediaDevices', inst(function () { return nav.mediaDevices; }), eventTargetProto);
+    expose('Permissions', inst(function () { return nav.permissions; }), eventTargetProto);
+    expose('Geolocation', inst(function () { return nav.geolocation; }));
+    expose('Clipboard', inst(function () { return nav.clipboard; }), eventTargetProto);
+    expose('CredentialsContainer', inst(function () { return nav.credentials; }));
+    expose('LockManager', inst(function () { return nav.locks; }));
+    expose('StorageManager', inst(function () { return nav.storage; }));
+    if (typeof nav.vibrate !== 'function') {
+      try {
+        Object.defineProperty(Object.getPrototypeOf(nav), 'vibrate', {
+          value: _markNative(function vibrate() { return true; }),
+          writable: true, enumerable: true, configurable: true,
+        });
+      } catch (e) {}
+    }
+    if (typeof nav.taintEnabled !== 'function') {
+      try {
+        Object.defineProperty(Object.getPrototypeOf(nav), 'taintEnabled', {
+          value: _markNative(function taintEnabled() { return false; }),
+          writable: true, enumerable: true, configurable: true,
+        });
+      } catch (e) {}
+    }
+  }
+  expose('VisualViewport',
+    inst(function () { return visualViewport; }), eventTargetProto);
+  expose('ScreenOrientation',
+    inst(function () { return screen.orientation; }),
+    eventTargetProto);
+  expose('CacheStorage', inst(function () { return caches; }));
+  expose('SpeechSynthesis',
+    inst(function () { return speechSynthesis; }), eventTargetProto);
+
+  // Window bars and the legacy external object: present in every Chrome
+  // window, so their absence is itself a signal.
+  var barCtor = expose('BarProp', null);
+  var barNames = ['locationbar', 'menubar', 'personalbar', 'scrollbars',
+    'statusbar', 'toolbar'];
+  for (var b = 0; b < barNames.length; b++) {
+    if (typeof globalThis[barNames[b]] === 'undefined') {
+      var bar = { visible: true };
+      Object.setPrototypeOf(bar, barCtor.prototype);
+      Object.defineProperty(globalThis, barNames[b], {
+        value: bar, writable: true, enumerable: true, configurable: true,
+      });
+    }
+  }
+  if (typeof globalThis.external === 'undefined') {
+    var externalObj = {
+      AddSearchProvider: _markNative(function AddSearchProvider() {}),
+      IsSearchProviderInstalled: _markNative(
+        function IsSearchProviderInstalled() { return 0; }),
+    };
+    var externalCtor = expose('External', externalObj);
+    Object.defineProperty(globalThis, 'external', {
+      value: externalObj, writable: true, enumerable: true, configurable: true,
+    });
+  } else {
+    expose('External', globalThis.external);
+  }
+
+  // Constructors with no singleton instance in this realm.
+  expose('NodeIterator', null);
+  expose('ReportingObserver', null);
+  expose('Gamepad', null);
+  expose('BatteryManager', null, eventTargetProto);
+  expose('PushManager', null);
+  expose('XMLDocument', null,
+    typeof Document === 'function' ? Document.prototype : null);
+};
+globalThis.__obscura_expose_platform();
 
 (function _markBuiltinsNative() {
   var seen = new Set();
