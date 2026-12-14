@@ -359,6 +359,20 @@ const __obscuraCreateWebGL = (() => {
     return data;
   }
   function error(s, value) { if (!s.lost) s.errors.add(value); }
+  // Live contexts in creation order, for Chrome-style eviction: past the
+  // active-context bound the oldest context is force-lost (its canvas gets
+  // webglcontextlost) instead of the new getContext call failing. Workers
+  // share this realm's classes, so a worker context counts here too.
+  const liveContexts = [];
+  const MAX_LIVE_CONTEXTS = 16;
+  function evictOldestContexts() {
+    for (let i = liveContexts.length - 1; i >= 0; i--) {
+      if (liveContexts[i].lost) liveContexts.splice(i, 1);
+    }
+    while (liveContexts.length >= MAX_LIVE_CONTEXTS) {
+      lose(liveContexts.shift());
+    }
+  }
   function lose(s) {
     if (s.lost) return;
     s.lost = true;
@@ -2455,6 +2469,7 @@ const __obscuraCreateWebGL = (() => {
     }
     const powerPreference = options?.powerPreference;
     if (powerPreference !== undefined) attributes.powerPreference = String(powerPreference);
+    evictOldestContexts();
     let created;
     try { created = ops.op_native_webgl_create(canvasNid(canvas), _realmFrameId, JSON.stringify(attributes)); }
     catch (_) { return null; }
@@ -2473,6 +2488,7 @@ const __obscuraCreateWebGL = (() => {
     state.maxAttributes = parameter(state, 0x8869);
     state.maxTextureUnits = parameter(state, 0x8b4d);
     if (!state.maxAttributes || !state.maxTextureUnits || state.lost) { lose(state); return null; }
+    liveContexts.push(state);
     return version === 2 ? new WebGL2RenderingContext(token, state) : new WebGLRenderingContext(token, state);
   };
 })();

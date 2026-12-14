@@ -395,6 +395,11 @@ impl StealthHttpClient {
         self
     }
 
+    /// Idle cache shrink, mirroring `ObscuraHttpClient::shrink_resource_cache`.
+    pub fn shrink_resource_cache(&self, max_bytes: usize) -> usize {
+        self.resource_loader.lock().unwrap().cache.shrink_to(max_bytes)
+    }
+
     /// Browser-generated requests use the same identity as navigation.
     pub async fn user_agent(&self) -> String {
         self.extra_headers.read().await.iter()

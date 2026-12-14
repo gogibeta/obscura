@@ -265,6 +265,14 @@ struct ScriptInterceptContext {
     page_url: Option<Url>,
 }
 
+/// One in-flight parser-script prefetch: a watch receiver every script
+/// element sharing the URL can await, plus the task abort handle so a
+/// superseding navigation can cancel loads nobody will consume.
+type PrefetchedScript = (
+    tokio::sync::watch::Receiver<Option<Result<Response, String>>>,
+    tokio::task::AbortHandle,
+);
+
 pub struct Page {
     pub id: String,
     pub frame_id: String,
@@ -379,6 +387,13 @@ pub struct Page {
     /// #408): they fire only for requests this page drives and die with it.
     /// Arc because the JS runtime state holds a second handle for fetch()/XHR.
     callbacks: Arc<CallbackRegistry>,
+    /// Parser classic scripts (and `rel=preload as=script` targets) whose
+    /// fetch started at document commit, concurrent with the stylesheet
+    /// graph, keyed by resolved URL. `execute_scripts` takes the map and
+    /// awaits these instead of issuing a second fetch, so overlap does not
+    /// depend on the response being cacheable and passive callbacks fire
+    /// exactly once, when the request is actually issued.
+    prefetched_scripts: std::collections::HashMap<String, PrefetchedScript>,
     #[cfg(feature = "stealth")]
     pub stealth_client: Option<Arc<StealthHttpClient>>,
 }
@@ -1115,6 +1130,65 @@ fn inline_stylesheet_import_requests(dom: &DomTree) -> Vec<(usize, StylesheetImp
     imports
 }
 
+/// Discover fetchable classic-script URLs in document order for the
+/// commit-time prefetch: parser `<script src>` elements the executor will
+/// run (classic type, no `nomodule`) plus `<link rel=preload as=script>`
+/// targets, resolved against the document base in effect at each element
+/// (mirrors the executor's per-script base tracking). Module and
+/// modulepreload URLs are deliberately excluded: the module loader owns
+/// its graph fetch, and a stash entry it never consumes would duplicate
+/// any uncacheable response.
+fn prefetchable_script_urls(dom: &DomTree, document_url: &Url) -> Vec<String> {
+    let mut urls = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut active_base = document_url.clone();
+    let mut found_base = false;
+    for nid in dom.descendants(dom.document()) {
+        let Some(node) = dom.get_node(nid) else { continue };
+        let Some(name) = node.as_element() else { continue };
+        let raw = match name.local.as_ref() {
+            "base" if !found_base => {
+                if let Some(href) = node.get_attribute("href") {
+                    found_base = true;
+                    if let Ok(resolved) = active_base.join(href) {
+                        active_base = resolved;
+                    }
+                }
+                continue;
+            }
+            "script" => {
+                let script_type = node.get_attribute("type").unwrap_or("").trim().to_ascii_lowercase();
+                if !matches!(script_type.as_str(), "" | "text/javascript" | "application/javascript")
+                    || node.get_attribute("nomodule").is_some()
+                {
+                    continue;
+                }
+                node.get_attribute("src").map(|src| src.to_string())
+            }
+            "link" => {
+                let is_script_preload = node.get_attribute("rel").is_some_and(|rel| {
+                    rel.split_ascii_whitespace().any(|token| token.eq_ignore_ascii_case("preload"))
+                }) && node.get_attribute("as").is_some_and(|kind| kind.eq_ignore_ascii_case("script"));
+                if !is_script_preload {
+                    continue;
+                }
+                node.get_attribute("href").map(|href| href.to_string())
+            }
+            _ => continue,
+        };
+        let Some(raw) = raw else { continue };
+        let Ok(resolved) = active_base.join(&raw) else { continue };
+        if !matches!(resolved.scheme(), "http" | "https") {
+            continue;
+        }
+        let resolved = resolved.to_string();
+        if seen.insert(resolved.clone()) {
+            urls.push(resolved);
+        }
+    }
+    urls
+}
+
 impl Page {
     pub fn new(id: String, context: Arc<BrowserContext>) -> Self {
         let http_client = context.http_client.clone();
@@ -1200,6 +1274,7 @@ impl Page {
             suspended_cdp_object_state: obscura_js::runtime::CdpObjectState::default(),
             suspended_console_messages: Vec::new(),
             callbacks: Arc::new(CallbackRegistry::new()),
+            prefetched_scripts: std::collections::HashMap::new(),
             #[cfg(feature = "stealth")]
             stealth_client,
         }
@@ -2063,6 +2138,7 @@ impl Page {
         // attacker-controlled state, trigger a navigation, and then
         // run code in the next document's context.
         self.pending_frame_work.clear();
+        self.retire_prefetched_scripts();
         if self.js.is_some() {
             // Every frame realm holds a V8 handle into this isolate, so the
             // frames of the outgoing document must go before the runtime does.
@@ -2189,6 +2265,74 @@ impl Page {
         match base_href {
             Some(href) => doc_url.join(&href).ok(),
             None => Some(doc_url.clone()),
+        }
+    }
+
+    /// Cancel prefetches of a superseded document. Aborting drops the
+    /// in-progress HTTP request; a completed response in the watch channel
+    /// is simply discarded with the map.
+    fn retire_prefetched_scripts(&mut self) {
+        for (_, (_, abort)) in self.prefetched_scripts.drain() {
+            abort.abort();
+        }
+    }
+
+    /// Start fetching parser classic scripts at document commit so their
+    /// network latency overlaps the stylesheet graph instead of starting
+    /// only after every sheet (and the render warmup) has finished. The
+    /// request profile, initiator, transport and callbacks are identical
+    /// to the executor's own fetch, and `execute_scripts` consumes these
+    /// results, so each URL is requested exactly once regardless of
+    /// cacheability. URLs interception would pause are left to the
+    /// executor, which owns the intercept resolution.
+    fn spawn_script_prefetch(&mut self) {
+        let Some(document_url) = self.url.clone() else { return };
+        let urls = match &self.js {
+            Some(js) => js
+                .with_dom(|dom| prefetchable_script_urls(dom, &document_url))
+                .unwrap_or_default(),
+            None => return,
+        };
+        // Bound total work like the stylesheet graph; anything past the
+        // cap still fetches in the executor as before.
+        const MAX_PREFETCHED_SCRIPTS: usize = 128;
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(8));
+        for url in urls.into_iter().take(MAX_PREFETCHED_SCRIPTS) {
+            if !subresource_allowed(Some(&document_url), &url) || self.should_block_url(&url) {
+                continue;
+            }
+            if self.intercept_enabled && self.intercept_tx.is_some()
+                && (self.intercept_block_patterns.is_empty()
+                    || self.intercept_block_patterns.iter()
+                        .any(|pattern| url_matches_cdp_pattern(pattern, &url)))
+            {
+                continue;
+            }
+            let Ok(parsed) = Url::parse(&url) else { continue };
+            let client = self.http_client.clone();
+            #[cfg(feature = "stealth")]
+            let stealth_client = self.stealth_client.clone();
+            let callbacks = self.callbacks.clone();
+            let initiator = document_url.clone();
+            let semaphore = semaphore.clone();
+            let (sender, receiver) = tokio::sync::watch::channel(None);
+            let task = tokio::spawn(async move {
+                // Eight wide while stylesheets fetch concurrently; the
+                // executor alone uses sixteen. Render-blocking sheets
+                // should not queue behind a script burst.
+                let _permit = semaphore.acquire().await;
+                let request = ResourceRequest::subresource(ResourceType::Script, &initiator);
+                #[cfg(feature = "stealth")]
+                let result = if let Some(stealth_client) = stealth_client {
+                    stealth_client.fetch_resource_with_callbacks(&parsed, request, Some(&callbacks)).await
+                } else {
+                    client.fetch_resource_with_callbacks(&parsed, request, Some(&callbacks)).await
+                };
+                #[cfg(not(feature = "stealth"))]
+                let result = client.fetch_resource_with_callbacks(&parsed, request, Some(&callbacks)).await;
+                let _ = sender.send(Some(result.map_err(|error| error.to_string())));
+            });
+            self.prefetched_scripts.insert(url, (receiver, task.abort_handle()));
         }
     }
 
@@ -2790,9 +2934,16 @@ impl Page {
         let intercept_ctx = self.script_intercept_context();
         let intercept_enabled = self.intercept_enabled;
         let intercept_patterns = self.intercept_block_patterns.clone();
+        // Take the commit-time prefetches: matching URLs await the fetch
+        // already in flight instead of issuing a second one. Leftovers
+        // (preload targets with no script element) drop here; their loads
+        // finish into the transport cache or not at all, never into a
+        // later document, because navigation retires the map.
+        let prefetched = std::mem::take(&mut self.prefetched_scripts);
         let fetch_futures: Vec<_> = fetch_tasks
             .iter()
             .map(|(idx, url)| {
+                let prefetched = prefetched.get(url).map(|(receiver, _)| receiver.clone());
                 let client = client.clone();
                 #[cfg(feature = "stealth")]
                 let stealth_client = stealth_client.clone();
@@ -2803,6 +2954,22 @@ impl Page {
                 let url = url.clone();
                 let idx = *idx;
                 async move {
+                    if let Some(mut receiver) = prefetched {
+                        // A closed channel with no value means the prefetch
+                        // task died before issuing or completing; fall
+                        // through to the ordinary fetch below.
+                        if receiver.wait_for(|value| value.is_some()).await.is_ok() {
+                            if let Some(result) = receiver.borrow().clone() {
+                                return match result {
+                                    Ok(resp) => Some((idx, url, Ok((None, resp)), None)),
+                                    Err(error) => {
+                                        tracing::warn!("Failed to fetch script {}: {}", url, error);
+                                        None
+                                    }
+                                };
+                            }
+                        }
+                    }
                     let parsed =
                         Url::parse(&url).unwrap_or_else(|_| Url::parse("about:blank").unwrap());
                     if intercept_enabled && intercept_ctx.intercept_tx.is_some()
@@ -3651,7 +3818,19 @@ impl Page {
                 self.queue_pending_render_resources();
             }
             if !self.advance_frames().await {
-                break;
+                // A slow iframe document fetch outlasts the quiescence
+                // external-work grace; its realm can only be built once it
+                // lands, so keep pumping while frame loads are in flight
+                // (bounded by the caller budget) instead of stranding it.
+                let frame_load_pending = self
+                    .js
+                    .as_ref()
+                    .is_some_and(|js| js.has_pending_frame_loads());
+                if !frame_load_pending
+                    || settle_started.elapsed().as_millis() as u64 >= max_ms
+                {
+                    break;
+                }
             }
         }
         #[cfg(feature = "render")]
@@ -3683,13 +3862,24 @@ impl Page {
         if duration_ms == 0 {
             return;
         }
-        if let Some(js) = &mut self.js {
-            Self::settle_runtime_for_duration(js, duration_ms).await;
+        // Interleave frame building with the wait in bounded chunks: a frame
+        // document that lands mid-wait gets its realm (and runs its scripts,
+        // e.g. a widget posting its result) during the wait, not only at the
+        // end. Total wall clock is unchanged.
+        let started = std::time::Instant::now();
+        loop {
+            let elapsed = started.elapsed().as_millis() as u64;
+            if elapsed >= duration_ms {
+                break;
+            }
+            let chunk = (duration_ms - elapsed).min(250);
+            if let Some(js) = &mut self.js {
+                Self::settle_runtime_for_duration(js, chunk).await;
+            } else {
+                tokio::time::sleep(std::time::Duration::from_millis(chunk)).await;
+            }
+            self.advance_frames().await;
         }
-        // A fixed wait must retain its full wall clock, so frames get their
-        // realms once at the end instead of being interleaved as in `settle`.
-        // Their document scripts still run; only their own deferred work is
-        // left for a later settle.
         self.advance_frames().await;
     }
 
@@ -4179,6 +4369,10 @@ impl Page {
         self.referrer = referrer.to_string();
         self.dom = Some(dom);
         self.init_js();
+        // Preload-scanner overlap: script fetches run concurrent with the
+        // stylesheet graph below; execution still waits for both, in
+        // document order, exactly as before.
+        self.spawn_script_prefetch();
         let author_stylesheets = self.fetch_stylesheets().await;
 
         // Install fetched CSS in native DOM state. Cross-origin bytes must not
@@ -4244,10 +4438,18 @@ impl Page {
         // resources.
         #[cfg(feature = "render")]
         {
+            // Spawn-only by default: awaiting up to 250ms here delayed
+            // script execution on every page with a pending image/font,
+            // while loads slower than the cap already continued in the
+            // background. Spawned loads now progress during script
+            // execution, and settle/capture paths still wait with their
+            // own deadlines before observing pixels. Set
+            // OBSCURA_RENDER_RESOURCE_WARMUP_MS=250 to restore the wait
+            // for an A/B comparison.
             let warmup_ms = std::env::var("OBSCURA_RENDER_RESOURCE_WARMUP_MS")
                 .ok()
                 .and_then(|value| value.parse::<u64>().ok())
-                .unwrap_or(250);
+                .unwrap_or(0);
             let _ = self.prepare_screenshot_resources(warmup_ms).await;
         }
 
@@ -4408,6 +4610,14 @@ impl Page {
         // until quiet: a page that adds one on every turn would never finish.
         const ROUNDS: usize = 8;
         const ROUND_MS: u64 = 16;
+        // Total pump budget across rounds: a page with an iframe and a
+        // perpetual timer otherwise burns the full 8 x 16ms before
+        // navigation returns. Frames still pending at the cap are built
+        // by the settle/autonomous pumps, which share advance_frames.
+        let budget_ms: u64 = std::env::var("OBSCURA_FRAME_BUILD_BUDGET_MS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(64);
 
         let has_iframe = self
             .with_dom(|dom| dom.query_selector("iframe").ok().flatten().is_some())
@@ -4416,11 +4626,16 @@ impl Page {
             return;
         }
 
+        let started = std::time::Instant::now();
         for _ in 0..ROUNDS {
+            let remaining_ms = budget_ms.saturating_sub(started.elapsed().as_millis() as u64);
+            if remaining_ms == 0 {
+                break;
+            }
             if let Some(js) = &mut self.js {
                 // A Tokio timeout cannot interrupt synchronous microtasks.
                 // Use the same cooperative, watchdog-bounded pump as settling.
-                let _ = js.run_event_loop_bounded(ROUND_MS).await;
+                let _ = js.run_event_loop_bounded(ROUND_MS.min(remaining_ms)).await;
             }
             if !self.advance_frames().await {
                 break;
@@ -5736,6 +5951,7 @@ impl Drop for Page {
         // A closed target must not keep fetching for a document nobody can
         // observe any more.
         self.retire_render_resources();
+        self.retire_prefetched_scripts();
     }
 }
 
@@ -5745,7 +5961,8 @@ mod tests {
         css_resource_urls, linked_stylesheet_requests, materialize_stylesheet_graph,
         navigation_chain_limit_from_env_value, navigation_referrer,
         navigation_timeout_from_env_value, parse_import_url, rebase_css_urls,
-        register_linked_stylesheet_script, script_response_is_executable, split_css_imports,
+        prefetchable_script_urls, register_linked_stylesheet_script,
+        script_response_is_executable, split_css_imports,
         stylesheet_graph_is_origin_clean, truncate_on_char_boundary, url_matches_cdp_pattern,
         LoadedStylesheet, PendingFrameWork, StylesheetImport, DEFAULT_NAVIGATION_CHAIN_LIMIT,
         Page, BrowserContext, LifecycleState, HistoryUpdate, BASE64,
@@ -7408,6 +7625,102 @@ mod tests {
             .unwrap();
 
         assert_eq!(page.url_string(), format!("http://{address}/hop/0"));
+    }
+
+    #[test]
+    fn prefetch_discovery_covers_classic_and_preload_but_not_module_or_nomodule() {
+        let dom = parse_html(
+            r#"<!doctype html><html><head>
+                <link rel="preload" as="script" href="/preloaded.js">
+                <link rel="modulepreload" href="/module.js">
+                <link rel="preload" as="style" href="/sheet.css">
+                <script src="/classic.js"></script>
+                <script type="module" src="/module.js"></script>
+                <script nomodule src="/legacy.js"></script>
+                <script src="/classic.js"></script>
+            </head><body></body></html>"#,
+        );
+        let urls = prefetchable_script_urls(&dom, &url::Url::parse("http://example.test/").unwrap());
+        assert_eq!(urls, vec![
+            "http://example.test/preloaded.js".to_string(),
+            "http://example.test/classic.js".to_string(),
+        ]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn script_prefetch_overlaps_stylesheet_fetch_and_fetches_once() {
+        use std::io::{Read as _, Write as _};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let script_requests = Arc::new(AtomicUsize::new(0));
+        let server_script_requests = script_requests.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let script_requests = server_script_requests.clone();
+                std::thread::spawn(move || {
+                    let mut request = [0u8; 2048];
+                    let length = stream.read(&mut request).unwrap_or(0);
+                    let request_text = String::from_utf8_lossy(&request[..length]);
+                    let path = request_text
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_ascii_whitespace().nth(1))
+                        .unwrap_or("/");
+                    // Both subresources are slow and uncacheable: without
+                    // overlap navigation pays sheet + script serially, and
+                    // a cache-dependent prefetch would fetch the script
+                    // twice.
+                    let (content_type, body) = match path {
+                        "/slow.css" => {
+                            std::thread::sleep(std::time::Duration::from_millis(600));
+                            ("text/css", ".slow{color:red}".to_string())
+                        }
+                        "/slow.js" => {
+                            script_requests.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(std::time::Duration::from_millis(600));
+                            ("application/javascript", "globalThis.__slowRan=true".to_string())
+                        }
+                        _ => (
+                            "text/html",
+                            "<!doctype html><html><head>\
+                             <link rel=\"preload\" as=\"script\" href=\"/slow.js\">\
+                             <link rel=\"stylesheet\" href=\"/slow.css\">\
+                             </head><body><script src=\"/slow.js\"></script></body></html>"
+                                .to_string(),
+                        ),
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len(),
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                });
+            }
+        });
+        let context = Arc::new(crate::BrowserContext::with_storage_and_network(
+            "script-prefetch-overlap".to_string(),
+            None,
+            false,
+            None,
+            None,
+            true,
+        ));
+        let mut page = super::Page::new("script-prefetch-overlap".to_string(), context);
+        let started = std::time::Instant::now();
+        page.navigate(&format!("http://{address}/")).await.unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(
+            page.js.as_mut().unwrap().evaluate("globalThis.__slowRan").unwrap(),
+            serde_json::json!(true),
+        );
+        assert_eq!(script_requests.load(Ordering::SeqCst), 1, "prefetch must be consumed, not duplicated");
+        assert!(
+            elapsed < std::time::Duration::from_millis(1_050),
+            "sheet and script fetches must overlap, navigation took {elapsed:?}",
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

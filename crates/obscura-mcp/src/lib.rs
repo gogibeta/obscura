@@ -175,6 +175,34 @@ impl BrowserState {
             .is_some_and(Page::has_js)
     }
 
+    /// Deferred idle shrink, run once per quiet period by both transports:
+    /// V8 low-memory GC first (releases backing stores), then evict the
+    /// cross-site caches down to the idle budget, then return freed heap
+    /// pages. Order matters: trimming before GC/cache eviction only sees
+    /// still-live heap and RSS regrows to the load peak.
+    pub(crate) fn idle_shrink(&mut self) {
+        if let Some(page) = self
+            .active_tab
+            .as_ref()
+            .and_then(|tab_id| self.tabs.get_mut(tab_id))
+        {
+            page.collect_garbage();
+            page.http_client.shrink_resource_cache(IDLE_CACHE_BYTES);
+            #[cfg(feature = "stealth")]
+            if let Some(stealth) = &page.stealth_client {
+                stealth.shrink_resource_cache(IDLE_CACHE_BYTES);
+            }
+        }
+        self.context
+            .http_client
+            .shrink_resource_cache(IDLE_CACHE_BYTES);
+        #[cfg(feature = "render")]
+        obscura_render::shrink_web_font_cache(IDLE_CACHE_BYTES);
+        self.console_messages.shrink_to_fit();
+        self.interactive_refs.shrink_to_fit();
+        trim_malloc();
+    }
+
     /// Advance the active page by one wake-driven browser task and immediately
     /// consume any navigation that task queued. MCP owns its pages continuously,
     /// so leaving either half for the next tool call strands timers, fetches,
@@ -273,21 +301,39 @@ pub(crate) async fn dispatch(method: &str, id: Value, params: &Value, state: &mu
 }
 
 
-/// Cap glibc arenas and pin the mmap threshold, mirroring the CDP server:
-/// a long MCP session navigating many heavy pages otherwise retains freed
-/// heap pages per arena and session RSS climbs without releasing.
+/// Retained-body budget each cross-site cache shrinks to once the session
+/// goes idle (from the 16 MiB active caps). The newest entries survive, so
+/// same-site follow-ups still hit; older sites refetch instead of pinning
+/// RSS for the whole session (round 9: github settled 595 MB in-session vs
+/// 242 MB fresh, example.com after github still 116 MB).
+pub(crate) const IDLE_CACHE_BYTES: usize = 4 * 1024 * 1024;
+/// Quiet period after the last tool call / busy pump turn before the
+/// deferred idle shrink runs. Short enough to land inside an agent's
+/// think/settle gap, long enough not to fight back-to-back tool calls.
+pub(crate) const IDLE_SHRINK_DELAY: std::time::Duration = std::time::Duration::from_millis(1_200);
+
+/// Cap glibc arenas and pin the allocator thresholds: a long MCP session
+/// navigating many heavy pages otherwise retains freed heap pages per
+/// arena and session RSS climbs without releasing. The mmap threshold was
+/// 1 MiB, which left the common 64 KiB-1 MiB buffers (scripts, images,
+/// layout) fragmenting the arena heap; at 64 KiB they are mmap-backed and
+/// return to the OS on free. Trim/top-pad at 64 KiB/0 stop the main arena
+/// keeping a freed tail. Operator-set MALLOC_* env vars win.
 pub(crate) fn cap_malloc_arenas() {
     #[cfg(target_env = "gnu")]
     {
-        if std::env::var_os("MALLOC_MMAP_THRESHOLD_").is_none() {
-            const M_MMAP_THRESHOLD: libc::c_int = -3;
-            // SAFETY: mallopt is thread-safe; called once at startup.
-            unsafe { libc::mallopt(M_MMAP_THRESHOLD, 1 << 20) };
-        }
-        if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
-            const M_ARENA_MAX: libc::c_int = -8;
-            // SAFETY: as above.
-            unsafe { libc::mallopt(M_ARENA_MAX, 2) };
+        // (mallopt param, value, env var that overrides it)
+        const TUNING: [(libc::c_int, libc::c_int, &str); 4] = [
+            (-3, 64 << 10, "MALLOC_MMAP_THRESHOLD_"), // M_MMAP_THRESHOLD
+            (-5, 64 << 10, "MALLOC_TRIM_THRESHOLD_"), // M_TRIM_THRESHOLD
+            (-2, 0, "MALLOC_TOP_PAD_"),               // M_TOP_PAD
+            (-8, 2, "MALLOC_ARENA_MAX"),              // M_ARENA_MAX
+        ];
+        for (param, value, env) in TUNING {
+            if std::env::var_os(env).is_none() {
+                // SAFETY: mallopt is thread-safe; called once at startup.
+                unsafe { libc::mallopt(param, value) };
+            }
         }
     }
 }
@@ -319,7 +365,11 @@ pub async fn run(proxy: Option<String>, user_agent: Option<String>, stealth: boo
     // (Spotify mount stall: flat RSS, zero DOM growth). Wake a few times a
     // second so stranded work gets another turn; idle turns are cheap.
     let mut pump_idle_wakes: u32 = 0;
-    let mut last_trim = std::time::Instant::now();
+    // Deferred idle shrink deadline: armed after each tool call, pushed
+    // out by busy pump turns, fired once on an idle turn past it. The old
+    // 5 s trim gate rarely landed inside an agent's settle gap, so settled
+    // RSS kept the cross-site peak.
+    let mut shrink_at: Option<std::time::Instant> = None;
 
     loop {
         // MCP stdio transport: newline-delimited JSON (one message per line)
@@ -340,21 +390,18 @@ pub async fn run(proxy: Option<String>, user_agent: Option<String>, stealth: boo
                                 // Stay armed through a few idle wakes, then
                                 // park; the sleep branch below re-arms.
                                 runtime_pump_armed = pump_idle_wakes < 4;
-                                if last_trim.elapsed() > std::time::Duration::from_secs(5) {
-                                    // Idle turn: let V8 release backing
-                                    // stores first, or malloc_trim only
-                                    // sees still-live heap and RSS regrows
-                                    // to the load peak between trims.
-                                    state.page_mut().collect_garbage();
-                                    trim_malloc();
-                                    last_trim = std::time::Instant::now();
+                                if shrink_at.is_some_and(|at| at <= std::time::Instant::now()) {
+                                    shrink_at = None;
+                                    state.idle_shrink();
                                 }
                             } else {
                                 pump_idle_wakes = 0;
                                 runtime_pump_armed = true;
-                                if last_trim.elapsed() > std::time::Duration::from_secs(5) {
-                                    trim_malloc();
-                                    last_trim = std::time::Instant::now();
+                                // Busy page: defer the shrink until it
+                                // actually goes quiet.
+                                if shrink_at.is_some() {
+                                    shrink_at =
+                                        Some(std::time::Instant::now() + IDLE_SHRINK_DELAY);
                                 }
                             }
                         }
@@ -373,6 +420,18 @@ pub async fn run(proxy: Option<String>, user_agent: Option<String>, stealth: boo
                 _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {
                     runtime_pump_armed = true;
                     pump_idle_wakes = 0;
+                    None
+                }
+            }
+        } else if let Some(at) = shrink_at {
+            // No live runtime (e.g. last tab closed) but caches may still
+            // hold the previous site; wake once to shrink them.
+            tokio::select! {
+                biased;
+                read = reader.read_line(&mut line) => Some(read?),
+                _ = tokio::time::sleep_until(at.into()) => {
+                    shrink_at = None;
+                    state.idle_shrink();
                     None
                 }
             }
@@ -405,6 +464,7 @@ pub async fn run(proxy: Option<String>, user_agent: Option<String>, stealth: boo
         let id = msg.id.clone().unwrap_or(Value::Null);
         let response = dispatch(&msg.method, id, &msg.params, &mut state).await;
         runtime_pump_armed = state.has_active_page_runtime();
+        shrink_at = Some(std::time::Instant::now() + IDLE_SHRINK_DELAY);
 
         let mut body = serde_json::to_string(&response)?;
         body.push('\n');
@@ -3238,6 +3298,24 @@ fn tool_set_storage_state(args: &Value, state: &mut BrowserState) -> Result<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn idle_shrink_keeps_live_page_usable() {
+        let mut state = BrowserState::new(None, None, false);
+        state.page_mut().navigate("data:text/html,<p id=x>alive</p>").await.unwrap();
+        evaluate_tool_script(state.page_mut(), "window.kept = 41; true").unwrap();
+        state.idle_shrink();
+        state.idle_shrink();
+        assert_eq!(
+            evaluate_tool_script(state.page_mut(), "window.kept + 1").unwrap(),
+            json!(42.0),
+            "idle GC/cache shrink must not disturb the live document"
+        );
+        // No tab at all: shrink is a no-op, not a page creation.
+        let mut empty = BrowserState::new(None, None, false);
+        empty.idle_shrink();
+        assert!(empty.active_tab.is_none());
+    }
 
     #[test]
     fn cookie_tools_restore_public_suffix_host_sessions() {

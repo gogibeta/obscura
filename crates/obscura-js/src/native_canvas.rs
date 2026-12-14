@@ -10,6 +10,14 @@ use obscura_webgl::{
 };
 use std::{path::{Path, PathBuf}, sync::OnceLock, time::Duration};
 
+/// Live native WebGL contexts allowed per page. Chrome allows about sixteen
+/// active contexts and force-loses the oldest past that; a cap of four made
+/// ordinary fingerprint pages exhaust contexts before a worker could create
+/// its own, so worker WebGL read as unsupported while the page worked. The
+/// JS layer evicts the oldest context at this bound, and the surface byte
+/// budget below still caps retained pixels.
+pub(crate) const MAX_NATIVE_WEBGL_CONTEXTS: usize = 16;
+
 /// ANGLE/SwiftShader runtime files the helper needs beside each other.
 const WEBGL_RUNTIME_FILES: [&str; 5] = [
     "libEGL.so",
@@ -108,7 +116,7 @@ impl ObscuraJsRuntime {
 
 /// Native canvas qualification. Paths belong to the trusted installation.
 /// This does not enable JavaScript WebGL or its context attributes.
-/// At most four native contexts are retained per document in this qualification path.
+/// At most MAX_NATIVE_WEBGL_CONTEXTS native contexts are retained per page.
 fn create_native_canvas(
     shared: &crate::ops::SharedState,
     node: NodeId,
@@ -162,7 +170,7 @@ fn create_native_canvas(
                 .values()
                 .filter(|surface| matches!(surface.pixels, CanvasPixels::Native { session: Some(_), .. }))
                 .count()
-                < 4,
+                < MAX_NATIVE_WEBGL_CONTEXTS,
             "native canvas context limit exceeded"
         );
         let retained = state
@@ -721,7 +729,7 @@ fn check_page_budget(
         bytes += usage.1;
     }
     ensure!(
-        count + usize::from(creating) <= 4,
+        count + usize::from(creating) <= MAX_NATIVE_WEBGL_CONTEXTS,
         "page graphics context limit exceeded"
     );
     ensure!(

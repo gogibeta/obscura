@@ -8,12 +8,15 @@ repository.workspace = true
 [features]
 default = []
 stealth = ["obscura-browser/stealth", "obscura-net/stealth"]
-render = ["obscura-browser/render", "dep:base64"]
+render = ["obscura-browser/render", "dep:base64", "dep:obscura-render"]
 
 [dependencies]
 obscura-browser = { workspace = true }
 obscura-dom = { workspace = true }
 obscura-net = { workspace = true }
+# Already in the tree via obscura-js/render; named here only so the idle
+# shrink can reach the process-global web-font cache. No size delta.
+obscura-render = { workspace = true, optional = true }
 tokio = { workspace = true }
 url = { workspace = true }
 serde = { workspace = true }

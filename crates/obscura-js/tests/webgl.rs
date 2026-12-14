@@ -1216,3 +1216,32 @@ fn webgl_dimensions_follow_reflected_canvas_fallbacks() {
         return {created:true,before,after:[c.width,gl.drawingBufferWidth,gl.isContextLost(),gl.getError()]};
     })()"#).unwrap(),json!({"created":true,"before":[300,"4294967295",300,1],"after":[300,300,false,0]}));
 }
+
+#[test]
+#[ignore = "requires OBSCURA_WEBGL_ENABLE=1, helper and runtime"]
+fn webgl_contexts_past_the_active_bound_evict_the_oldest() {
+    // Chrome keeps about sixteen active contexts and force-loses the oldest
+    // past that. A four-context cap made fingerprint pages exhaust the budget
+    // before a worker could create its own context.
+    let mut runtime = runtime();
+    assert_eq!(
+        runtime
+            .evaluate(
+                r#"(() => {
+        const contexts=[];
+        for(let i=0;i<17;i++) {
+            const canvas=document.createElement('canvas');canvas.width=1;canvas.height=1;
+            contexts.push(canvas.getContext('webgl'));
+        }
+        return {
+            created: contexts.filter(Boolean).length,
+            oldestLost: contexts[0].isContextLost(),
+            secondLost: contexts[1].isContextLost(),
+            newestLost: contexts[16].isContextLost(),
+        };
+    })()"#
+            )
+            .unwrap(),
+        json!({"created": 17, "oldestLost": true, "secondLost": false, "newestLost": false})
+    );
+}

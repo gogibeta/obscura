@@ -2161,6 +2161,7 @@ dependencies = [
  "obscura-browser",
  "obscura-dom",
  "obscura-net",
+ "obscura-render",
  "serde",
  "serde_json",
  "tokio",

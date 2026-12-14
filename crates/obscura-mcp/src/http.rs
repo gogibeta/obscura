@@ -7,7 +7,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, Semaphore};
 use tokio::time::Duration;
 
-use crate::{dispatch, BrowserState};
+use crate::{dispatch, BrowserState, IDLE_SHRINK_DELAY};
 
 /// Hard cap on a single MCP request body. The client-supplied `Content-Length`
 /// is used to pre-size the read buffer; without a ceiling a request advertising
@@ -294,6 +294,10 @@ pub async fn run(host: String, port: u16, proxy: Option<String>, user_agent: Opt
     let connection_slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let (request_tx, mut request_rx) = mpsc::channel::<PendingRequest>(MAX_PENDING_REQUESTS);
     let mut runtime_pump_armed = false;
+    // Deferred idle shrink (GC + cache eviction + malloc_trim), mirroring
+    // stdio. This transport previously never shrank: the pump disarmed on
+    // idle and RSS kept the cross-site peak for the session.
+    let mut shrink_at: Option<std::time::Instant> = None;
 
     loop {
         tokio::select! {
@@ -324,6 +328,21 @@ pub async fn run(host: String, port: u16, proxy: Option<String>, user_agent: Opt
                 let response = process_body(&request.body, &mut state).await;
                 let _ = request.reply.send(response);
                 runtime_pump_armed = state.has_active_page_runtime();
+                shrink_at = Some(std::time::Instant::now() + IDLE_SHRINK_DELAY);
+            }
+            _ = async {
+                match shrink_at {
+                    Some(at) => tokio::time::sleep_until(at.into()).await,
+                    None => std::future::pending().await,
+                }
+            }, if shrink_at.is_some() => {
+                if runtime_pump_armed {
+                    // Page still busy; wait for a quiet period.
+                    shrink_at = Some(std::time::Instant::now() + IDLE_SHRINK_DELAY);
+                } else {
+                    shrink_at = None;
+                    state.idle_shrink();
+                }
             }
             // Disabled select branches still construct their futures; do not create a page there.
             pump_result = async { state.page_mut().run_autonomous_event_loop_turn().await }, if runtime_pump_armed => {

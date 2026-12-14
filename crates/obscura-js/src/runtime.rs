@@ -1583,6 +1583,7 @@ impl ObscuraJsRuntime {
         gs.document_generation = gs.document_generation.wrapping_add(1);
         gs.activity_generation = 0;
         gs.page_in_flight = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        gs.frame_in_flight = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
         gs.already_started_scripts.borrow_mut().clear();
         // A new document owns a fresh retained scene and resource cache.
         #[cfg(feature = "render")]
@@ -4088,6 +4089,11 @@ impl ObscuraJsRuntime {
     /// screenshot or DOM dump.
     pub fn activity_generation(&self) -> u64 {
         self.state.borrow().activity_generation
+    }
+
+    /// Iframe document fetches still in flight (realm not yet buildable).
+    pub fn has_pending_frame_loads(&self) -> bool {
+        self.state.borrow().frame_in_flight.load(std::sync::atomic::Ordering::Relaxed) > 0
     }
 
     fn has_pending_network_requests(&self) -> bool {

@@ -631,6 +631,10 @@ pub struct ObscuraState {
     /// transport client across pages, so the client's aggregate counter cannot
     /// be used as a page-readiness signal.
     pub page_in_flight: Arc<std::sync::atomic::AtomicU32>,
+    /// Iframe document fetches in flight. Settle must not declare quiescence
+    /// while one is pending: its realm is built by Page only after the fetch
+    /// resolves, and slow HTTPS frames outlast the external-work grace.
+    pub frame_in_flight: Arc<std::sync::atomic::AtomicU32>,
     /// Monotonic generation for observable changes to the connected document.
     /// The browser settle policy samples this to distinguish useful deferred
     /// rendering work from unrelated long-lived timers.
@@ -858,6 +862,7 @@ impl ObscuraState {
         self.blocked_urls = parent.blocked_urls.clone();
         self.intercept_enabled = parent.intercept_enabled;
         self.page_in_flight = parent.page_in_flight.clone();
+        self.frame_in_flight = parent.frame_in_flight.clone();
         #[cfg(feature = "stealth")]
         {
             self.stealth_client = parent.stealth_client.clone();
@@ -931,6 +936,7 @@ impl ObscuraState {
             pending_frame_messages: Vec::new(),
             pending_frame_message_bytes: 0,
             page_in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            frame_in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             activity_generation: 0,
             document_generation: 0,
             base_url_cache: RefCell::new(None),
@@ -5185,7 +5191,7 @@ async fn fetch_url_inner(
         url
     );
 
-    let (cookie_jar, in_flight, page_in_flight, intercept_tx, page_id, request_id, proxy_url, callbacks, http_client, page_url) = {
+    let (cookie_jar, in_flight, page_in_flight, frame_in_flight, intercept_tx, page_id, request_id, proxy_url, callbacks, http_client, page_url) = {
         let state_borrow = state.borrow();
         let gs = state_borrow.borrow::<SharedState>().clone();
         let mut gs = gs.borrow_mut();
@@ -5233,6 +5239,7 @@ async fn fetch_url_inner(
             jar,
             in_flight,
             Arc::clone(&gs.page_in_flight),
+            Arc::clone(&gs.frame_in_flight),
             itx,
             gs.intercept_page_id.clone(),
             request_id,
@@ -5268,6 +5275,10 @@ async fn fetch_url_inner(
     }
     page_in_flight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let _page_in_flight = PageInFlightGuard(page_in_flight);
+    let _frame_in_flight = if resource_type == ResourceType::Iframe {
+        frame_in_flight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(PageInFlightGuard(frame_in_flight))
+    } else { None };
     let mut network_guard = FetchNetworkGuard {
         state: Rc::downgrade(state.borrow().borrow::<SharedState>()),
         event: Some(JsNetworkEvent {

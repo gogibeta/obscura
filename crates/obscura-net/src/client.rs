@@ -1037,6 +1037,38 @@ impl ResourceCache {
             },
         );
     }
+
+    /// Idle shrink: drop expired entries, then oldest-first until retained
+    /// bodies fit `max_bytes`. Cross-site sessions otherwise hold the full
+    /// 16 MiB cap indefinitely; evicted resources simply refetch. Returns
+    /// body bytes freed. Container capacities shrink too, so the buckets
+    /// themselves do not stay resident after a heavy site.
+    pub(crate) fn shrink_to(&mut self, max_bytes: usize) -> usize {
+        let now = Instant::now();
+        let mut freed = 0usize;
+        self.entries.retain(|_, entry| {
+            if entry.expires_at <= now {
+                freed = freed.saturating_add(entry.response.body.len());
+                false
+            } else {
+                true
+            }
+        });
+        self.body_bytes = self.body_bytes.saturating_sub(freed);
+        self.insertion_order.retain(|key| self.entries.contains_key(key));
+        while self.body_bytes > max_bytes {
+            let Some(oldest) = self.insertion_order.pop_front() else {
+                break;
+            };
+            if let Some(entry) = self.entries.remove(&oldest) {
+                freed = freed.saturating_add(entry.response.body.len());
+                self.body_bytes = self.body_bytes.saturating_sub(entry.response.body.len());
+            }
+        }
+        self.entries.shrink_to_fit();
+        self.insertion_order.shrink_to_fit();
+        freed
+    }
 }
 
 /// Request fields the resource cache key actually captures (directly, or via
@@ -1255,6 +1287,13 @@ impl ObscuraHttpClient {
             allow_private_network,
             allow_file_access: AtomicBool::new(false),
         }
+    }
+
+    /// Idle cache shrink (see `ResourceCache::shrink_to`); returns freed
+    /// body bytes. Safe while fetches are in flight: shared-fetch leaders
+    /// hold their own outcome, only completed cache entries are evicted.
+    pub fn shrink_resource_cache(&self, max_bytes: usize) -> usize {
+        self.resource_loader.lock().unwrap().cache.shrink_to(max_bytes)
     }
 
     pub fn allow_file_access(&self) -> bool {
@@ -2141,6 +2180,28 @@ mod resource_cache_tests {
         assert_eq!(cache.body_bytes, RESOURCE_CACHE_MAX_ENTRIES);
     }
 
+
+    #[test]
+    fn idle_shrink_drops_expired_then_oldest_to_budget() {
+        let mut cache = ResourceCache::default();
+        for name in ["a", "b", "c", "d"] {
+            let (key, mut response) = cache_test_resource(name);
+            response.body = vec![1; 100];
+            cache.insert(key, response, Duration::from_secs(60));
+        }
+        // Expired entries go first regardless of age.
+        let (expired_key, _) = cache_test_resource("d");
+        cache.entries.get_mut(&expired_key).unwrap().expires_at = Instant::now();
+        let freed = cache.shrink_to(150);
+        assert_eq!(freed, 300, "expired d + oldest a,b evicted");
+        assert_eq!(cache.body_bytes, 100);
+        let (kept, _) = cache_test_resource("c");
+        assert!(cache.get(&kept).is_some(), "newest live entry kept");
+        // Shrinking to zero empties and releases container capacity.
+        assert_eq!(cache.shrink_to(0), 100);
+        assert!(cache.entries.is_empty() && cache.insertion_order.is_empty());
+        assert_eq!(cache.body_bytes, 0);
+    }
 
     fn heuristic_test_response(status: u16, headers: &[(&str, &str)]) -> Response {
         Response {

@@ -475,6 +475,27 @@ fn cache_web_font_database(
     database
 }
 
+/// Idle shrink of the process-global web-font database cache: evict oldest
+/// font sets until retained font bytes fit `max_bytes`, keeping the newest
+/// (current site) set when it fits. Evicted sets rebuild on next use.
+/// Returns retained font bytes freed. Sets still referenced by an in-flight
+/// layout stay alive through their `Arc` and free when it drops.
+pub fn shrink_web_font_cache(max_bytes: usize) -> usize {
+    let Some(cache) = WEB_FONT_DATABASES.get() else {
+        return 0;
+    };
+    let mut cache = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut freed = 0usize;
+    while cache.iter().map(|entry| entry.bytes).sum::<usize>() > max_bytes {
+        let Some(oldest) = cache.pop_front() else {
+            break;
+        };
+        freed = freed.saturating_add(oldest.bytes);
+    }
+    cache.shrink_to_fit();
+    freed
+}
+
 fn resolve_loaded_font(
     fam: Option<&str>,
     requested_weight: u16,
