@@ -607,6 +607,81 @@ pub fn honest_identity_from_env() -> bool {
         .unwrap_or(false)
 }
 
+/// Diagnostic surface overrides (`OBSCURA_DIAG_*`), gated and off by
+/// default. Round13 SG_SS-length oracle: vary the guard-read values
+/// (hardwareConcurrency, screen/avail, inner size, timezone) one arm at
+/// a time to learn whether the payload delta is values or surface
+/// integrity. `OBSCURA_DIAG_MOLI=1` applies the passing Moli capture's
+/// exact values (hw 4, screen/avail/inner 1920x1080, UTC); individual
+/// variables win over the preset. These deliberately break identity
+/// coherence, so they must never become defaults.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiagOverrides {
+    pub hardware_concurrency: Option<u32>,
+    pub screen: Option<(u32, u32)>,
+    pub avail: Option<(u32, u32)>,
+    pub inner: Option<(u32, u32)>,
+    pub timezone: Option<String>,
+}
+
+impl DiagOverrides {
+    pub fn is_active(&self) -> bool {
+        self.hardware_concurrency.is_some()
+            || self.screen.is_some()
+            || self.avail.is_some()
+            || self.inner.is_some()
+            || self.timezone.is_some()
+    }
+}
+
+fn diag_size(value: &str) -> Option<(u32, u32)> {
+    let (w, h) = value.trim().split_once(['x', 'X'])?;
+    let w: u32 = w.trim().parse().ok()?;
+    let h: u32 = h.trim().parse().ok()?;
+    (w > 0 && h > 0 && w <= 16384 && h <= 16384).then_some((w, h))
+}
+
+/// Pure parse, split from env reading so it is testable. `get` returns
+/// the raw value for a variable name.
+pub fn parse_diag_overrides(get: impl Fn(&str) -> Option<String>) -> DiagOverrides {
+    let mut diag = DiagOverrides::default();
+    if matches!(
+        get("OBSCURA_DIAG_MOLI").as_deref().map(str::trim),
+        Some("1") | Some("true") | Some("yes") | Some("on")
+    ) {
+        diag.hardware_concurrency = Some(4);
+        diag.screen = Some((1920, 1080));
+        diag.avail = Some((1920, 1080));
+        diag.inner = Some((1920, 1080));
+        diag.timezone = Some("UTC".to_string());
+    }
+    if let Some(hw) = get("OBSCURA_DIAG_HW")
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|hw| (1..=256).contains(hw))
+    {
+        diag.hardware_concurrency = Some(hw);
+    }
+    if let Some(size) = get("OBSCURA_DIAG_SCREEN").as_deref().and_then(diag_size) {
+        diag.screen = Some(size);
+    }
+    if let Some(size) = get("OBSCURA_DIAG_AVAIL").as_deref().and_then(diag_size) {
+        diag.avail = Some(size);
+    }
+    if let Some(size) = get("OBSCURA_DIAG_INNER").as_deref().and_then(diag_size) {
+        diag.inner = Some(size);
+    }
+    if let Some(tz) = get("OBSCURA_DIAG_TZ").filter(|v| !v.trim().is_empty()) {
+        diag.timezone = Some(tz.trim().to_string());
+    }
+    diag
+}
+
+/// Process-wide diagnostic overrides from the environment, read once.
+pub fn diag_overrides() -> &'static DiagOverrides {
+    static DIAG: std::sync::OnceLock<DiagOverrides> = std::sync::OnceLock::new();
+    DIAG.get_or_init(|| parse_diag_overrides(|name| std::env::var(name).ok()))
+}
+
 /// The stable default identity (mirrors Obscura's stable-profile default).
 pub fn default_identity() -> &'static Identity {
     &IDENTITIES[0]
@@ -778,6 +853,32 @@ mod tests {
     fn accept_language_matches_languages() {
         assert_eq!(default_identity().accept_language(), "en-US,en;q=0.9");
         assert_eq!(accept_language_for(&["de-DE", "de", "en"]), "de-DE,de;q=0.9,en;q=0.8");
+    }
+
+    #[test]
+    fn diag_overrides_parse_preset_and_individual_wins() {
+        let none = parse_diag_overrides(|_| None);
+        assert!(!none.is_active());
+        let moli = parse_diag_overrides(|name| match name {
+            "OBSCURA_DIAG_MOLI" => Some("1".to_string()),
+            "OBSCURA_DIAG_HW" => Some("8".to_string()),
+            "OBSCURA_DIAG_SCREEN" => Some("garbage".to_string()),
+            _ => None,
+        });
+        assert!(moli.is_active());
+        assert_eq!(moli.hardware_concurrency, Some(8));
+        assert_eq!(moli.screen, Some((1920, 1080)));
+        assert_eq!(moli.avail, Some((1920, 1080)));
+        assert_eq!(moli.inner, Some((1920, 1080)));
+        assert_eq!(moli.timezone.as_deref(), Some("UTC"));
+        let single = parse_diag_overrides(|name| match name {
+            "OBSCURA_DIAG_INNER" => Some("1280x720".to_string()),
+            "OBSCURA_DIAG_TZ" => Some(" Europe/Berlin ".to_string()),
+            _ => None,
+        });
+        assert_eq!(single.inner, Some((1280, 720)));
+        assert_eq!(single.timezone.as_deref(), Some("Europe/Berlin"));
+        assert_eq!(single.hardware_concurrency, None);
     }
 
     #[test]

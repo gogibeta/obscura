@@ -39,7 +39,7 @@ fn webgl_runtime_dir(candidate: &Path) -> bool {
 /// holding the ANGLE files. `OBSCURA_WEBGL_ENABLE=0` disables WebGL even
 /// when both are present. Returns `None` when no real backend is available,
 /// so `getContext('webgl')` stays null instead of faking a context.
-fn webgl_backend() -> Option<(PathBuf, PathBuf)> {
+pub(crate) fn webgl_backend() -> Option<(PathBuf, PathBuf)> {
     static BACKEND: OnceLock<Option<(PathBuf, PathBuf)>> = OnceLock::new();
     BACKEND
         .get_or_init(|| {

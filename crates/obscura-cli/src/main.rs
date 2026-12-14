@@ -646,6 +646,23 @@ async fn run_cli() -> anyhow::Result<()> {
         }
     }
 
+    // A stealth identity claims a GPU; without the WebGL helper +
+    // webgl-runtime/ beside the binary, getContext('webgl') is null and
+    // the claimed device contradicts itself (round13 G1: the obscura-1
+    // deployment shipped the binary alone). Warn at startup, not at
+    // first canvas use. OBSCURA_WEBGL_ENABLE=0 opts out explicitly.
+    if args.stealth
+        && std::env::var("OBSCURA_WEBGL_ENABLE").as_deref() != Ok("0")
+        && !obscura_js::runtime::webgl_backend_available()
+    {
+        eprintln!(
+            "warning: --stealth identity claims a GPU but no WebGL backend was found; \
+             getContext('webgl') will return null. Deploy obscura-webgl-helper and \
+             webgl-runtime/ beside the obscura binary (see docs/WebGL-preview.md), \
+             or set OBSCURA_WEBGL_ENABLE=0 to silence this warning."
+        );
+    }
+
     let geoip_proxy = effective_proxy(&args);
     if !honest {
         apply_geoip(geoip_proxy.as_deref(), args.allow_private_network, args.stealth).await;
@@ -660,9 +677,14 @@ async fn run_cli() -> anyhow::Result<()> {
     // TZ from the host is respected.
     // SAFETY: runs before any V8 isolate or worker thread starts, so the env is
     // effectively single threaded here.
-    if let Some(tz) = std::env::var("OBSCURA_TIMEZONE")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
+    if let Some(tz) = obscura_identity::diag_overrides()
+        .timezone
+        .clone()
+        .or_else(|| {
+            std::env::var("OBSCURA_TIMEZONE")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
     {
         unsafe {
             std::env::set_var("TZ", tz);

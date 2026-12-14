@@ -3057,7 +3057,10 @@ pub(crate) fn identity_value(state: &ObscuraState, name: &str) -> serde_json::Va
                 None => serde_json::Value::Null,
             },
         },
-        "hardwareConcurrency" => identity.map(|i| i.hardware_concurrency).into(),
+        "hardwareConcurrency" => obscura_identity::diag_overrides()
+            .hardware_concurrency
+            .or_else(|| identity.map(|i| i.hardware_concurrency))
+            .into(),
         "deviceMemory" => identity
             .map(|i| i.device_memory_milli as f64 / 1000.0)
             .into(),
@@ -3199,6 +3202,32 @@ pub(crate) fn identity_getter_callback(
             }
         }
     }
+}
+
+/// Native [Replaceable] setter (devicePixelRatio): assignment shadows
+/// the accessor with an own writable enumerable configurable data
+/// property on the receiver, exactly like Chrome's WebIDL replaceable
+/// readonly attributes. The function data is the property name.
+pub(crate) fn replaceable_setter_callback(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(name) = v8::Local::<v8::String>::try_from(args.data()).ok() else {
+            return;
+        };
+        let receiver = args.this();
+        let value = if args.length() > 0 {
+            args.get(0)
+        } else {
+            v8::undefined(scope).into()
+        };
+        let mut descriptor = v8::PropertyDescriptor::new_from_value_writable(value, true);
+        descriptor.set_enumerable(true);
+        descriptor.set_configurable(true);
+        receiver.define_property(scope, name.into(), &descriptor);
+    }));
 }
 
 /// Native `performance.now()`: real monotonic fractional time, coarsened to
@@ -3364,6 +3393,20 @@ fn identity_fallback_value(
 /// identity's recorded screen. Index: 0 width, 1 height, 2 availWidth,
 /// 3 availHeight.
 fn screen_value(state: &ObscuraState, index: usize) -> serde_json::Value {
+    // Diagnostic oracle overrides (OBSCURA_DIAG_*) sit below a CDP
+    // screen override and above the identity's recorded screen.
+    if state.screen_override.is_none() {
+        let diag = obscura_identity::diag_overrides();
+        let value = match index {
+            0 => diag.screen.map(|(w, _)| w),
+            1 => diag.screen.map(|(_, h)| h),
+            2 => diag.avail.map(|(w, _)| w),
+            _ => diag.avail.map(|(_, h)| h),
+        };
+        if let Some(value) = value {
+            return value.into();
+        }
+    }
     if let Some((width, height, emulated)) = state.screen_override {
         return match index {
             0 => width.into(),
@@ -10145,6 +10188,8 @@ pub fn build_extension() -> Extension {
         ops.push(op_canvas_paint_damage());
         ops.push(op_image_metadata());
         ops.push(op_load_image_metadata());
+        ops.push(op_canvas_image_pixels());
+        ops.push(op_canvas_encode());
         ops.push(op_layout_geometry());
         ops.push(op_layout_box_metrics());
         ops.push(op_layout_hit_test());
@@ -10868,6 +10913,107 @@ fn cached_image_metadata_for_node(gs: &ObscuraState, node_id: NodeId) -> String 
         }
         None => serde_json::json!({ "ok": false, "currentSrc": "" }).to_string(),
     }
+}
+
+/// Decoded RGBA pixels for one loaded `<img>`, for canvas drawImage /
+/// createImageBitmap. Wire format: width u32 LE, height u32 LE, then
+/// RGBA bytes; empty when the image is not loaded/decodable. Cache-only
+/// like op_image_metadata: never opens a socket synchronously.
+#[cfg(feature = "render")]
+#[op2]
+#[buffer]
+fn op_canvas_image_pixels(state: &OpState, nid: u32, frame_id: u32) -> Vec<u8> {
+    let shared = frame_state(state, frame_id);
+    let gs = shared.borrow();
+    let node_id = NodeId::new(nid);
+    let Some(dom) = gs.dom.as_ref() else { return Vec::new() };
+    let is_image = dom.get_node(node_id).is_some_and(|node| {
+        node.as_element()
+            .is_some_and(|element| element.local.as_ref() == "img")
+    });
+    if !is_image {
+        return Vec::new();
+    }
+    let base = document_base_url(&gs);
+    let Some((src, _, known, dimensions)) = gs
+        .render_resources
+        .cached_image_element_metadata(dom, node_id, gs.viewport, base.as_deref())
+    else {
+        return Vec::new();
+    };
+    if !known || dimensions.is_none() {
+        return Vec::new();
+    }
+    let profile = image_request_profile(dom, node_id);
+    let Some(bytes) = gs.render_resources.cached_image_bytes(&src, profile) else {
+        return Vec::new();
+    };
+    let Some((width, height, pixels)) =
+        obscura_render::image_rgba8(&bytes, 64 * 1024 * 1024)
+    else {
+        return Vec::new();
+    };
+    let mut output = Vec::with_capacity(8 + pixels.len());
+    output.extend_from_slice(&width.to_le_bytes());
+    output.extend_from_slice(&height.to_le_bytes());
+    output.extend_from_slice(&pixels);
+    output
+}
+
+/// Encode canvas RGBA as JPEG or WebP for toDataURL/toBlob, returning
+/// base64 (empty on failure, caller falls back to PNG like a browser
+/// without that encoder). JPEG composites alpha over black, matching
+/// Chrome; WebP is lossless (quality is accepted and ignored, the
+/// decoded pixels are exact).
+#[cfg(feature = "render")]
+#[op2]
+#[string]
+fn op_canvas_encode(
+    width: u32,
+    height: u32,
+    #[buffer] rgba: &[u8],
+    #[string] mime: &str,
+    quality: f64,
+) -> String {
+    use image::ImageEncoder as _;
+    if width == 0 || height == 0 || width > 32767 || height > 32767 {
+        return String::new();
+    }
+    let Some(expected) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+    else {
+        return String::new();
+    };
+    if rgba.len() != expected {
+        return String::new();
+    }
+    let mut output = Vec::new();
+    let result = match mime {
+        "image/jpeg" => {
+            let quality = if quality.is_finite() && (0.0..=1.0).contains(&quality) {
+                (quality * 100.0).round().clamp(1.0, 100.0) as u8
+            } else {
+                92
+            };
+            let mut rgb = Vec::with_capacity(expected / 4 * 3);
+            for pixel in rgba.chunks_exact(4) {
+                let alpha = pixel[3] as u32;
+                rgb.push((pixel[0] as u32 * alpha / 255) as u8);
+                rgb.push((pixel[1] as u32 * alpha / 255) as u8);
+                rgb.push((pixel[2] as u32 * alpha / 255) as u8);
+            }
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut output, quality)
+                .write_image(&rgb, width, height, image::ExtendedColorType::Rgb8)
+        }
+        "image/webp" => image::codecs::webp::WebPEncoder::new_lossless(&mut output)
+            .write_image(rgba, width, height, image::ExtendedColorType::Rgba8),
+        _ => return String::new(),
+    };
+    if result.is_err() || output.is_empty() {
+        return String::new();
+    }
+    BASE64.encode(&output)
 }
 
 /// Probe one ordinary `<img>` through the renderer's page-scoped resource

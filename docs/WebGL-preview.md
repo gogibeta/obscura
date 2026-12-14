@@ -29,12 +29,41 @@ user namespaces are allowed, and both paths above point to the extracted
 helper and runtime. A missing helper, sandbox failure, or graphics startup
 failure makes `getContext('webgl')` return `null`.
 
+## Deploy layout (required beside the binary)
+
+Discovery is automatic when the deployment directory looks like this:
+
+```text
+obscura                  (the CLI binary)
+obscura-webgl-helper     (helper executable, same directory)
+webgl-runtime/           (ANGLE/SwiftShader libraries, same directory)
+  libEGL.so
+  libGLESv2.so
+  libvulkan.so.1
+  libvk_swiftshader.so
+  vk_swiftshader_icd.json
+```
+
+Copying the `obscura` binary alone silently disables WebGL:
+`getContext('webgl')` and `getContext('webgl2')` return `null` while a
+stealth identity still claims a GPU. The CLI therefore prints a startup
+warning under `--stealth` when no backend is discoverable (silence it
+with `OBSCURA_WEBGL_ENABLE=0` only when WebGL is deliberately off).
+Explicit `OBSCURA_WEBGL_HELPER` / `OBSCURA_WEBGL_RUNTIME_DIR` paths win
+over discovery. After deploying, verify before trusting the machine:
+
+```bash
+./obscura --stealth fetch 'data:text/html,<canvas></canvas>' \
+  --eval "[!!document.createElement('canvas').getContext('webgl'), !!document.createElement('canvas').getContext('webgl2')]"
+# expect: [true,true] and no startup warning
+```
+
 ## Build from source
 
 On Linux x86-64, build both executables:
 
 ```bash
-cargo build --release -p obscura-cli --bins --features render,native-webgl
+cargo build --release -p obscura-cli --bins --features render,stealth
 cargo build --release -p obscura-webgl --bin obscura-webgl-helper
 ```
 

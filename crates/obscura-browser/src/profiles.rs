@@ -64,6 +64,9 @@ pub fn random_profile() -> &'static BrowserProfile {
 /// zone (previously Europe/Berlin against an America/New_York en-US
 /// identity) is exactly the incoherence identity validation rejects.
 pub fn effective_timezone() -> String {
+    if let Some(tz) = &obscura_identity::diag_overrides().timezone {
+        return tz.clone();
+    }
     if let Some(tz) = std::env::var("OBSCURA_TIMEZONE")
         .ok()
         .filter(|s| !s.trim().is_empty())

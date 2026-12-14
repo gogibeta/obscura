@@ -9077,7 +9077,6 @@ class NetworkInformation extends EventTarget {
   get effectiveType() { return '4g'; }
   get rtt() { return 50; }
   get saveData() { return false; }
-  get type() { return undefined; }
   get onchange() { return _connectionHandlers.change || null; }
   set onchange(v) { _connectionHandlers.change = typeof v === "function" ? v : null; }
   get ontypechange() { return _connectionHandlers.typechange || null; }
@@ -9470,7 +9469,6 @@ var _storageManager = {
   defMethod('sendBeacon', function sendBeacon() { return true; });
   defMethod('javaEnabled', function javaEnabled() { return false; });
   defMethod('vibrate', function vibrate() { return true; });
-  defMethod('taintEnabled', function taintEnabled() { return false; });
 
   defGetter('webdriver', function() {
     var v = _identityValue('webdriver');
@@ -10016,27 +10014,57 @@ var _storageManager = {
   defGetter('webkitTemporaryStorage', function() { return _deprecatedStorageQuota; });
   defGetter('webkitPersistentStorage', function() { return _deprecatedStorageQuota; });
 
-  defMethod('joinAdInterestGroup', function joinAdInterestGroup(owner, group, options) {
-    return Promise.resolve();
+  // Current-Chrome navigator inventory (round13 Cloak capture, 72 proto
+  // props): cpuPerformance (Chrome 152+, tier from core count),
+  // install (Chrome 158 Web Install, user-activation gated), managed
+  // (Managed Configuration, secure-context SameObject). The retired
+  // Topics/Protected-Audience methods and taintEnabled are absent in
+  // current Chrome and are deliberately not defined.
+  defGetter('cpuPerformance', function() {
+    var hw = _identityValue('hardwareConcurrency');
+    if (hw === null || hw === undefined) hw = globalThis.__obscura_hw || 8;
+    if (hw > 10) return 4;
+    if (hw >= 5) return 3;
+    if (hw >= 2) return 2;
+    return 1;
   });
-  defMethod('leaveAdInterestGroup', function leaveAdInterestGroup(owner, group) {
-    return Promise.resolve();
+  defMethod('install', function install(options) {
+    return Promise.reject(new DOMException(
+      "Failed to execute 'install' on 'Navigator': " +
+      'The install() method requires a user gesture.',
+      'NotAllowedError'));
   });
-  defMethod('updateAdInterestGroups', function updateAdInterestGroups() {
-    return Promise.resolve();
-  });
-  defMethod('runAdAuction', function runAdAuction(config) {
-    return Promise.resolve(null);
-  });
-  defMethod('canLoadAdAuctionFencedFrame', function canLoadAdAuctionFencedFrame() {
-    return true;
-  });
-  defMethod('createAuctionNonce', function createAuctionNonce() {
-    return Promise.resolve('');
-  });
-  defMethod('browsingTopics', function browsingTopics(options) {
-    return Promise.resolve([]);
-  });
+  var _managedToken = {};
+  var _managedHandlers = Object.create(null);
+  class NavigatorManagedData extends EventTarget {
+    constructor(token) {
+      super();
+      if (token !== _managedToken) {
+        throw new TypeError(
+          "Failed to construct 'NavigatorManagedData': Illegal constructor");
+      }
+    }
+    getManagedConfiguration(keys) {
+      return Promise.reject(new DOMException(
+        'Managed configuration is empty. This API is available only ' +
+        'for installed web apps on managed devices.',
+        'NotAllowedError'));
+    }
+    get onmanagedconfigurationchange() {
+      return _managedHandlers.managedconfigurationchange || null;
+    }
+    set onmanagedconfigurationchange(v) {
+      _managedHandlers.managedconfigurationchange =
+        typeof v === 'function' ? v : null;
+    }
+  }
+  Object.defineProperty(NavigatorManagedData.prototype, Symbol.toStringTag,
+    { value: 'NavigatorManagedData', configurable: true });
+  _brandWrapProto(NavigatorManagedData);
+  _markNative(NavigatorManagedData);
+  globalThis.NavigatorManagedData = NavigatorManagedData;
+  var _managed = new NavigatorManagedData(_managedToken);
+  defGetter('managed', function() { return _managed; });
   defMethod('setAppBadge', function setAppBadge(contents) {
     return Promise.resolve();
   });
@@ -10187,10 +10215,12 @@ globalThis.__obscura_set_screen_override = function(w, h, emulated) {
 var _visualViewport = { width:1920, height:1000, offsetLeft:0, offsetTop:0, scale:1, addEventListener(){}, removeEventListener(){} };
 globalThis.visualViewport = _visualViewport;
 globalThis.devicePixelRatio = 1;
-// Window geometry and the WindowOrWorkerGlobalScope scalars live on
-// Window.prototype in Chrome (enumerable, configurable getters), not as
-// own data properties on the window. Backing values stay in this closure;
-// the host updates them through __obscura_setViewportSize.
+// Window geometry ([Replaceable] readonly attributes) lives as own
+// enumerable configurable accessors on the window itself in Chrome
+// (round13 Cloak capture: inner/outerWidth descriptor depth 0, getter
+// plus replaceable setter), not on Window.prototype. Backing values
+// stay in this closure; the host updates them through
+// __obscura_setViewportSize.
 var _innerWidth = 1920;
 var _innerHeight = 1000;
 var _windowStatus = '';
@@ -10249,7 +10279,7 @@ _markObjectMethods(_cookieStore);
 (function() {
   var proto = globalThis.Window && Window.prototype;
   if (!proto) return;
-  function defWindowGetter(key, fn, replaceable) {
+  function defWindowGetter(key, fn, replaceable, own) {
     try { Object.defineProperty(fn, 'name', { value: 'get ' + key, configurable: true }); } catch (e) {}
     _markNativeAs(fn, 'function get ' + key + '() { [native code] }');
     var setter;
@@ -10264,22 +10294,22 @@ _markObjectMethods(_cookieStore);
       try { Object.defineProperty(setter, 'name', { value: 'set ' + key, configurable: true }); } catch (e) {}
       _markNativeAs(setter, 'function set ' + key + '() { [native code] }');
     }
-    Object.defineProperty(proto, key, {
+    Object.defineProperty(own ? globalThis : proto, key, {
       get: fn, set: setter, enumerable: true, configurable: true,
     });
   }
-  defWindowGetter('innerWidth', function() { return _innerWidth; }, true);
-  defWindowGetter('innerHeight', function() { return _innerHeight; }, true);
+  defWindowGetter('innerWidth', function() { return _innerWidth; }, true, true);
+  defWindowGetter('innerHeight', function() { return _innerHeight; }, true, true);
   // The window frame tracks the viewport: outer size is the inner size plus
   // browser chrome (tab strip and omnibox), capped by the available screen.
   defWindowGetter('outerWidth', function() {
     var avail = globalThis.screen ? globalThis.screen.availWidth : _innerWidth;
     return Math.min(_innerWidth, avail);
-  }, true);
+  }, true, true);
   defWindowGetter('outerHeight', function() {
     var avail = globalThis.screen ? globalThis.screen.availHeight : _innerHeight + 85;
     return Math.min(_innerHeight + 85, avail);
-  }, true);
+  }, true, true);
   // A windowed Chrome sits inside the available screen area; report a
   // centered position coherent with outer size instead of a 0,0 corner.
   function windowLeft() {
@@ -10292,10 +10322,10 @@ _markObjectMethods(_cookieStore);
     var top = globalThis.screen ? (globalThis.screen.availTop || 0) : 0;
     return top + Math.max(0, Math.floor((avail - globalThis.outerHeight) / 2));
   }
-  defWindowGetter('screenX', windowLeft, true);
-  defWindowGetter('screenLeft', windowLeft, true);
-  defWindowGetter('screenY', windowTop, true);
-  defWindowGetter('screenTop', windowTop, true);
+  defWindowGetter('screenX', windowLeft, true, true);
+  defWindowGetter('screenLeft', windowLeft, true, true);
+  defWindowGetter('screenY', windowTop, true, true);
+  defWindowGetter('screenTop', windowTop, true, true);
   defWindowGetter('isSecureContext', function() { return _isSecureContextValue(); });
   defWindowGetter('crossOriginIsolated', function() { return false; });
   defWindowGetter('originAgentCluster', function() { return false; });
@@ -19786,6 +19816,71 @@ globalThis.TextMetrics = TextMetrics;
 var _canvas2dBuf = null;
 var _canvas2dSize = null;
 var _canvas2dResize = null;
+// Per-identity canvas readback variation, shared by every readback path
+// (getImageData, toDataURL, toBlob, OffscreenCanvas convertToBlob) so
+// they agree pixel-for-pixel like Chrome's. Real GPU rasterizers differ
+// by +-1 in antialiasing coverage from device to device; a sparse
+// seed-derived subset of opaque pixels gets one channel's LSB set to a
+// seed bit. Setting (not flipping) the LSB makes the perturbation
+// idempotent: decoding a toDataURL, drawing it back at the same
+// coordinates, and reading again yields the same pixels. Rate is 1% of
+// pixels (about half actually change), low enough that a solid-color
+// PNG stays near Chrome's size instead of inflating several-fold.
+function _canvasPerturbReadback(buf, w, h, originX, originY) {
+  for (var y = 0; y < h; y++) {
+    for (var x = 0; x < w; x++) {
+      var idx = (y * w + x) << 2;
+      if (buf[idx + 3] === 0) continue;
+      var ax = x + (originX || 0), ay = y + (originY || 0);
+      var salt = ((ax * 73856093) ^ (ay * 19349663)) | 0;
+      if (_fpRand(salt) >= 0.01) continue;
+      var channel = Math.floor(_fpRand(salt ^ 0x5bd1e995) * 3);
+      var bit = _fpRand(salt ^ 0x27d4eb2f) < 0.5 ? 0 : 1;
+      buf[idx + channel] = (buf[idx + channel] & 0xfe) | bit;
+    }
+  }
+  return buf;
+}
+var _imageBitmapPixels = new WeakMap();
+// Decoded pixels for a CanvasImageSource: {buf, w, h} or null. Canvas
+// and OffscreenCanvas sources read their backing buffer; ImageBitmap
+// reads its snapshot; HTMLImageElement decodes through the native
+// image cache (the same bytes paint uses).
+function _canvasSourcePixels(img) {
+  if (!img || typeof img !== 'object') return null;
+  var bitmap = _imageBitmapPixels.get(img);
+  if (bitmap) return bitmap;
+  var ctx = null;
+  if (img._ctx instanceof CanvasRenderingContext2D) ctx = img._ctx;
+  else if (img._backingCanvas && img._backingCanvas._ctx instanceof CanvasRenderingContext2D) {
+    ctx = img._backingCanvas._ctx;
+  }
+  if (ctx && _canvas2dBuf) {
+    var buf = _canvas2dBuf(ctx);
+    var size = _canvas2dSize(ctx);
+    if (buf && size) return { buf: buf, w: size[0], h: size[1] };
+    return null;
+  }
+  if (typeof HTMLImageElement === 'function' && img instanceof HTMLImageElement
+      && typeof img._nid === 'number') {
+    var ops = __obscuraCore.ops;
+    var op = ops && (ops.op_canvas_image_pixels || ops.op_native_webgl_image_pixels);
+    if (typeof op === 'function') {
+      try {
+        var raw = op(img._nid, _realmFrameId);
+        if (raw && raw.length >= 8) {
+          var view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+          var w = view.getUint32(0, true), h = view.getUint32(4, true);
+          if (w > 0 && h > 0 && w <= 16384 && h <= 16384
+              && raw.length >= 8 + w * h * 4) {
+            return { buf: raw.subarray(8, 8 + w * h * 4), w: w, h: h };
+          }
+        }
+      } catch (e) {}
+    }
+  }
+  return null;
+}
 class CanvasRenderingContext2D {
   #canvas;
   #w;
@@ -20116,6 +20211,7 @@ class CanvasRenderingContext2D {
         }
       }
     }
+    _canvasPerturbReadback(data, w, h, x, y);
     return typeof ImageData === 'function'
       ? new ImageData(data, w, h) : { data, width: w, height: h };
   }
@@ -20146,17 +20242,33 @@ class CanvasRenderingContext2D {
       : { data: new Uint8ClampedArray(w*h*4), width: w, height: h };
   }
   drawImage(img, sx, sy, sw, sh, dx, dy, dw, dh) {
-    if (img && img._ctx instanceof CanvasRenderingContext2D) {
-      const src = img._ctx;
-      dx = dx ?? sx; dy = dy ?? sy; dw = dw ?? (sw ?? src.#w); dh = dh ?? (sh ?? src.#h);
-      for (let py = 0; py < dh; py++) {
-        for (let px = 0; px < dw; px++) {
-          const srcX = Math.floor((sx||0) + px * (sw||src.#w) / dw);
-          const srcY = Math.floor((sy||0) + py * (sh||src.#h) / dh);
-          if (srcX >= 0 && srcX < src.#w && srcY >= 0 && srcY < src.#h) {
-            const srcIdx = (srcY * src.#w + srcX) * 4;
-            this.#setPixel(dx+px, dy+py, src.#buf[srcIdx], src.#buf[srcIdx+1], src.#buf[srcIdx+2], src.#buf[srcIdx+3]);
-          }
+    var src = _canvasSourcePixels(img);
+    if (src && src.w > 0 && src.h > 0) {
+      var srcX, srcY, srcW, srcH, dstX, dstY, dstW, dstH;
+      if (dx === undefined) {
+        // drawImage(img, dx, dy) or drawImage(img, dx, dy, dw, dh)
+        dstX = sx; dstY = sy;
+        dstW = sw === undefined ? src.w : sw;
+        dstH = sh === undefined ? src.h : sh;
+        srcX = 0; srcY = 0; srcW = src.w; srcH = src.h;
+      } else {
+        srcX = sx; srcY = sy; srcW = sw; srcH = sh;
+        dstX = dx; dstY = dy; dstW = dw; dstH = dh;
+      }
+      dstX = Math.round(dstX); dstY = Math.round(dstY);
+      dstW = Math.round(dstW); dstH = Math.round(dstH);
+      if (dstW < 0) { dstX += dstW; dstW = -dstW; }
+      if (dstH < 0) { dstY += dstH; dstH = -dstH; }
+      for (var py = 0; py < dstH; py++) {
+        var sampleY = Math.floor(srcY + py * srcH / dstH);
+        if (sampleY < 0 || sampleY >= src.h) continue;
+        for (var px = 0; px < dstW; px++) {
+          var sampleX = Math.floor(srcX + px * srcW / dstW);
+          if (sampleX < 0 || sampleX >= src.w) continue;
+          var srcIdx = (sampleY * src.w + sampleX) * 4;
+          this.#setPixel(dstX + px, dstY + py,
+            src.buf[srcIdx], src.buf[srcIdx + 1],
+            src.buf[srcIdx + 2], src.buf[srcIdx + 3]);
         }
       }
     }
@@ -20435,41 +20547,42 @@ globalThis.HTMLCanvasElement = HTMLCanvasElement;
 Object.defineProperty(HTMLCanvasElement, 'length', {value: 0, configurable: true});
 Object.defineProperty(HTMLCanvasElement.prototype, Symbol.toStringTag, {value: 'HTMLCanvasElement', configurable: true});
 
-function _canvasDataURL(canvas) {
+function _canvasDataURL(canvas, type, quality) {
+  var mime = String(type || 'image/png').toLowerCase().split(';')[0].trim();
+  if (mime !== 'image/jpeg' && mime !== 'image/webp') mime = 'image/png';
   let ctx = canvas._ctx;
   if (ctx && typeof ctx._snapshotForCanvas === 'function') ctx = ctx._snapshotForCanvas();
   var _ctxBuf = ctx ? (_canvas2dBuf(ctx) || ctx._buf) : null;
   var _ctxSize = ctx ? (_canvas2dSize(ctx) || [ctx._w, ctx._h]) : null;
+  var width, height, buf;
   if (ctx && _ctxBuf) {
     if (_ctxSize[0] === 0 || _ctxSize[1] === 0) return 'data:,';
-    // Per-identity readback variation: real GPU rasterizers differ by
-    // +-1 in antialiasing coverage from device to device, so the same
-    // drawing hashes differently on different machines but identically
-    // on one machine across realms and loads. Perturb a sparse,
-    // seed-derived subset of opaque pixels by one step in one channel.
-    // The seed keys off the recorded device (see _fpSeedFromIdentity),
-    // never the UA string. The backing buffer is not mutated, so
-    // repeated encodes are stable.
-    var buf = new Uint8ClampedArray(_ctxBuf);
-    for (var y = 0; y < _ctxSize[1]; y++) {
-      for (var x = 0; x < _ctxSize[0]; x++) {
-        var idx = (y * _ctxSize[0] + x) << 2;
-        if (buf[idx + 3] === 0) continue;
-        var salt = ((x * 73856093) ^ (y * 19349663)) | 0;
-        if (_fpRand(salt) >= 0.03) continue;
-        var channel = Math.floor(_fpRand(salt ^ 0x5bd1e995) * 3);
-        var delta = _fpRand(salt ^ 0x27d4eb2f) < 0.5 ? -1 : 1;
-        buf[idx + channel] += delta;
-      }
-    }
-    return _encodePNG(_ctxSize[0], _ctxSize[1], buf);
+    width = _ctxSize[0]; height = _ctxSize[1];
+    // Copy before perturbing: the backing buffer is never mutated, so
+    // repeated encodes are stable and agree with getImageData.
+    buf = _canvasPerturbReadback(new Uint8ClampedArray(_ctxBuf), width, height, 0, 0);
+  } else if (canvas._ctx) {
+    return 'data:,';
+  } else {
+    width = _canvasDimension(canvas, 'width', 300);
+    height = _canvasDimension(canvas, 'height', 150);
+    if (!width || !height || width > _MAX_CANVAS_DIMENSION || height > _MAX_CANVAS_DIMENSION
+        || width * height > _MAX_CANVAS_PIXELS) return 'data:,';
+    buf = new Uint8ClampedArray(width * height * 4);
   }
-  if (canvas._ctx) return 'data:,';
-  const width = _canvasDimension(canvas, 'width', 300);
-  const height = _canvasDimension(canvas, 'height', 150);
-  if (!width || !height || width > _MAX_CANVAS_DIMENSION || height > _MAX_CANVAS_DIMENSION
-      || width * height > _MAX_CANVAS_PIXELS) return 'data:,';
-  return _encodePNG(width, height, new Uint8ClampedArray(width * height * 4));
+  if (mime !== 'image/png') {
+    var ops = __obscuraCore.ops;
+    if (ops && typeof ops.op_canvas_encode === 'function') {
+      try {
+        var q = typeof quality === 'number' ? quality : -1;
+        var b64 = ops.op_canvas_encode(width, height, new Uint8Array(buf), mime, q);
+        if (b64) return 'data:' + mime + ';base64,' + b64;
+      } catch (e) {}
+    }
+    // No encoder for the requested type: PNG fallback, as the spec
+    // requires, with the honest PNG mime in the returned URL.
+  }
+  return _encodePNG(width, height, buf);
 }
 const _canvasOperations = {
   getContext(type, options = undefined) {
@@ -20504,19 +20617,20 @@ const _canvasOperations = {
   toDataURL(type = 'image/png', quality = undefined) {
     if (!_canvasHas(this)) return _canvasForeign(this, 'toDataURL', arguments);
     type = `${type}`;
-    return _canvasDataURL(this);
+    return _canvasDataURL(this, type, quality);
   },
   toBlob(callback, type = 'image/png', quality = undefined) {
     if (!_canvasHas(this)) return _canvasForeign(this, 'toBlob', arguments);
     if (arguments.length < 1 || typeof callback !== 'function') throw new TypeError('Expected a Blob callback');
     type = `${type}`;
-    const url = _canvasDataURL(this);
+    const url = _canvasDataURL(this, type, quality);
     let blob = null;
-    if (url.startsWith('data:image/png;base64,')) {
+    const match = /^data:(image\/[a-z0-9.+-]+);base64,/i.exec(url);
+    if (match) {
       const binary = _canvasAtob(url.slice(url.indexOf(',') + 1));
       const bytes = new Uint8Array(binary.length);
       for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-      blob = new _canvasBlob([bytes], {type: 'image/png'});
+      blob = new _canvasBlob([bytes], {type: match[1].toLowerCase()});
     }
     _scheduleAfter(0, () => {
       try { _canvasApply(callback, undefined, [blob]); }
@@ -24610,6 +24724,14 @@ if (typeof OffscreenCanvas === 'undefined') {
       const bitmap = typeof ImageBitmap !== 'undefined' ? new ImageBitmap() : {};
       bitmap.width = this.width;
       bitmap.height = this.height;
+      const src = _canvasSourcePixels(this);
+      if (src) {
+        _imageBitmapPixels.set(bitmap, {
+          buf: new Uint8ClampedArray(src.buf), w: src.w, h: src.h,
+        });
+        bitmap.width = src.w;
+        bitmap.height = src.h;
+      }
       return bitmap;
     }
   };
@@ -24620,8 +24742,59 @@ if (typeof Path2D === 'undefined') {
 }
 
 if (typeof ImageBitmap === 'undefined') {
-  globalThis.ImageBitmap = class ImageBitmap { constructor(){this.width=0;this.height=0;} close(){} };
-  globalThis.createImageBitmap = function() { return Promise.resolve(new ImageBitmap()); };
+  globalThis.ImageBitmap = class ImageBitmap {
+    constructor() { this.width = 0; this.height = 0; }
+    close() { _imageBitmapPixels.delete(this); this.width = 0; this.height = 0; }
+  };
+  Object.defineProperty(ImageBitmap.prototype, Symbol.toStringTag,
+    { value: 'ImageBitmap', configurable: true });
+  _brandWrapProto(ImageBitmap);
+  _markNative(ImageBitmap);
+  globalThis.createImageBitmap = function createImageBitmap(source, sx, sy, sw, sh) {
+    var pixels = null;
+    if (source && typeof source === 'object' && source.data
+        && typeof source.width === 'number' && typeof source.height === 'number'
+        && source.data.length >= source.width * source.height * 4) {
+      // ImageData
+      pixels = { buf: new Uint8ClampedArray(source.data),
+                 w: source.width, h: source.height };
+    } else {
+      var src = _canvasSourcePixels(source);
+      if (src) {
+        pixels = { buf: new Uint8ClampedArray(src.buf), w: src.w, h: src.h };
+      }
+    }
+    if (!pixels) {
+      // Blob/video sources are not decodable synchronously here; keep
+      // the historical empty-bitmap resolution instead of rejecting
+      // pages that only feature-detect the API.
+      return Promise.resolve(new ImageBitmap());
+    }
+    if (typeof sx === 'number' && typeof sy === 'number'
+        && typeof sw === 'number' && typeof sh === 'number'
+        && sw > 0 && sh > 0) {
+      var cropped = new Uint8ClampedArray(sw * sh * 4);
+      for (var y = 0; y < sh; y++) {
+        for (var x = 0; x < sw; x++) {
+          var fromX = sx + x, fromY = sy + y;
+          if (fromX < 0 || fromY < 0 || fromX >= pixels.w || fromY >= pixels.h) continue;
+          var from = (fromY * pixels.w + fromX) * 4;
+          var to = (y * sw + x) * 4;
+          cropped[to] = pixels.buf[from];
+          cropped[to + 1] = pixels.buf[from + 1];
+          cropped[to + 2] = pixels.buf[from + 2];
+          cropped[to + 3] = pixels.buf[from + 3];
+        }
+      }
+      pixels = { buf: cropped, w: sw, h: sh };
+    }
+    var bitmap = new ImageBitmap();
+    bitmap.width = pixels.w;
+    bitmap.height = pixels.h;
+    _imageBitmapPixels.set(bitmap, pixels);
+    return Promise.resolve(bitmap);
+  };
+  _markNative(globalThis.createImageBitmap);
 }
 
 if (typeof Selection === 'undefined') {
@@ -26394,14 +26567,6 @@ globalThis.__obscura_expose_platform = function _exposePlatformConstructors() {
       try {
         Object.defineProperty(Object.getPrototypeOf(nav), 'vibrate', {
           value: _markNative(function vibrate() { return true; }),
-          writable: true, enumerable: true, configurable: true,
-        });
-      } catch (e) {}
-    }
-    if (typeof nav.taintEnabled !== 'function') {
-      try {
-        Object.defineProperty(Object.getPrototypeOf(nav), 'taintEnabled', {
-          value: _markNative(function taintEnabled() { return false; }),
           writable: true, enumerable: true, configurable: true,
         });
       } catch (e) {}

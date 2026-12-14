@@ -32,16 +32,23 @@ const MAX_ORIGINS: usize = 256;
 /// headers or echo garbage back at it. Order is the order Chrome emits the
 /// hints in, grouped with the other `sec-ch-ua*` headers.
 const KNOWN_HINTS: &[&str] = &[
+    "sec-ch-prefers-color-scheme",
     "sec-ch-ua",
     "sec-ch-ua-mobile",
     "sec-ch-ua-platform",
     "sec-ch-ua-arch",
     "sec-ch-ua-bitness",
     "sec-ch-ua-form-factors",
+    "sec-ch-ua-full-version",
     "sec-ch-ua-full-version-list",
     "sec-ch-ua-model",
     "sec-ch-ua-platform-version",
     "sec-ch-ua-wow64",
+    // Network-information hints carry no sec-ch- prefix on the wire.
+    // Values stay coherent with navigator.connection (downlink 10,
+    // rtt 50 in the bootstrap NetworkInformation surface).
+    "downlink",
+    "rtt",
 ];
 
 #[derive(Default)]
@@ -144,7 +151,11 @@ fn hint_value(
                 "\"64\"".to_string()
             }
         }
+        "sec-ch-prefers-color-scheme" => "\"light\"".to_string(),
         "sec-ch-ua-form-factors" => "\"Desktop\"".to_string(),
+        "sec-ch-ua-full-version" => format!("\"{}\"", full_version(ua, ua_full_version)),
+        "downlink" => "10".to_string(),
+        "rtt" => "50".to_string(),
         "sec-ch-ua-full-version-list" => full_version_list(ua, ua_full_version),
         "sec-ch-ua-model" => "\"\"".to_string(),
         "sec-ch-ua-platform-version" => format!("\"{}\"", ua_platform_version.map(str::to_string).unwrap_or_else(|| platform_version(ua))),
@@ -176,16 +187,25 @@ fn platform_version(ua: &str) -> String {
 /// Expand the GREASE brand list from `chrome_client_hints` to full versions:
 /// `"Chromium";v="145"` becomes `"Chromium";v="145.0.0.0"`, using the real
 /// build from the UA when it carries one.
-fn full_version_list(ua: &str, ua_full_version: Option<&str>) -> String {
-    let full = ua_full_version.map(str::to_string).filter(|version| version.matches('.').count() == 3).or_else(|| ua
-        .split("Chrome/")
-        .nth(1)
-        .map(|rest| {
-            rest.chars()
-                .take_while(|c| c.is_ascii_digit() || *c == '.')
-                .collect::<String>()
+/// The identity's full Chrome build (`145.0.0.0` for a reduced preset,
+/// the recorded build for a full preset), from the identity when given
+/// and from the UA otherwise.
+fn full_version(ua: &str, ua_full_version: Option<&str>) -> String {
+    ua_full_version
+        .map(str::to_string)
+        .filter(|version| version.matches('.').count() == 3)
+        .or_else(|| {
+            ua.split("Chrome/").nth(1).map(|rest| {
+                rest.chars()
+                    .take_while(|c| c.is_ascii_digit() || *c == '.')
+                    .collect::<String>()
+            }).filter(|version| version.matches('.').count() == 3)
         })
-        .filter(|version| version.matches('.').count() == 3));
+        .unwrap_or_default()
+}
+
+fn full_version_list(ua: &str, ua_full_version: Option<&str>) -> String {
+    let full = Some(full_version(ua, ua_full_version)).filter(|v| !v.is_empty());
     chrome_client_hints(ua)
         .map(|hints| hints.0)
         .unwrap_or_default()
@@ -338,6 +358,45 @@ mod tests {
                 ("sec-ch-ua-platform-version", "\"15.0.0\"".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn google_accept_ch_all_twelve_hints_answered() {
+        // The exact Accept-CH set Google search sends on the guard
+        // document (round13 capture): every hint must be answerable on
+        // the sei hop, with values coherent with the identity and with
+        // navigator.connection (downlink 10 / rtt 50).
+        let store = AcceptChStore::default();
+        let url = Url::parse("https://www.google.com/search?q=x").unwrap();
+        store.record(
+            &url,
+            &headers(&[(
+                "accept-ch",
+                "Sec-CH-Prefers-Color-Scheme, Downlink, RTT, \
+                 Sec-CH-UA-Form-Factors, Sec-CH-UA-Platform, \
+                 Sec-CH-UA-Platform-Version, Sec-CH-UA-Full-Version, \
+                 Sec-CH-UA-Arch, Sec-CH-UA-Model, Sec-CH-UA-Bitness, \
+                 Sec-CH-UA-Full-Version-List, Sec-CH-UA-WoW64",
+            )]),
+        );
+        let hints = store.hints_for(&url, WIN_UA, None, None);
+        assert_eq!(hints.len(), 12, "{hints:?}");
+        let get = |name: &str| {
+            hints.iter().find(|(n, _)| *n == name).map(|(_, v)| v.as_str())
+        };
+        assert_eq!(get("sec-ch-prefers-color-scheme"), Some("\"light\""));
+        assert_eq!(get("downlink"), Some("10"));
+        assert_eq!(get("rtt"), Some("50"));
+        assert_eq!(get("sec-ch-ua-full-version"), Some("\"145.0.0.0\""));
+        assert_eq!(get("sec-ch-ua-form-factors"), Some("\"Desktop\""));
+        assert_eq!(get("sec-ch-ua-platform"), Some("\"Windows\""));
+        assert_eq!(get("sec-ch-ua-platform-version"), Some("\"15.0.0\""));
+        assert_eq!(get("sec-ch-ua-arch"), Some("\"x86\""));
+        assert_eq!(get("sec-ch-ua-model"), Some("\"\""));
+        assert_eq!(get("sec-ch-ua-bitness"), Some("\"64\""));
+        assert_eq!(get("sec-ch-ua-wow64"), Some("?0"));
+        assert!(get("sec-ch-ua-full-version-list")
+            .is_some_and(|v| v.contains("145.0.0.0")));
     }
 
     #[test]

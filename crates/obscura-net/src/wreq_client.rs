@@ -125,9 +125,11 @@ fn chrome_orig_headers(order: HeaderOrder) -> wreq::header::OrigHeaderMap {
     // right after sec-ch-ua-platform, then Authorization.
     const HEAD: &[&str] = &[
         "Host", "Connection", "Content-Length", "Pragma", "Cache-Control",
+        "sec-ch-prefers-color-scheme",
         "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform",
         "sec-ch-ua-arch", "sec-ch-ua-bitness", "sec-ch-ua-form-factors",
-        "sec-ch-ua-full-version-list", "sec-ch-ua-model",
+        "sec-ch-ua-full-version", "sec-ch-ua-full-version-list",
+        "sec-ch-ua-model",
         "sec-ch-ua-platform-version", "sec-ch-ua-wow64", "Authorization",
     ];
     // Navigation (document/iframe, incl. form POST): upgrade-insecure-
@@ -153,7 +155,7 @@ fn chrome_orig_headers(order: HeaderOrder) -> wreq::header::OrigHeaderMap {
     const TAIL: &[&str] = &[
         "Sec-Fetch-Storage-Access", "Range", "If-Range", "If-None-Match",
         "If-Modified-Since", "Accept-Encoding", "Accept-Language", "DNT",
-        "Cookie", "priority",
+        "downlink", "rtt", "Cookie", "priority",
     ];
     let middle = match order {
         HeaderOrder::Navigation => NAVIGATION,

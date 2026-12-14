@@ -15,6 +15,22 @@ use obscura_net::{RequestCredentials, RequestMode, ResourceRequest};
 /// isolate handle without taking a direct dependency on deno_core.
 pub use deno_core::v8::IsolateHandle;
 
+/// Whether the native WebGL helper + ANGLE runtime are discoverable
+/// (helper beside the executable or `OBSCURA_WEBGL_HELPER`, runtime in
+/// `webgl-runtime/` beside the executable or `OBSCURA_WEBGL_RUNTIME_DIR`).
+/// Stealth identities claim a GPU, so a stealth deployment without this
+/// backend presents Chrome with no WebGL at all; the CLI warns loudly.
+pub fn webgl_backend_available() -> bool {
+    #[cfg(all(feature = "native-webgl", target_os = "linux"))]
+    {
+        native_canvas::webgl_backend().is_some()
+    }
+    #[cfg(not(all(feature = "native-webgl", target_os = "linux")))]
+    {
+        false
+    }
+}
+
 use crate::import_map::ImportMap;
 use crate::module_loader::{ModuleLoadActivity, ObscuraModuleLoader};
 #[cfg(all(feature = "native-webgl", target_os = "linux"))]
@@ -690,6 +706,7 @@ fn install_native_identity_accessors(
     let scope = &mut v8::ContextScope::new(scope, context);
     let global = context.global(scope);
     define_native_identity_getter(scope, global, "devicePixelRatio", "devicePixelRatio", true);
+    install_replaceable_setter(scope, global, "devicePixelRatio");
     install_native_performance_now(scope, global);
     if let Some(navigator) = child_object(scope, global, "navigator") {
         if let Some(nav_proto) = navigator
@@ -769,6 +786,44 @@ fn install_native_performance_now<'s>(scope: &mut v8::PinScope<'s, '_>, global: 
         proto.define_property(scope, name.into(), &descriptor);
         performance.delete(scope, name.into());
     }
+}
+
+/// Add Chrome's [Replaceable] setter to an own accessor (devicePixelRatio
+/// is the measured case: own on window, getter plus setter in Cloak).
+fn install_replaceable_setter(
+    scope: &mut v8::PinScope,
+    holder: v8::Local<v8::Object>,
+    property: &str,
+) {
+    let Some(key) = v8::String::new(scope, property) else { return };
+    let Some(descriptor) = holder
+        .get_own_property_descriptor(scope, key.into())
+        .and_then(|descriptor| descriptor.to_object(scope))
+    else {
+        return;
+    };
+    let Some(get_key) = v8::String::new(scope, "get") else { return };
+    let Some(getter) = descriptor.get(scope, get_key.into()) else {
+        return;
+    };
+    if getter.is_undefined() {
+        return;
+    }
+    let Some(setter) = v8::Function::builder(crate::ops::replaceable_setter_callback)
+        .data(key.into())
+        .length(1)
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .build(scope)
+    else {
+        return;
+    };
+    if let Some(setter_name) = v8::String::new(scope, &format!("set {property}")) {
+        setter.set_name(setter_name);
+    }
+    let mut descriptor = v8::PropertyDescriptor::new_from_get_set(getter, setter.into());
+    descriptor.set_enumerable(true);
+    descriptor.set_configurable(true);
+    holder.define_property(scope, key.into(), &descriptor);
 }
 
 fn child_object<'s>(
@@ -1986,6 +2041,7 @@ impl ObscuraJsRuntime {
         }
         let mem = identity.device_memory_milli as f64 / 1000.0;
         let dpr = identity.device_pixel_ratio_milli as f64 / 1000.0;
+        let diag = obscura_identity::diag_overrides();
         let _ = self.execute_runtime_script(
             "<anonymous>",
             format!(
@@ -1996,13 +2052,13 @@ impl ObscuraJsRuntime {
                  globalThis.__obscura_identity_avail_w={};\
                  globalThis.__obscura_identity_avail_h={};\
                  globalThis.__obscura_dpr={};globalThis.__obscura_touch={};",
-                identity.hardware_concurrency,
+                diag.hardware_concurrency.unwrap_or(identity.hardware_concurrency),
                 mem,
                 js_string_literal(identity.locale),
-                identity.screen.width,
-                identity.screen.height,
-                identity.screen.avail_width,
-                identity.screen.avail_height,
+                diag.screen.map(|(w, _)| w).unwrap_or(identity.screen.width),
+                diag.screen.map(|(_, h)| h).unwrap_or(identity.screen.height),
+                diag.avail.map(|(w, _)| w).unwrap_or(identity.screen.avail_width),
+                diag.avail.map(|(_, h)| h).unwrap_or(identity.screen.avail_height),
                 dpr,
                 identity.max_touch_points,
             ),
@@ -2033,6 +2089,7 @@ impl ObscuraJsRuntime {
             state.honest = surface.honest;
         }
         let identity = surface.identity;
+        let diag = obscura_identity::diag_overrides();
         let mem = identity.device_memory_milli as f64 / 1000.0;
         let dpr = identity.device_pixel_ratio_milli as f64 / 1000.0;
         let _ = self.execute_runtime_script(
@@ -2055,13 +2112,13 @@ impl ObscuraJsRuntime {
                 js_string_literal(surface.ua_platform_version),
                 surface.stealth,
                 surface.honest,
-                identity.hardware_concurrency,
+                diag.hardware_concurrency.unwrap_or(identity.hardware_concurrency),
                 mem,
                 js_string_literal(surface.locale),
-                identity.screen.width,
-                identity.screen.height,
-                identity.screen.avail_width,
-                identity.screen.avail_height,
+                diag.screen.map(|(w, _)| w).unwrap_or(identity.screen.width),
+                diag.screen.map(|(_, h)| h).unwrap_or(identity.screen.height),
+                diag.avail.map(|(w, _)| w).unwrap_or(identity.screen.avail_width),
+                diag.avail.map(|(_, h)| h).unwrap_or(identity.screen.avail_height),
                 dpr,
                 identity.max_touch_points,
             ),
@@ -6619,7 +6676,7 @@ mod tests {
                 Object.prototype.toString.call(caches),
                 Object.prototype.toString.call(screen.orientation),
                 Object.prototype.toString.call(navigator.permissions),
-                navigator.vibrate(0), navigator.taintEnabled(),
+                navigator.vibrate(0), typeof navigator.taintEnabled,
                 illegal,
             ];
         })()"#).unwrap(), serde_json::json!([
@@ -6633,7 +6690,7 @@ mod tests {
             "object", true,
             "[object CacheStorage]", "[object ScreenOrientation]",
             "[object Permissions]",
-            true, false,
+            true, "undefined",
             "Failed to construct 'Location': Illegal constructor",
         ]));
     }
@@ -6769,13 +6826,17 @@ mod tests {
         );
         rt.run_event_loop_bounded(100).await.unwrap();
         assert_eq!(rt.evaluate("globalThis.__battery").unwrap(), serde_json::json!([true, 1]));
-        // devicePixelRatio is a native getter: tampering with the legacy
-        // global or assigning to the property cannot change it.
+        // devicePixelRatio is a native own accessor with Chrome's
+        // [Replaceable] setter: tampering with the legacy global cannot
+        // change it, but assignment shadows it with an own data property
+        // (the shadow is an own data property, as in Chrome).
         assert_eq!(rt.evaluate(
             "(() => { const d = Object.getOwnPropertyDescriptor(window, 'devicePixelRatio'); \
-             globalThis.__obscura_dpr = 3; devicePixelRatio = 5; \
-             return [d.get.name, devicePixelRatio]; })()"
-        ).unwrap(), serde_json::json!(["get devicePixelRatio", 1]));
+             globalThis.__obscura_dpr = 3; const before = devicePixelRatio; \
+             devicePixelRatio = 5; const shadowed = devicePixelRatio; \
+             delete window.devicePixelRatio; \
+             return [d.get.name, d.set.name, before, shadowed, typeof devicePixelRatio]; })()"
+        ).unwrap(), serde_json::json!(["get devicePixelRatio", "set devicePixelRatio", 1, 5, "undefined"]));
         // UA-CH brands come from the identity (Chromium GREASE for 145),
         // high-entropy values appear only when hinted, and the PDF plugin
         // graph is internally linked like Chrome's.
@@ -6800,6 +6861,32 @@ mod tests {
             "[outerWidth - innerWidth, outerHeight - innerHeight <= 85, \
              outerHeight <= screen.availHeight, outerWidth <= screen.availWidth]"
         ).unwrap(), serde_json::json!([0, true, true, true]));
+        // Round13 surface shape: geometry descriptors are own on window
+        // with replaceable setters (Cloak depth 0), connection.type is
+        // absent on desktop Chrome, retired Topics/Protected-Audience
+        // and taintEnabled are gone, and the current-Chrome inventory
+        // (cpuPerformance/install/managed) is present.
+        assert_eq!(rt.evaluate(
+            "(() => { const own = n => Object.getOwnPropertyDescriptor(window, n); \
+             const proto = Object.getOwnPropertyDescriptor(Window.prototype, 'outerWidth'); \
+             return [!!own('innerWidth'), !!own('outerWidth'), !!own('outerHeight'), \
+             own('outerWidth').get.name, own('outerWidth').set.name, \
+             own('outerWidth').enumerable, own('outerWidth').configurable, \
+             proto === undefined, \
+             'type' in navigator.connection, navigator.connection.effectiveType, \
+             navigator.connection.downlink, navigator.connection.rtt, \
+             typeof navigator.taintEnabled, typeof navigator.browsingTopics, \
+             typeof navigator.joinAdInterestGroup, typeof navigator.runAdAuction, \
+             navigator.cpuPerformance, typeof navigator.install, \
+             typeof navigator.managed, \
+             navigator.managed === navigator.managed, \
+             Object.prototype.toString.call(navigator.managed)]; })()"
+        ).unwrap(), serde_json::json!([
+            true, true, true, "get outerWidth", "set outerWidth", true, true,
+            true, false, "4g", 10, 50,
+            "undefined", "undefined", "undefined", "undefined",
+            4, "function", "object", true, "[object NavigatorManagedData]"
+        ]));
     }
 
     #[test]
@@ -9323,7 +9410,7 @@ mod tests {
         let result = rt.evaluate(r#"(() => {
             const navProto = Object.getPrototypeOf(navigator);
             const cookieDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'cookie');
-            const innerDesc = Object.getOwnPropertyDescriptor(Window.prototype, 'innerWidth');
+            const innerDesc = Object.getOwnPropertyDescriptor(window, 'innerWidth');
             const mdDesc = Object.getOwnPropertyDescriptor(Navigator.prototype, 'mediaDevices');
             const start = performance.now();
             let spin = 0;
@@ -9339,7 +9426,7 @@ mod tests {
                 !!mdDesc && typeof mdDesc.get === 'function' && mdDesc.enumerable && mdDesc.configurable,
                 cookieDesc.enumerable,
                 !!innerDesc && typeof innerDesc.get === 'function' && innerDesc.enumerable,
-                Object.getOwnPropertyDescriptor(window, 'innerWidth') === undefined,
+                Object.getOwnPropertyDescriptor(Window.prototype, 'innerWidth') === undefined,
                 Object.keys(chrome).join(','),
                 'runtime' in chrome,
                 chrome.loadTimes().navigationType,
@@ -9399,7 +9486,7 @@ mod tests {
                 ['getBattery', 'getGamepads', 'sendBeacon', 'javaEnabled',
                  'vibrate', 'canShare', 'share',
                  'requestMediaKeySystemAccess', 'registerProtocolHandler',
-                 'requestMIDIAccess', 'setAppBadge', 'browsingTopics'].map(
+                 'requestMIDIAccess', 'setAppBadge', 'install'].map(
                     (name) => illegal(() => navProto[name].call({}))),
                 navigator.appName, navigator.mediaSession.playbackState,
                 typeof navigator.xr.isSessionSupported,

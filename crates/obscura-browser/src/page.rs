@@ -1262,7 +1262,10 @@ impl Page {
             session_storage: Arc::new(OriginStorage::default()),
             title: String::new(),
             referrer: String::new(),
-            viewport: (1280.0, 720.0),
+            viewport: obscura_identity::diag_overrides()
+                .inner
+                .map(|(w, h)| (w as f32, h as f32))
+                .unwrap_or((1280.0, 720.0)),
             screen_size_override: None,
             screen_metrics_emulated: false,
             locale_override: None,
@@ -9367,6 +9370,89 @@ mod tests {
         }
         let results: serde_json::Value = serde_json::from_str(value.as_str().unwrap()).unwrap();
         assert_eq!(results, serde_json::json!({"canvas": "context", "script": "ran", "image": "load"}));
+    }
+
+    /// Round13 canvas coherence: drawImage accepts decoded Image and
+    /// ImageBitmap sources (not just canvas), toDataURL encodes real
+    /// JPEG/WebP with honest mimes, and the readback perturbation is
+    /// shared so getImageData agrees with the decoded toDataURL pixels
+    /// and a same-coordinates round-trip is stable.
+    #[tokio::test(flavor = "current_thread")]
+    async fn canvas_draw_image_sources_and_readback_coherence() {
+        let mut page = import_map_test_page("canvas-coherence", "https://canvas.test",
+            "<body><p>canvas</p></body>");
+        page.evaluate_script(r#"(() => {
+            globalThis.__canvasResult = null;
+            const src = document.createElement('canvas');
+            src.width = 64; src.height = 64;
+            const sctx = src.getContext('2d');
+            sctx.fillStyle = 'rgb(100,150,200)';
+            sctx.fillRect(0, 0, 64, 64);
+            sctx.fillStyle = 'rgb(10,20,30)';
+            sctx.fillRect(8, 8, 16, 16);
+            const direct = Array.from(sctx.getImageData(0, 0, 64, 64).data);
+            const pngUrl = src.toDataURL('image/png');
+            const jpegUrl = src.toDataURL('image/jpeg', 0.9);
+            const webpUrl = src.toDataURL('image/webp');
+            const gifUrl = src.toDataURL('image/gif');
+            const img = new Image();
+            img.onload = async () => {
+                const dst = document.createElement('canvas');
+                dst.width = 64; dst.height = 64;
+                const dctx = dst.getContext('2d');
+                dctx.drawImage(img, 0, 0);
+                const roundTrip = Array.from(dctx.getImageData(0, 0, 64, 64).data);
+                let diff = 0, maxDelta = 0;
+                for (let i = 0; i < direct.length; i++) {
+                    const d = Math.abs(direct[i] - roundTrip[i]);
+                    if (d) diff++;
+                    if (d > maxDelta) maxDelta = d;
+                }
+                const bitmap = await createImageBitmap(src);
+                const dst2 = document.createElement('canvas');
+                dst2.width = 64; dst2.height = 64;
+                const d2 = dst2.getContext('2d');
+                d2.drawImage(bitmap, 0, 0);
+                const bitmapPixel = Array.from(d2.getImageData(32, 32, 1, 1).data);
+                const blobType = await new Promise(resolve =>
+                    src.toBlob(b => resolve(b && b.type), 'image/jpeg'));
+                globalThis.__canvasResult = {
+                    png: pngUrl.slice(0, 22), pngLen: pngUrl.length,
+                    jpeg: jpegUrl.slice(0, 23), webp: webpUrl.slice(0, 23),
+                    gif: gifUrl.slice(0, 22), diff, maxDelta,
+                    bitmap: [bitmap.width, bitmap.height], bitmapPixel, blobType,
+                };
+            };
+            img.onerror = () => { globalThis.__canvasResult = { error: 'img' }; };
+            img.src = pngUrl;
+            return 1;
+        })()"#).unwrap();
+        let mut value = serde_json::Value::Null;
+        for _ in 0..50 {
+            value = page.evaluate_script(
+                "JSON.stringify(globalThis.__canvasResult)").unwrap();
+            if value.as_str().is_some_and(|json| json != "null") { break; }
+            page.js.as_mut().unwrap().run_event_loop_bounded(20).await.unwrap();
+        }
+        let result: serde_json::Value =
+            serde_json::from_str(value.as_str().unwrap()).unwrap();
+        assert_eq!(result["png"], "data:image/png;base64,");
+        assert_eq!(result["jpeg"], "data:image/jpeg;base64,", "{result}");
+        assert_eq!(result["webp"], "data:image/webp;base64,");
+        // Unsupported type falls back to PNG with the honest mime.
+        assert_eq!(result["gif"], "data:image/png;base64,");
+        // getImageData == decoded toDataURL, round-trip stable.
+        assert_eq!(result["diff"], 0, "{result}");
+        assert_eq!(result["maxDelta"], 0, "{result}");
+        // Solid-ish 64x64 PNG stays small (perturbation no longer
+        // destroys compression: was ~1326 chars at 3% flip rate).
+        assert!(result["pngLen"].as_u64().unwrap() < 900, "{result}");
+        assert_eq!(result["bitmap"], serde_json::json!([64, 64]));
+        let pixel = result["bitmapPixel"].as_array().unwrap();
+        assert!((pixel[0].as_i64().unwrap() - 100).abs() <= 1, "{result}");
+        assert!((pixel[1].as_i64().unwrap() - 150).abs() <= 1, "{result}");
+        assert!((pixel[2].as_i64().unwrap() - 200).abs() <= 1, "{result}");
+        assert_eq!(result["blobType"], "image/jpeg");
     }
 
     /// A page script can call a frame's own Location methods (lazy-load

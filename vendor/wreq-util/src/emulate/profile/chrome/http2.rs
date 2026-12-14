@@ -1,6 +1,18 @@
 macro_rules! headers_stream_dependency {
     () => {
-        StreamDependency::new(StreamId::zero(), 219, true)
+        // Weight is stored minus one: 255 on the wire is 256, Chrome's
+        // HEADERS priority weight for a u=0 document stream. Real Chrome
+        // varies the weight per request by urgency (u=0 -> 256 document/
+        // style/font, u=1 -> 220 script/fetch, u=2 -> 183 image) and
+        // chains each stream onto the newest open stream, but the
+        // wreq/http2 stack only accepts one connection-level constant
+        // (Http2Options::headers_stream_dependency; SendRequest has no
+        // per-request dependency), so every stream shares this value.
+        // The document stream is first and carries the guard/navigation
+        // decision, so the constant matches the document instead of the
+        // script weight (219) it used to carry, which contradicted the
+        // `priority: u=0, i` header on the same HEADERS frame.
+        StreamDependency::new(StreamId::zero(), 255, true)
     };
 }
 
