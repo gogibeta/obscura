@@ -401,10 +401,12 @@ async function __fetchDynClassicScript(task) {
   if (task.url.startsWith('data:')) {
     body = _decodeDataScriptUrl(task.url);
   } else {
+    const _rt0 = performance.now();
     const raw = await __obscuraCore.ops.op_fetch_url(
       task.url, "GET", "{}", new Uint8Array(0), task.pageOrigin, "no-cors", "same-origin", "Script"
     );
     const parsed = JSON.parse(raw);
+    if (globalThis.__recordResourceTiming) __recordResourceTiming(task.url, 'script', _rt0, performance.now() - _rt0, parsed.status, (parsed.body || '').length);
     // The HTML script-fetch algorithm treats an unsuccessful HTTP response
     // as a network error. Evaluating its response body is both observably
     // unlike browsers and dangerous: JSON error payloads and diagnostic HTML
@@ -638,10 +640,12 @@ async function _fetchLinkedCss(url, pageOrigin, depth = 0, seen = new Set()) {
     return { css: "", responseUrl: url, originClean: true };
   }
   seen.add(url);
+  const _rt0 = performance.now();
   const raw = await __obscuraCore.ops.op_fetch_url(
     url, "GET", "{}", new Uint8Array(0), pageOrigin, "no-cors", "same-origin", "Stylesheet"
   );
   const parsed = JSON.parse(raw);
+  if (globalThis.__recordResourceTiming) __recordResourceTiming(url, 'css', _rt0, performance.now() - _rt0, parsed.status, (parsed.body || '').length);
   if (parsed.blocked || parsed.status >= 400 || parsed.status === 0) {
     throw new Error("Stylesheet fetch failed: " + url);
   }
@@ -5534,7 +5538,7 @@ class Element extends Node {
     const body = submission?.body ? new TextEncoder().encode(submission.body) : new Uint8Array(0);
     __obscuraCore.ops.op_fetch_url(
       fullUrl, method, headers, body, pageOrigin,
-      'no-cors', submission ? 'include' : 'same-origin', 'Document'
+      'navigate', 'include', 'Iframe'
     ).then(raw => {
       if (el._iframeRequest !== request) return;
       const response = JSON.parse(raw);
@@ -9665,8 +9669,16 @@ const _fetch = (async function _fetch(input, init = {}, resourceType = "Fetch") 
   };
   let raw;
   try {
+    const _rt0 = performance.now();
     raw = await __obscuraCore.ops.op_fetch_url(url, method, hdrs, body, pageOrigin, fetchMode, fetchCredentials,
       signal ? { cancel_rid: cancelRid, destination: resourceType } : resourceType);
+    if (globalThis.__recordResourceTiming) {
+      try {
+        const _p = JSON.parse(raw);
+        __recordResourceTiming(url, resourceType === 'XHR' ? 'xmlhttprequest' : 'fetch',
+          _rt0, performance.now() - _rt0, _p.status, (_p.body || '').length);
+      } catch (e) {}
+    }
   } catch (error) {
     cleanup();
     throw signalState && signalState.aborted ? signalState.reason : error;
@@ -13896,14 +13908,18 @@ globalThis.performance = globalThis.performance || {
     constructor() { throw new TypeError('Illegal constructor'); }
   };
   Object.setPrototypeOf(perf, Performance.prototype);
-  const buffers = Object.assign(Object.create(null), {mark: [], measure: []});
+  const buffers = Object.assign(Object.create(null),
+    {mark: [], measure: [], navigation: [], paint: [], resource: []});
+  const bufferCaps = {navigation: 1, paint: 2, resource: 250};
+  const dropped = {navigation: 0, paint: 0, resource: 0};
+  let resourceBufferFullFired = false;
   const latestMarks = new Map();
   const entryState = new WeakMap();
   const observerState = new WeakMap();
   const listState = new WeakMap();
   const observers = new Set();
   const entryKey = {};
-  const supported = Object.freeze(['mark', 'measure']);
+  const supported = Object.freeze(['mark', 'measure', 'navigation', 'paint', 'resource']);
   const timingNames = new Set([
     'navigationStart', 'unloadEventStart', 'unloadEventEnd', 'redirectStart', 'redirectEnd',
     'fetchStart', 'domainLookupStart', 'domainLookupEnd', 'connectStart', 'connectEnd',
@@ -13954,7 +13970,7 @@ globalThis.performance = globalThis.performance || {
       return (name === undefined || data.name === name) && (type === undefined || data.entryType === type);
     }).sort((a, b) => entryState.get(a).startTime - entryState.get(b).startTime);
   }
-  function allEntries() { return buffers.mark.concat(buffers.measure); }
+  function allEntries() { ensureNavigationEntry(); return buffers.navigation.concat(buffers.paint, buffers.resource, buffers.mark, buffers.measure); }
   function checkPerformance(receiver) {
     if (receiver !== perf) throw new TypeError('Illegal invocation');
   }
@@ -13997,6 +14013,65 @@ globalThis.performance = globalThis.performance || {
       return data.detail;
     }
   };
+  function timingEntryClass(name, fields) {
+    const cls = class extends PerformanceEntry {
+      constructor() { throw new TypeError('Illegal constructor'); }
+    };
+    for (const field of fields) {
+      Object.defineProperty(cls.prototype, field, {
+        enumerable: true, configurable: true,
+        get() { const d = state(entryState, this); return d[field] === undefined ? 0 : d[field]; },
+      });
+    }
+    globalThis[name] = cls;
+    return cls;
+  }
+  const navFields = ['unloadEventStart','unloadEventEnd','redirectStart','redirectEnd',
+    'fetchStart','domainLookupStart','domainLookupEnd','connectStart','connectEnd',
+    'secureConnectionStart','requestStart','responseStart','responseEnd','domInteractive',
+    'domContentLoadedEventStart','domContentLoadedEventEnd','domComplete','loadEventStart',
+    'loadEventEnd','type','redirectCount','transferSize','encodedBodySize','decodedBodySize',
+    'nextHopProtocol','workerStart','activationStart','criticalCHRestart'];
+  timingEntryClass('PerformanceNavigationTiming', navFields);
+  timingEntryClass('PerformanceResourceTiming',
+    ['initiatorType','nextHopProtocol','workerStart','redirectStart','redirectEnd',
+     'fetchStart','domainLookupStart','domainLookupEnd','connectStart','connectEnd',
+     'secureConnectionStart','requestStart','responseStart','responseEnd','transferSize',
+     'encodedBodySize','decodedBodySize','responseStatus','serverTiming','renderBlockingStatus']);
+  timingEntryClass('PerformancePaintTiming', []);
+  function makeEntry(cls, data) {
+    const entry = Object.create(cls.prototype);
+    entryState.set(entry, data);
+    return entry;
+  }
+  let navigationRecorded = false;
+  function ensureNavigationEntry() {
+    if (navigationRecorded) return;
+    navigationRecorded = true;
+    const timing = perf.timing || {};
+    const base = timing.navigationStart || perf.timeOrigin || 0;
+    const rel = (v) => v ? Math.max(0, v - base) : 0;
+    const data = {name: String(globalThis.location && location.href || ''),
+      entryType: 'navigation', startTime: 0,
+      duration: rel(timing.loadEventEnd || timing.domContentLoadedEventEnd || 0),
+      type: 'navigate', redirectCount: 0, nextHopProtocol: ''};
+    for (const f of navFields) {
+      if (data[f] === undefined) data[f] = rel(timing[f] || 0);
+    }
+    record(makeEntry(globalThis.PerformanceNavigationTiming, data));
+  }
+  globalThis.__recordResourceTiming = function(name, initiatorType, startTime, duration, status, size) {
+    try {
+      record(makeEntry(globalThis.PerformanceResourceTiming, {
+        name: String(name), entryType: 'resource', startTime: startTime || 0,
+        duration: duration || 0, initiatorType: initiatorType || 'fetch',
+        nextHopProtocol: '', responseStatus: status || 0,
+        transferSize: size || 0, encodedBodySize: size || 0, decodedBodySize: size || 0,
+        serverTiming: [], renderBlockingStatus: 'non-blocking',
+        fetchStart: startTime || 0, responseEnd: (startTime || 0) + (duration || 0),
+      }));
+    } catch (e) {}
+  };
   function queueDelivery() {
     if (deliveryPending) return;
     deliveryPending = true;
@@ -14010,7 +14085,7 @@ globalThis.performance = globalThis.performance || {
         const list = Object.create(PerformanceObserverEntryList.prototype);
         listState.set(list, data.records);
         data.records = [];
-        const options = data.requiresDroppedEntries ? {droppedEntriesCount: 0} : {};
+        const options = data.requiresDroppedEntries ? {droppedEntriesCount: dropped.navigation + dropped.paint + dropped.resource} : {};
         data.requiresDroppedEntries = false;
         try { data.callback.call(observer, list, observer, options); }
         catch (error) { globalThis.reportError(error); }
@@ -14022,7 +14097,22 @@ globalThis.performance = globalThis.performance || {
   }
   function record(entry) {
     const data = entryState.get(entry);
-    buffers[data.entryType].push(entry);
+    const cap = bufferCaps[data.entryType];
+    if (cap !== undefined && buffers[data.entryType].length >= cap) {
+      dropped[data.entryType] += 1;
+      if (data.entryType === 'resource' && !resourceBufferFullFired) {
+        resourceBufferFullFired = true;
+        try {
+          const event = new Event('resourcetimingbufferfull');
+          if (typeof perf.onresourcetimingbufferfull === 'function') {
+            perf.onresourcetimingbufferfull(event);
+          }
+          if (typeof globalThis.dispatchEvent === 'function') globalThis.dispatchEvent(event);
+        } catch (e) {}
+      }
+    } else {
+      buffers[data.entryType].push(entry);
+    }
     if (data.entryType === 'mark') {
       const previous = latestMarks.get(data.name);
       if (!previous || entryState.get(previous).startTime <= data.startTime) latestMarks.set(data.name, entry);
@@ -14087,6 +14177,15 @@ globalThis.performance = globalThis.performance || {
     checkPerformance(this);
     if (!arguments.length) throw new TypeError('An entry type is required');
     type = string(type);
+    if (type === 'navigation') ensureNavigationEntry();
+    if (type === 'paint' && !buffers.paint.length && perf.timing && perf.timing.loadEventEnd) {
+      const base = perf.timing.navigationStart || perf.timeOrigin || 0;
+      const t = Math.max(0, perf.timing.loadEventEnd - base);
+      for (const name of ['first-paint', 'first-contentful-paint']) {
+        record(makeEntry(globalThis.PerformancePaintTiming,
+          {name, entryType: 'paint', startTime: t, duration: 0}));
+      }
+    }
     return entries(buffers[type] || []);
   };
   perf.getEntriesByName = function getEntriesByName(name, type = undefined) {
@@ -14156,11 +14255,32 @@ globalThis.performance = globalThis.performance || {
     }
     static get supportedEntryTypes() { return supported; }
   };
-  for (const name of ['mark', 'measure', 'clearMarks', 'clearMeasures', 'getEntries', 'getEntriesByType', 'getEntriesByName']) {
+  perf.clearResourceTimings = function clearResourceTimings() {
+    checkPerformance(this);
+    buffers.resource = [];
+    resourceBufferFullFired = false;
+  };
+  perf.setResourceTimingBufferSize = function setResourceTimingBufferSize(size) {
+    checkPerformance(this);
+    const n = Math.max(0, Math.floor(+size) || 0);
+    bufferCaps.resource = n;
+    if (buffers.resource.length > n) buffers.resource.length = n;
+  };
+  perf.onresourcetimingbufferfull = null;
+  if (typeof globalThis.addEventListener === 'function') {
+    globalThis.addEventListener('load', () => {
+      const t = perf.now();
+      for (const name of ['first-paint', 'first-contentful-paint']) {
+        record(makeEntry(globalThis.PerformancePaintTiming,
+          {name, entryType: 'paint', startTime: t, duration: 0}));
+      }
+    }, {once: true});
+  }
+  for (const name of ['mark', 'measure', 'clearMarks', 'clearMeasures', 'getEntries', 'getEntriesByType', 'getEntriesByName', 'clearResourceTimings', 'setResourceTimingBufferSize']) {
     Object.defineProperty(Performance.prototype, name, Object.getOwnPropertyDescriptor(perf, name));
     delete perf[name];
   }
-  for (const name of ['Performance', 'PerformanceEntry', 'PerformanceMark', 'PerformanceMeasure', 'PerformanceObserverEntryList', 'PerformanceObserver']) {
+  for (const name of ['Performance', 'PerformanceEntry', 'PerformanceMark', 'PerformanceMeasure', 'PerformanceNavigationTiming', 'PerformanceResourceTiming', 'PerformancePaintTiming', 'PerformanceObserverEntryList', 'PerformanceObserver']) {
     Object.defineProperty(globalThis, name, {enumerable: false});
     const proto = globalThis[name].prototype;
     Object.defineProperty(proto, Symbol.toStringTag, {value: name, configurable: true});

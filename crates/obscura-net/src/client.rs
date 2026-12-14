@@ -149,6 +149,7 @@ pub struct RequestInfo {
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
 pub enum ResourceType {
     Document,
+    Iframe,
     Script,
     Stylesheet,
     Image,
@@ -225,7 +226,7 @@ impl ResourceRequest {
     pub fn subresource(resource_type: ResourceType, initiator: &Url) -> Self {
         let mode = match resource_type {
             ResourceType::Font | ResourceType::Xhr | ResourceType::Fetch => RequestMode::Cors,
-            ResourceType::Document => RequestMode::Navigate,
+            ResourceType::Document | ResourceType::Iframe => RequestMode::Navigate,
             ResourceType::Script
             | ResourceType::Stylesheet
             | ResourceType::Image
@@ -233,6 +234,7 @@ impl ResourceRequest {
         };
         let credentials = match resource_type {
             ResourceType::Document
+            | ResourceType::Iframe
             | ResourceType::Script
             | ResourceType::Stylesheet
             | ResourceType::Image
@@ -251,6 +253,7 @@ impl ResourceRequest {
                 ResourceType::Stylesheet | ResourceType::Font => 16 * 1024 * 1024,
                 ResourceType::Script | ResourceType::Other => 32 * 1024 * 1024,
                 ResourceType::Document
+                | ResourceType::Iframe
                 | ResourceType::Image
                 | ResourceType::Xhr
                 | ResourceType::Fetch => 64 * 1024 * 1024,
@@ -287,6 +290,7 @@ impl ResourceRequest {
     pub(crate) fn destination(&self) -> &'static str {
         match self.resource_type {
             ResourceType::Document => "document",
+            ResourceType::Iframe => "iframe",
             ResourceType::Script => "script",
             ResourceType::Stylesheet => "style",
             ResourceType::Image => "image",
@@ -297,7 +301,7 @@ impl ResourceRequest {
 
     pub(crate) fn accept(&self) -> &'static str {
         match self.resource_type {
-            ResourceType::Document => "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+            ResourceType::Document | ResourceType::Iframe => "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
             ResourceType::Stylesheet => "text/css,*/*;q=0.1",
             // Wildcards also permit AVIF/JXL, which the renderer cannot decode.
             ResourceType::Image => "image/webp,image/apng,image/svg+xml,image/png,image/jpeg,image/gif,image/bmp,image/x-icon,image/vnd.microsoft.icon",
@@ -328,7 +332,7 @@ impl ResourceRequest {
 /// indistinguishable from navigations; both transports override it with this.
 pub fn priority_for_resource_type(resource_type: ResourceType) -> &'static str {
     match resource_type {
-        ResourceType::Document | ResourceType::Stylesheet | ResourceType::Font => "u=0, i",
+        ResourceType::Document | ResourceType::Iframe | ResourceType::Stylesheet | ResourceType::Font => "u=0, i",
         ResourceType::Script | ResourceType::Xhr | ResourceType::Fetch | ResourceType::Other => {
             "u=1, i"
         }
@@ -457,12 +461,15 @@ pub(crate) fn request_fetch_site(request: &ResourceRequest, target: &Url, redire
     let Some(initiator) = request.initiator.as_ref() else {
         return "none";
     };
-    if !redirect_tainted && initiator.origin() == target.origin() {
+    if redirect_tainted {
+        // A cross-origin redirect taints the origin: even a return to the
+        // starting site is cross-site from then on.
+        "cross-site"
+    } else if initiator.origin() == target.origin() {
         "same-origin"
+    } else if same_site(initiator, target) {
+        "same-site"
     } else {
-        // A public-suffix-aware `same-site` classification will be added with
-        // the page resource scheduler. Until then, cross-site is the safe
-        // conservative value; it never overstates ambient trust.
         "cross-site"
     }
 }
@@ -493,7 +500,9 @@ pub(crate) fn same_site_context(
     };
     if same_site(initiator, target) {
         SameSiteContext::SameSite
-    } else if request.mode == RequestMode::Navigate && method_is_safe {
+    } else if request.mode == RequestMode::Navigate && method_is_safe
+        && request.resource_type == ResourceType::Document
+    {
         SameSiteContext::CrossSiteTopLevelSafe
     } else {
         SameSiteContext::CrossSite
@@ -2818,7 +2827,8 @@ mod ssrf_tests {
             Some(b"field=unchanged".to_vec()), Arc::new(CookieJar::new())).await;
         let first = other_received.recv().await.unwrap().to_ascii_lowercase();
         assert!(first.contains(&format!("origin: {}\r\n", source.origin().ascii_serialization())));
-        assert!(first.contains("sec-fetch-site: cross-site\r\n"));
+        // Same IP host on another port is same-site (schemeful site ignores port).
+        assert!(first.contains("sec-fetch-site: same-site\r\n"));
         assert!(first.contains(&format!("referer: {}/\r\n", source.origin().ascii_serialization())));
         let returned = final_received.recv().await.unwrap().to_ascii_lowercase();
         assert!(returned.starts_with("post "));

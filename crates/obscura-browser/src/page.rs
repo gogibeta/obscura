@@ -1341,22 +1341,46 @@ impl Page {
             });
         }
 
-        while let Some((frame_id, url)) = self.pending_frame_work.front().and_then(|pending| {
-            let PendingFrameWork::Attached {
-                frame_id,
-                urls,
-                next_url,
-                ..
-            } = pending
-            else {
-                return None;
-            };
-            urls.get(*next_url).cloned().map(|url| (*frame_id, url))
-        }) {
+        while let Some((frame_id, url, frame_url)) =
+            self.pending_frame_work.front().and_then(|pending| {
+                let PendingFrameWork::Attached {
+                    frame_id,
+                    frame_url,
+                    urls,
+                    next_url,
+                    ..
+                } = pending
+                else {
+                    return None;
+                };
+                urls.get(*next_url)
+                    .cloned()
+                    .map(|url| (*frame_id, url, frame_url.clone()))
+            })
+        {
             let source = if self.should_block_url(&url) {
                 None
             } else if let Ok(parsed) = Url::parse(&url) {
-                match self.do_fetch(&parsed).await {
+                // Frame parser scripts are subresources of the frame document,
+                // not top-level navigations: dest/mode/site/referer must say so.
+                let initiator = Url::parse(&frame_url).unwrap_or_else(|_| parsed.clone());
+                let request = ResourceRequest::subresource(ResourceType::Script, &initiator);
+                #[cfg(feature = "stealth")]
+                let fetch_result = if let Some(stealth) = &self.stealth_client {
+                    stealth
+                        .fetch_resource_with_callbacks(&parsed, request, Some(&self.callbacks))
+                        .await
+                } else {
+                    self.http_client
+                        .fetch_resource_with_callbacks(&parsed, request, Some(&self.callbacks))
+                        .await
+                };
+                #[cfg(not(feature = "stealth"))]
+                let fetch_result = self
+                    .http_client
+                    .fetch_resource_with_callbacks(&parsed, request, Some(&self.callbacks))
+                    .await;
+                match fetch_result {
                     Ok(response) => Some(String::from_utf8_lossy(&response.body).into_owned()),
                     Err(error) => {
                         tracing::warn!("frame script {} failed: {}", url, error);

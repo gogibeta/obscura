@@ -314,6 +314,12 @@ pub async fn run(proxy: Option<String>, user_agent: Option<String>, stealth: boo
     // Cookies and Web Storage are written on every navigation; this covers the
     // writes an agent makes after a page has settled, on the way out.
     let mut runtime_pump_armed = false;
+    // Periodic re-arm: a page can report idle while a JS-shim timer or a
+    // dynamic-import chain is still pending outside deno_core's view
+    // (Spotify mount stall: flat RSS, zero DOM growth). Wake a few times a
+    // second so stranded work gets another turn; idle turns are cheap.
+    let mut pump_idle_wakes: u32 = 0;
+    let mut last_trim = std::time::Instant::now();
 
     loop {
         // MCP stdio transport: newline-delimited JSON (one message per line)
@@ -328,12 +334,40 @@ pub async fn run(proxy: Option<String>, user_agent: Option<String>, stealth: boo
                         Err(error) => Err(error),
                     };
                     match pump_result {
-                        Ok(reached_idle) => runtime_pump_armed = !reached_idle,
+                        Ok(reached_idle) => {
+                            if reached_idle {
+                                pump_idle_wakes += 1;
+                                // Stay armed through a few idle wakes, then
+                                // park; the sleep branch below re-arms.
+                                runtime_pump_armed = pump_idle_wakes < 4;
+                                if last_trim.elapsed() > std::time::Duration::from_secs(5) {
+                                    trim_malloc();
+                                    last_trim = std::time::Instant::now();
+                                }
+                            } else {
+                                pump_idle_wakes = 0;
+                                runtime_pump_armed = true;
+                                if last_trim.elapsed() > std::time::Duration::from_secs(5) {
+                                    trim_malloc();
+                                    last_trim = std::time::Instant::now();
+                                }
+                            }
+                        }
                         Err(error) => {
                             runtime_pump_armed = false;
                             eprintln!("MCP page task failed: {error}");
                         }
                     }
+                    None
+                }
+            }
+        } else if state.has_active_page_runtime() {
+            tokio::select! {
+                biased;
+                read = reader.read_line(&mut line) => Some(read?),
+                _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {
+                    runtime_pump_armed = true;
+                    pump_idle_wakes = 0;
                     None
                 }
             }
@@ -1142,8 +1176,35 @@ async fn tool_navigate(args: &Value, state: &mut BrowserState) -> Result<String,
             })
             .unwrap_or(false);
         if managed {
-            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-            if page.navigate_with_wait(url, condition).await.is_ok() {
+            // Poll while pumping the page instead of a fixed 3 s sleep: the
+            // challenge often clears (or its cookie lands) sooner, and the
+            // fingerprint POSTs need event-loop turns to complete.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            let mut cleared = false;
+            while std::time::Instant::now() < deadline {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_millis(250),
+                    page.run_autonomous_event_loop_turn(),
+                )
+                .await;
+                let still = evaluate_tool_script(page, CHALLENGE_PROBE_JS)
+                    .ok()
+                    .and_then(|result| {
+                        let probe: Value = serde_json::from_str(result.as_str()?).ok()?;
+                        let signals: Vec<String> = probe["signals"]
+                            .as_array()?
+                            .iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect();
+                        Some(classify_challenge(&signals).2 == "managed_challenge")
+                    })
+                    .unwrap_or(true);
+                if !still {
+                    cleared = true;
+                    break;
+                }
+            }
+            if cleared || page.navigate_with_wait(url, condition).await.is_ok() {
                 retried = true;
             }
         }

@@ -5164,11 +5164,12 @@ async fn fetch_url_inner(
         "Script" => (ResourceType::Script, "Script"),
         "Stylesheet" => (ResourceType::Stylesheet, "Stylesheet"),
         "Document" => (ResourceType::Document, "Document"),
+        "Iframe" => (ResourceType::Iframe, "Document"),
         "XHR" => (ResourceType::Xhr, "XHR"),
         _ => (ResourceType::Fetch, "Fetch"),
     };
     let internal_load = matches!(resource_type,
-        ResourceType::Script | ResourceType::Stylesheet | ResourceType::Document);
+        ResourceType::Script | ResourceType::Stylesheet | ResourceType::Document | ResourceType::Iframe);
     let body = body.to_vec();
     tracing::debug!(
         "op_fetch_url called: {} {} (intercept check pending)",
@@ -5623,8 +5624,34 @@ async fn fetch_url_inner(
             .map(|request_origin| request_origin != page_origin)
             .unwrap_or(false);
         crossed_origin |= current_is_cross_origin;
-        if sends_origin_header(current_method.as_str(), current_is_cross_origin) {
+        if sends_origin_header(current_method.as_str(), current_is_cross_origin)
+            && !(resource_type == ResourceType::Iframe
+                && matches!(current_method.as_str(), "GET" | "HEAD"))
+        {
             req = req.header("Origin", &page_origin);
+        }
+        if resource_type == ResourceType::Iframe {
+            // Plain transport has no emulation profile; send the iframe
+            // navigation fetch-metadata explicitly.
+            let site = if !current_is_cross_origin {
+                "same-origin"
+            } else if cookie_initiator
+                .as_ref()
+                .is_some_and(|src| url::Url::parse(&current_url).is_ok_and(|u| same_site(src, &u)))
+            {
+                "same-site"
+            } else {
+                "cross-site"
+            };
+            req = req
+                .header("sec-fetch-dest", "iframe")
+                .header("sec-fetch-mode", "navigate")
+                .header("sec-fetch-site", site)
+                .header("upgrade-insecure-requests", "1")
+                .header(
+                    "accept",
+                    "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+                );
         }
 
         let credentials_allowed = credentials.allows(&page_origin, &current_url);
@@ -5991,7 +6018,10 @@ async fn stealth_fetch_all(
         let mut req_headers: HashMap<String, String> = HashMap::new();
         let current_is_cross_origin = parsed_current.origin().ascii_serialization() != page_origin;
         crossed_origin |= current_is_cross_origin;
-        if sends_origin_header(&current_method, current_is_cross_origin) {
+        if sends_origin_header(&current_method, current_is_cross_origin)
+            && !(resource_type == ResourceType::Iframe
+                && matches!(current_method.as_str(), "GET" | "HEAD"))
+        {
             req_headers.insert("origin".to_string(), page_origin.clone());
         }
         for (k, v) in &current_headers {
@@ -6005,11 +6035,18 @@ async fn stealth_fetch_all(
             ResourceType::Script => "script",
             ResourceType::Stylesheet => "style",
             ResourceType::Document => "document",
+            ResourceType::Iframe => "iframe",
             _ => "empty",
         };
         req_headers.entry("sec-fetch-dest".to_string()).or_insert_with(|| dest.to_string());
         req_headers.entry("sec-fetch-mode".to_string()).or_insert_with(|| {
-            if internal_load { "no-cors".to_string() } else { mode.clone() }
+            if resource_type == ResourceType::Iframe {
+                "navigate".to_string()
+            } else if internal_load {
+                "no-cors".to_string()
+            } else {
+                mode.clone()
+            }
         });
         req_headers.entry("sec-fetch-site".to_string()).or_insert_with(|| {
             if !current_is_cross_origin {
@@ -6020,7 +6057,18 @@ async fn stealth_fetch_all(
                 "cross-site".to_string()
             }
         });
-        req_headers.entry("accept".to_string()).or_insert_with(|| "*/*".to_string());
+        req_headers.entry("accept".to_string()).or_insert_with(|| {
+            if resource_type == ResourceType::Iframe {
+                "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7".to_string()
+            } else {
+                "*/*".to_string()
+            }
+        });
+        if resource_type == ResourceType::Iframe {
+            req_headers
+                .entry("upgrade-insecure-requests".to_string())
+                .or_insert_with(|| "1".to_string());
+        }
         if !req_headers.keys().any(|k| k.eq_ignore_ascii_case("referer")) {
             if let Some(referer) = scripted_referer(&page_url, &current_url) {
                 req_headers.insert("referer".to_string(), referer);
