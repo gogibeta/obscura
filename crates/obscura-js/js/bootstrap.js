@@ -6976,6 +6976,7 @@ class Document extends Node {
   }
   get hidden() { return false; }
   get visibilityState() { return "visible"; }
+  get all() { return _documentAll(this); }
   getElementById(id) {
     const method = _documentRealmMember(this, 'getElementById');
     if (method) return Reflect.apply(method, this, [id]);
@@ -16426,6 +16427,107 @@ const _htmlCollectionProxy = {
     return typeof k === "string" && !!(t.namedItem && t.namedItem(k));
   },
 };
+// document.all is an undetectable HTMLAllCollection in Chrome: typeof is
+// "undefined", it is falsy and == null, but it is never === undefined.
+// Leaving it undefined breaks code that special-cases the legacy object,
+// notably Polymer-resin (YouTube): `value || value === document.all`
+// matched every undefined binding value, so an undefined `hidden` binding
+// was sanitized to the innocuous "zClosurez" string and the YouTube search
+// results container stayed hidden. The exotic object itself is created by
+// op_create_document_all; this side supplies the live element list and the
+// legacy named/call behavior. Creation is lazy and cached per document
+// because resin reads document.all on every falsy binding flush.
+const _documentAllCache = new WeakMap();
+const _allCollectionRefresh = new WeakMap();
+function _allNamed(elements, name) {
+  for (let i = 0; i < elements.length; i++) {
+    const el = elements[i];
+    if (el.id === name) return el;
+    if (_isHTMLEl(el) && el.getAttribute("name") === name) return el;
+  }
+  return null;
+}
+globalThis.HTMLAllCollection = class HTMLAllCollection {
+  constructor() { throw new TypeError("Illegal constructor"); }
+  get length() {
+    const refresh = _allCollectionRefresh.get(this);
+    return refresh ? refresh().length : 0;
+  }
+  item(index) {
+    const refresh = _allCollectionRefresh.get(this);
+    const el = refresh ? refresh()[index >>> 0] : null;
+    return el || null;
+  }
+  namedItem(name) {
+    if (name === undefined || name === null || name === "") return null;
+    const refresh = _allCollectionRefresh.get(this);
+    return refresh ? _allNamed(refresh(), String(name)) : null;
+  }
+  tags(tagName) {
+    const refresh = _allCollectionRefresh.get(this);
+    const tag = String(tagName).toLowerCase();
+    return HTMLCollection._from(refresh
+      ? refresh().filter(el => tag === "*" || el.localName === tag)
+      : []);
+  }
+  get [Symbol.toStringTag]() { return "HTMLAllCollection"; }
+  [Symbol.iterator]() {
+    const refresh = _allCollectionRefresh.get(this);
+    return (refresh ? refresh() : [])[Symbol.iterator]();
+  }
+};
+_markNative(HTMLAllCollection);
+_markNative(HTMLAllCollection.prototype.item);
+_markNative(HTMLAllCollection.prototype.namedItem);
+_markNative(HTMLAllCollection.prototype.tags);
+function _documentAll(doc) {
+  const cached = _documentAllCache.get(doc);
+  // The cached collection is undetectable, hence falsy: test for presence,
+  // not truthiness, or every access creates a fresh object.
+  if (cached !== undefined) return cached;
+  if (_isXMLDocument(doc)) return undefined;
+  let epoch = -1;
+  let elements = [];
+  const refresh = () => {
+    if (epoch !== _domMutationEpoch) {
+      elements = Array.from(doc.querySelectorAll("*"));
+      epoch = _domMutationEpoch;
+    }
+    return elements;
+  };
+  const named = (name) => {
+    // Named properties never shadow prototype members (length, item, ...).
+    if (name in HTMLAllCollection.prototype) return null;
+    return _allNamed(refresh(), name);
+  };
+  const names = () => {
+    const seen = new Set();
+    for (const el of refresh()) {
+      for (const name of [el.id, _isHTMLEl(el) ? el.getAttribute("name") : null]) {
+        if (name && !(name in HTMLAllCollection.prototype)) seen.add(name);
+      }
+    }
+    return [...seen];
+  };
+  const call = (arg) => {
+    const els = refresh();
+    if (typeof arg === "number") return els[arg >>> 0] || null;
+    const name = String(arg);
+    const matches = els.filter(el => el.id === name
+      || (_isHTMLEl(el) && el.getAttribute("name") === name));
+    return matches.length <= 1 ? (matches[0] || null) : HTMLCollection._from(matches);
+  };
+  let all;
+  try {
+    all = __obscuraCore.ops.op_create_document_all(
+      HTMLAllCollection.prototype, refresh, named, names, call);
+  } catch (e) {
+    return undefined;
+  }
+  _allCollectionRefresh.set(all, refresh);
+  _documentAllCache.set(doc, all);
+  return all;
+}
 const _tableRowCollections = new WeakMap();
 const _tableRealmMembers = Object.create(null);
 function _tableRowsGetter() {

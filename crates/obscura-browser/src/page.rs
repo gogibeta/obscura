@@ -4407,7 +4407,7 @@ impl Page {
         // A frame can add a frame, so this needs a bound rather than a loop
         // until quiet: a page that adds one on every turn would never finish.
         const ROUNDS: usize = 8;
-        const ROUND_MS: u64 = 50;
+        const ROUND_MS: u64 = 16;
 
         let has_iframe = self
             .with_dom(|dom| dom.query_selector("iframe").ok().flatten().is_some())

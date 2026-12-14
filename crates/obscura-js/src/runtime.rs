@@ -112,7 +112,7 @@ impl ClassicCodeCacheEntry {
     }
 }
 
-const CLASSIC_CODE_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const CLASSIC_CODE_CACHE_BYTES: usize = 8 * 1024 * 1024;
 // ponytail: bounded FIFO; only add LRU bookkeeping if eviction profiles justify it.
 static CLASSIC_CODE_CACHE: std::sync::Mutex<std::collections::VecDeque<ClassicCodeCacheEntry>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
@@ -6430,6 +6430,43 @@ mod tests {
         rt.set_title("Test Page");
         rt.run_page_init();
         rt
+    }
+
+    #[test]
+    fn document_all_is_undetectable_html_all_collection() {
+        // Polymer-resin (YouTube) sanitizes a binding value when
+        // `value || value === document.all`. With document.all missing,
+        // undefined === document.all, so an undefined hidden binding was
+        // replaced with the innocuous "zClosurez" string and the search
+        // results container stayed hidden. Chrome's document.all is an
+        // undetectable HTMLAllCollection: typeof "undefined", falsy, and
+        // == null, but never === undefined.
+        let mut rt = setup_runtime("<!doctype html><html><head><title>t</title></head><body><div id=target name=thing>hi</div><span id=other></span></body></html>");
+        assert_eq!(rt.evaluate(r#"(() => {
+            const all = document.all;
+            const resin = value => value || value === document.all ? "sanitized" : value;
+            return [
+                typeof all, Boolean(all), all == null, all === undefined,
+                all === document.all, resin(undefined), resin(false),
+                Object.prototype.toString.call(all),
+                all.length, all[0].tagName, all.item(1).tagName,
+                all.namedItem("target").id, all.target.id, all.thing.id,
+                all("target").id, all.tags("span").length, [...all].length,
+                "target" in all, Object.keys(all).includes("0"),
+                Object.keys(all).includes("target"),
+            ];
+        })()"#).unwrap(), serde_json::json!([
+            "undefined", false, true, false, true, null, false,
+            "[object HTMLAllCollection]",
+            6, "HTML", "HEAD", "target", "target", "target",
+            "target", 1, 6, true, true, false,
+        ]));
+        // The collection is live.
+        assert_eq!(rt.evaluate(r#"(() => {
+            const before = document.all.length;
+            document.body.appendChild(document.createElement("p"));
+            return [before, document.all.length, document.all[document.all.length - 1].tagName];
+        })()"#).unwrap(), serde_json::json!([6, 7, "P"]));
     }
 
     #[cfg(feature = "render")]

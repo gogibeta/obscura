@@ -1159,10 +1159,18 @@ pub(crate) fn record_network_completion(
     if max_entries > 0 && max_bytes > 0 && event.body_size <= max_bytes {
         gs.network_response_bodies.insert(event.request_id.clone(), body(&event));
         gs.network_response_body_order.push_back(event.request_id.clone());
-        while gs.network_response_body_order.len() > max_entries {
+        // Total retained cap (16 MiB) in addition to per-body/entry caps:
+        // 128 x 2 MiB was designed retention that survived navigations.
+        let retained_total = |gs: &ObscuraState| -> usize {
+            gs.js_network_events.iter()
+                .filter(|e| gs.network_response_bodies.contains_key(&e.request_id))
+                .map(|e| e.body_size).sum::<usize>() + event.body_size
+        };
+        while gs.network_response_body_order.len() > max_entries
+            || retained_total(gs) > 16 * 1024 * 1024 {
             if let Some(oldest) = gs.network_response_body_order.pop_front() {
                 gs.network_response_bodies.remove(&oldest);
-            }
+            } else { break; }
         }
     }
     push_js_network_event(gs, event);
@@ -8403,6 +8411,193 @@ fn op_create_select_allocator<'s, 'i>(
     Ok(constructor)
 }
 
+// rusty_v8 does not bind ObjectTemplate::MarkAsUndetectable or
+// SetCallAsFunctionHandler, which Blink uses for document.all. The symbols
+// are in the linked V8 static library; on Itanium-ABI platforms (Linux,
+// macOS, Android) their mangled names are stable for a given V8 version,
+// and a Local<ObjectTemplate> derefs to the same handle-slot pointer
+// rusty_v8 passes as `this` for SetImmutableProto. Windows (MSVC mangling)
+// falls back to a plain, detectable collection object.
+#[cfg(not(target_os = "windows"))]
+unsafe extern "C" {
+    #[link_name = "_ZN2v814ObjectTemplate18MarkAsUndetectableEv"]
+    fn object_template_mark_as_undetectable(this: *const v8::ObjectTemplate);
+    #[link_name = "_ZN2v814ObjectTemplate24SetCallAsFunctionHandlerEPFvRKNS_20FunctionCallbackInfoINS_5ValueEEEENS_5LocalIS2_EE"]
+    fn object_template_set_call_as_function_handler(
+        this: *const v8::ObjectTemplate,
+        callback: v8::FunctionCallback,
+        data: *const v8::Value,
+    );
+}
+
+fn document_all_callback<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    object: v8::Local<'_, v8::Object>,
+    data: v8::Local<'_, v8::Value>,
+    field: u32,
+    args: &[v8::Local<'s, v8::Value>],
+) -> Option<v8::Local<'s, v8::Value>> {
+    let data = v8::Local::new(scope, data);
+    let callback = v8::Local::<v8::Array>::try_from(data).ok()
+        .and_then(|values| values.get_index(scope, field))
+        .and_then(|value| v8::Local::<v8::Function>::try_from(value).ok());
+    let Some(callback) = callback else {
+        if let Some(message) = v8::String::new(scope, "Invalid native document.all") {
+            let error = v8::Exception::type_error(scope, message);
+            scope.throw_exception(error);
+        }
+        return None;
+    };
+    callback.call(scope, object.into(), args)
+}
+
+fn document_all_elements<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    object: v8::Local<'_, v8::Object>,
+    data: v8::Local<'_, v8::Value>,
+) -> Option<v8::Local<'s, v8::Array>> {
+    let value = document_all_callback(scope, object, data, 0, &[])?;
+    v8::Local::<v8::Array>::try_from(value).ok()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn document_all_call<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s>,
+) {
+    let object = args.this();
+    let data = args.data();
+    let arg = if args.length() > 0 { args.get(0) } else { v8::undefined(scope).into() };
+    if let Some(value) = document_all_callback(scope, object, data, 3, &[arg]) {
+        rv.set(value);
+    }
+}
+
+/// Create the undetectable HTMLAllCollection behind document.all. Without
+/// it document.all is undefined, and code that special-cases the legacy
+/// object with `value === document.all` (Polymer-resin on YouTube) treats
+/// every undefined binding value as document.all and sanitizes it to the
+/// innocuous "zClosurez" string, which left YouTube search results hidden.
+/// The JS callbacks supply the live element list, named lookup, supported
+/// names, and the legacy call behavior; this op only owns the exotic
+/// object shape (undetectable, callable, indexed/named interceptors).
+#[op2(reentrant)]
+fn op_create_document_all<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    prototype: v8::Local<'s, v8::Object>,
+    elements: v8::Local<'s, v8::Function>,
+    named: v8::Local<'s, v8::Function>,
+    names: v8::Local<'s, v8::Function>,
+    call: v8::Local<'s, v8::Function>,
+) -> Result<v8::Local<'s, v8::Object>, deno_error::JsErrorBox> {
+    let context = prototype.get_creation_context(scope)
+        .ok_or_else(|| deno_error::JsErrorBox::type_error("Invalid document.all creation realm"))?;
+    let scope = &mut v8::ContextScope::new(scope, context);
+    let data = v8::Array::new_with_elements(
+        scope,
+        &[elements.into(), named.into(), names.into(), call.into()],
+    );
+    let template = v8::ObjectTemplate::new(scope);
+    #[cfg(not(target_os = "windows"))]
+    unsafe {
+        object_template_mark_as_undetectable(&*template);
+        use deno_core::v8::MapFnTo as _;
+        let data_value: v8::Local<v8::Value> = data.into();
+        object_template_set_call_as_function_handler(
+            &*template,
+            document_all_call.map_fn_to(),
+            &*data_value,
+        );
+    }
+    template.set_indexed_property_handler(v8::IndexedPropertyHandlerConfiguration::new()
+        .data(data.into())
+        .getter(|scope: &mut v8::PinScope, index: u32,
+            args: v8::PropertyCallbackArguments, mut rv: v8::ReturnValue<v8::Value>| {
+            let Some(values) = document_all_elements(scope, args.holder(), args.data()) else {
+                return v8::Intercepted::kYes;
+            };
+            if index >= values.length() { return v8::Intercepted::kNo; }
+            if let Some(value) = values.get_index(scope, index) { rv.set(value); }
+            v8::Intercepted::kYes
+        })
+        .query(|scope: &mut v8::PinScope, index: u32,
+            args: v8::PropertyCallbackArguments, mut rv: v8::ReturnValue<v8::Integer>| {
+            let Some(values) = document_all_elements(scope, args.holder(), args.data()) else {
+                return v8::Intercepted::kYes;
+            };
+            if index >= values.length() { return v8::Intercepted::kNo; }
+            // ReadOnly: indexed properties are enumerable, not writable.
+            rv.set_int32(1);
+            v8::Intercepted::kYes
+        })
+        .enumerator(|scope: &mut v8::PinScope,
+            args: v8::PropertyCallbackArguments, mut rv: v8::ReturnValue<v8::Array>| {
+            if let Some(values) = document_all_elements(scope, args.holder(), args.data()) {
+                let keys: Vec<v8::Local<v8::Value>> = (0..values.length())
+                    .map(|index| v8::Integer::new_from_unsigned(scope, index).into()).collect();
+                rv.set(v8::Array::new_with_elements(scope, &keys));
+            }
+        }));
+    template.set_named_property_handler(v8::NamedPropertyHandlerConfiguration::new()
+        .flags(v8::PropertyHandlerFlags::ONLY_INTERCEPT_STRINGS)
+        .data(data.into())
+        .getter(|scope: &mut v8::PinScope, key: v8::Local<v8::Name>,
+            args: v8::PropertyCallbackArguments, mut rv: v8::ReturnValue<v8::Value>| {
+            let name = key.to_rust_string_lossy(scope);
+            if name == "length" {
+                if let Some(values) = document_all_elements(scope, args.holder(), args.data()) {
+                    rv.set(v8::Integer::new_from_unsigned(scope, values.length()).into());
+                }
+                return v8::Intercepted::kYes;
+            }
+            let Some(key_value) = v8::String::new(scope, &name) else {
+                return v8::Intercepted::kNo;
+            };
+            match document_all_callback(scope, args.holder(), args.data(), 1, &[key_value.into()]) {
+                Some(value) if !value.is_null_or_undefined() => {
+                    rv.set(value);
+                    v8::Intercepted::kYes
+                }
+                _ => v8::Intercepted::kNo,
+            }
+        })
+        .query(|scope: &mut v8::PinScope, key: v8::Local<v8::Name>,
+            args: v8::PropertyCallbackArguments, mut rv: v8::ReturnValue<v8::Integer>| {
+            let name = key.to_rust_string_lossy(scope);
+            if name == "length" {
+                // ReadOnly | DontEnum, matching the WebIDL length attribute.
+                rv.set_int32(3);
+                return v8::Intercepted::kYes;
+            }
+            let Some(key_value) = v8::String::new(scope, &name) else {
+                return v8::Intercepted::kNo;
+            };
+            match document_all_callback(scope, args.holder(), args.data(), 1, &[key_value.into()]) {
+                Some(value) if !value.is_null_or_undefined() => {
+                    // ReadOnly | DontEnum: named properties are not enumerable.
+                    rv.set_int32(3);
+                    v8::Intercepted::kYes
+                }
+                _ => v8::Intercepted::kNo,
+            }
+        })
+        .enumerator(|scope: &mut v8::PinScope,
+            args: v8::PropertyCallbackArguments, mut rv: v8::ReturnValue<v8::Array>| {
+            if let Some(value) = document_all_callback(scope, args.holder(), args.data(), 2, &[]) {
+                if let Ok(names) = v8::Local::<v8::Array>::try_from(value) {
+                    rv.set(names);
+                }
+            }
+        }));
+    let instance = template.new_instance(scope)
+        .ok_or_else(|| deno_error::JsErrorBox::generic("Could not create document.all"))?;
+    if instance.set_prototype(scope, prototype.into()) != Some(true) {
+        return Err(deno_error::JsErrorBox::generic("Could not initialize document.all prototype"));
+    }
+    Ok(instance)
+}
+
 #[op2]
 fn op_document_realm_member<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
@@ -9735,6 +9930,7 @@ pub fn build_extension() -> Extension {
         op_form_owner(),
         op_form_cache_buffer(),
         op_create_select_allocator(),
+        op_create_document_all(),
         op_script_mark_started(),
         op_execute_classic_script(),
         op_script_try_start(),

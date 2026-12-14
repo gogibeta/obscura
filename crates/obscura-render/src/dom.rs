@@ -5187,7 +5187,7 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
         // values can change seed geometry and require another convergence pass.
         // This caps entries, not author-controlled heap payload bytes. Dormant
         // queries, shadow scopes and larger documents keep the existing path.
-        if pass == 2 && shadow_sheets.is_empty() && laid.styles.len() <= 8192 {
+        if pass == 2 && shadow_sheets.is_empty() && laid.styles.len() <= 2048 {
             if let Some(query_seed) = query_seed.as_deref_mut() {
                 *query_seed = Some(RetainedStyleMaps {
                     styles: std::mem::take(&mut laid.styles),

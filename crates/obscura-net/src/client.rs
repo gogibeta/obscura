@@ -929,7 +929,7 @@ pub struct ObscuraHttpClient {
 }
 
 const RESOURCE_CACHE_MAX_ENTRIES: usize = 256;
-const RESOURCE_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+const RESOURCE_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub(crate) struct ResourceCacheKey {

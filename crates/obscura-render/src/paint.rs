@@ -29,7 +29,7 @@ use crate::dom::{
 };
 
 const DEFAULT_RESOURCE_CACHE_ENTRIES: usize = 512;
-const DEFAULT_RESOURCE_CACHE_BYTES: usize = 32 * 1024 * 1024;
+const DEFAULT_RESOURCE_CACHE_BYTES: usize = 16 * 1024 * 1024;
 /// CSS `content:url(...)` is only discoverable after cascade. Remember a
 /// bounded set of successful selections so repeated prepares can seed their
 /// intrinsic geometry before that cascade instead of always laying out twice.
@@ -14251,10 +14251,10 @@ mod tests {
                 "<div class=item></div>".repeat(count)));
             let mut case = QuerySeedCase::new(Default::default(), Default::default());
             case.flush(&tree, &[], 0.0);
-            assert_eq!(case.previous.as_ref().unwrap().query_seed.is_some(), count < 8192);
+            assert_eq!(case.previous.as_ref().unwrap().query_seed.is_some(), count < 2048);
             let marker = tree.get_element_by_id("marker").unwrap();
             case.set_attribute(&tree, marker, "style", "height:20px;background:blue", 1.0);
-            assert_eq!(case.previous.as_ref().unwrap().query_seed.is_some(), count < 8192);
+            assert_eq!(case.previous.as_ref().unwrap().query_seed.is_some(), count < 2048);
         }
     }
 
