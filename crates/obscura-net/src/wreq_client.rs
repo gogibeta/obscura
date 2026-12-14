@@ -75,6 +75,74 @@ pub const STEALTH_UA_PLATFORM: &str = "Windows";
 #[cfg(feature = "stealth")]
 pub const STEALTH_UA_PLATFORM_VERSION: &str = "15.0.0";
 
+/// Which Chrome header-order table a request uses. The wreq emulation
+/// defaults alone order headers sec-ch-ua*, user-agent, sec-fetch-dest/mode/
+/// site, accept, accept-encoding, accept-language, priority, and every
+/// request header we add (upgrade-insecure-requests, sec-fetch-user, referer,
+/// cookie, origin, content-type, opted-in hints) appends after `priority`.
+/// Real Chrome interleaves all of those, so each request carries an
+/// `orig_headers` table and wreq sorts the wire headers into it (HTTP/2 by
+/// lowercase name; HTTP/1.1 also takes the casing below, which is Chrome's:
+/// Title-Case standard headers, lowercase sec-ch-ua*/priority). Headers not
+/// in the table (script-set custom headers) keep their relative order after
+/// `priority`. Slots for headers a given request does not send are inert.
+#[cfg(feature = "stealth")]
+#[derive(Clone, Copy)]
+enum HeaderOrder {
+    Navigation,
+    Subresource,
+    Scripted,
+}
+
+#[cfg(feature = "stealth")]
+fn chrome_orig_headers(order: HeaderOrder) -> wreq::header::OrigHeaderMap {
+    // Shared opening: transport headers, cache-mode headers, the low-entropy
+    // client hints plus the high-entropy group an Accept-CH opt-in adds
+    // right after sec-ch-ua-platform, then Authorization.
+    const HEAD: &[&str] = &[
+        "Host", "Connection", "Content-Length", "Pragma", "Cache-Control",
+        "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform",
+        "sec-ch-ua-arch", "sec-ch-ua-bitness", "sec-ch-ua-form-factors",
+        "sec-ch-ua-full-version-list", "sec-ch-ua-model",
+        "sec-ch-ua-platform-version", "sec-ch-ua-wow64", "Authorization",
+    ];
+    // Navigation (document/iframe, incl. form POST): upgrade-insecure-
+    // requests before the UA, accept before the sec-fetch group, referer
+    // after sec-fetch-dest.
+    const NAVIGATION: &[&str] = &[
+        "Origin", "Content-Type", "Upgrade-Insecure-Requests", "User-Agent",
+        "Accept", "Sec-Fetch-Site", "Sec-Fetch-Mode", "Sec-Fetch-User",
+        "Sec-Fetch-Dest", "Referer",
+    ];
+    // Subresources (script/style/image/font): no upgrade-insecure-requests
+    // or sec-fetch-user; origin/referer sit between accept and sec-fetch.
+    const SUBRESOURCE: &[&str] = &[
+        "User-Agent", "Accept", "Origin", "Referer",
+        "Sec-Fetch-Site", "Sec-Fetch-Mode", "Sec-Fetch-Dest",
+    ];
+    // Scripted fetch/XHR: content-type after the UA, origin after accept,
+    // referer after sec-fetch-dest.
+    const SCRIPTED: &[&str] = &[
+        "User-Agent", "Content-Type", "Accept", "Origin",
+        "Sec-Fetch-Site", "Sec-Fetch-Mode", "Sec-Fetch-Dest", "Referer",
+    ];
+    const TAIL: &[&str] = &[
+        "Sec-Fetch-Storage-Access", "Range", "If-Range", "If-None-Match",
+        "If-Modified-Since", "Accept-Encoding", "Accept-Language", "DNT",
+        "Cookie", "priority",
+    ];
+    let middle = match order {
+        HeaderOrder::Navigation => NAVIGATION,
+        HeaderOrder::Subresource => SUBRESOURCE,
+        HeaderOrder::Scripted => SCRIPTED,
+    };
+    let mut map = wreq::header::OrigHeaderMap::with_capacity(HEAD.len() + middle.len() + TAIL.len());
+    for name in HEAD.iter().chain(middle).chain(TAIL) {
+        map.insert(*name);
+    }
+    map
+}
+
 #[cfg(feature = "stealth")]
 fn is_tracker_blocked(url: &Url, block_trackers: bool) -> bool {
     block_trackers && url.host_str().is_some_and(crate::blocklist::is_blocked)
@@ -600,7 +668,14 @@ impl StealthHttpClient {
                     redirected_from: redirects,
                 });
             }
-            let mut req = self.client.request(method.clone(), current_url.as_str());
+            let mut req = self.client.request(method.clone(), current_url.as_str())
+                .orig_headers(chrome_orig_headers(
+                    if request.mode == RequestMode::Navigate {
+                        HeaderOrder::Navigation
+                    } else {
+                        HeaderOrder::Subresource
+                    },
+                ));
 
             req = req
                 .header("accept", request.accept())
@@ -656,10 +731,8 @@ impl StealthHttpClient {
                     req = req.header("accept-language", al.as_str());
                 }
             }
-            // Opted-in high-entropy hints. wreq appends request headers
-            // after the emulation defaults, so these land after `priority`
-            // rather than in Chrome's sec-ch-ua group; reordering would need
-            // orig_headers for the whole header set. Explicit headers win.
+            // Opted-in high-entropy hints; the orig_headers table slots them
+            // into Chrome's sec-ch-ua group. Explicit headers win.
             {
                 let effective_ua = header_ua
                     .or(self.user_agent.as_deref())
@@ -878,7 +951,20 @@ impl StealthHttpClient {
         let req_method = method
             .parse::<wreq::Method>()
             .map_err(|e| ObscuraNetError::Network(format!("invalid method '{}': {}", method, e)))?;
-        let mut req = self.client.request(req_method, url.as_str());
+        // Internal iframe/document loads ride this path too; they keep the
+        // navigation table, everything else is scripted fetch/XHR order.
+        let navigate = headers.iter().any(|(k, v)| {
+            (k.eq_ignore_ascii_case("sec-fetch-mode") && v == "navigate")
+                || (k.eq_ignore_ascii_case("sec-fetch-dest")
+                    && matches!(v.as_str(), "document" | "iframe"))
+        });
+        let mut req = self.client.request(req_method, url.as_str()).orig_headers(
+            chrome_orig_headers(if navigate {
+                HeaderOrder::Navigation
+            } else {
+                HeaderOrder::Scripted
+            }),
+        );
 
         if let Some(context) = cookie_context {
             let cookie_header = self.cookie_jar.get_cookie_header_in_context(url, context);
@@ -1131,6 +1217,89 @@ mod tests {
                 assert_eq!(values, vec![expected], "{name}: scripted={scripted}: {wire}");
             }
         }
+    }
+
+    // Wire order (names as received, lowercased) for the three profiles.
+    // Before orig_headers, upgrade-insecure-requests/sec-fetch-user/referer/
+    // cookie/origin/content-type all appended after `priority` and the
+    // sec-fetch group preceded `accept` in dest/mode/site order.
+    #[tokio::test]
+    async fn stealth_wire_header_order_matches_chrome_profiles() {
+        async fn capture<F, Fut>(make: F) -> Vec<String>
+        where
+            F: FnOnce(Url, Arc<CookieJar>) -> Fut,
+            Fut: std::future::Future<Output = u16>,
+        {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut bytes = [0; 4096];
+                while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                    let n = Read::read(&mut socket, &mut bytes).unwrap();
+                    assert!(n > 0);
+                    request.extend_from_slice(&bytes[..n]);
+                }
+                Write::write_all(&mut socket, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").unwrap();
+                String::from_utf8(request).unwrap()
+            });
+            let jar = Arc::new(CookieJar::new());
+            jar.set_cookie("sid=abc; Path=/", &url);
+            assert_eq!(make(url, jar).await, 200);
+            server.join().unwrap().lines().skip(1)
+                .filter_map(|line| line.split_once(':'))
+                .map(|(name, _)| name.to_ascii_lowercase())
+                .collect()
+        }
+
+        let nav = capture(|url, jar| async move {
+            StealthHttpClient::with_proxy(jar, None, true).fetch(&url).await.unwrap().status
+        }).await;
+        assert_eq!(nav, [
+            "host", "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform",
+            "upgrade-insecure-requests", "user-agent", "accept",
+            "sec-fetch-site", "sec-fetch-mode", "sec-fetch-user",
+            "sec-fetch-dest", "accept-encoding", "accept-language",
+            "cookie", "priority",
+        ]);
+
+        let sub = capture(|url, jar| async move {
+            let initiator = url.join("/page.html").unwrap();
+            let request = crate::client::ResourceRequest::subresource(
+                crate::client::ResourceType::Script, &initiator,
+            );
+            StealthHttpClient::with_proxy(jar, None, true)
+                .fetch_resource_with_callbacks(&url, request, None).await.unwrap().status
+        }).await;
+        assert_eq!(sub, [
+            "host", "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform",
+            "user-agent", "accept", "referer", "sec-fetch-site",
+            "sec-fetch-mode", "sec-fetch-dest", "accept-encoding",
+            "accept-language", "cookie", "priority",
+        ]);
+
+        let scripted = capture(|url, jar| async move {
+            let headers: std::collections::HashMap<String, String> = [
+                ("content-type".into(), "application/json".into()),
+                ("accept".into(), "*/*".into()),
+                ("origin".into(), url.origin().ascii_serialization()),
+                ("sec-fetch-site".into(), "same-origin".into()),
+                ("sec-fetch-mode".into(), "cors".into()),
+                ("sec-fetch-dest".into(), "empty".into()),
+                ("referer".into(), url.to_string()),
+            ].into();
+            StealthHttpClient::with_proxy(jar, None, true)
+                .send_single("POST", &url, &headers, b"{}", true, true)
+                .await.unwrap().status
+        }).await;
+        assert_eq!(scripted, [
+            "host", "content-length", "sec-ch-ua", "sec-ch-ua-mobile",
+            "sec-ch-ua-platform", "user-agent", "content-type", "accept",
+            "origin", "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest",
+            "referer", "accept-encoding", "accept-language", "cookie",
+            "priority",
+        ]);
     }
 
     // Mirrors client::ssrf_tests::resolver_blocks_hostname_that_resolves_to_loopback.

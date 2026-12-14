@@ -5486,6 +5486,22 @@ impl Page {
         self.js.is_some()
     }
 
+    /// Geometry/frame demand from the embedder (snapshot, screenshot):
+    /// restores a throttled animation loop to full frame rate.
+    pub fn note_visual_consumer(&self) {
+        if let Some(js) = &self.js {
+            js.note_visual_consumer();
+        }
+    }
+
+    /// Idle-time collection hint so freed V8 backing stores reach the
+    /// allocator before the owner trims arenas back to the OS.
+    pub fn collect_garbage(&mut self) {
+        if let Some(js) = &mut self.js {
+            js.collect_garbage();
+        }
+    }
+
     /// Origin-scoped sessionStorage for this tab, including inactive origins.
     pub fn session_storage(&self) -> &OriginStorage {
         &self.session_storage

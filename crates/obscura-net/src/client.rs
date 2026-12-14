@@ -1183,7 +1183,7 @@ fn heuristic_cache_lifetime(response: &Response, now: u64, response_delay: Durat
 /// User-Agent string, using Chromium's per-major-version GREASE algorithm so
 /// both HTTP paths agree with navigator.userAgentData instead of
 /// shipping a fixed Linux/Chrome-145 hint that contradicts a Windows profile.
-pub(crate) fn chrome_client_hints(ua: &str) -> (String, String) {
+pub fn chrome_client_hints(ua: &str) -> (String, String) {
     let major: usize = ua
         .split("Chrome/")
         .nth(1)
@@ -1960,11 +1960,28 @@ impl ObscuraHttpClient {
         Err(ObscuraNetError::TooManyRedirects(current_url.to_string()))
     }
 
-    /// Opted-in high-entropy client hints for `url` (empty unless the origin
-    /// sent Accept-CH/Critical-CH over HTTPS). Scripted fetch, which builds
-    /// its own reqwest requests, uses this so it matches navigation.
+    /// Client hints for scripted fetch, which builds its own reqwest
+    /// requests: the low-entropy trio navigation always sends (it was
+    /// missing here, so plain fetch/XHR carried no sec-ch-ua* at all),
+    /// followed by any high-entropy hints `url`'s origin opted in to via
+    /// Accept-CH/Critical-CH. Sec-Fetch-* still needs the request's
+    /// destination/mode/site, which only the caller knows.
     pub fn client_hint_headers(&self, url: &Url, user_agent: &str) -> Vec<(&'static str, String)> {
-        self.accept_ch.hints_for(url, user_agent)
+        let (sec_ch_ua, sec_ch_ua_platform) = chrome_client_hints(user_agent);
+        let mut hints = vec![
+            ("sec-ch-ua", sec_ch_ua),
+            ("sec-ch-ua-mobile", "?0".to_string()),
+            ("sec-ch-ua-platform", sec_ch_ua_platform),
+        ];
+        hints.extend(
+            self.accept_ch
+                .hints_for(url, user_agent)
+                .into_iter()
+                .filter(|(name, _)| {
+                    !matches!(*name, "sec-ch-ua" | "sec-ch-ua-mobile" | "sec-ch-ua-platform")
+                }),
+        );
+        hints
     }
 
     /// Learn an Accept-CH/Critical-CH opt-in from a scripted-fetch response.

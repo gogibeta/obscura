@@ -357,6 +357,10 @@ pub struct ObscuraJsRuntime {
     ops_handoff: Option<deno_core::v8::Global<deno_core::v8::Value>>,
     // Pending commands are runtime-owned, not client handles that releaseObjectGroup can discard.
     pending_cdp_evaluations: HashMap<String, v8::Global<v8::Value>>,
+    /// Set by `&self` capture paths (screenshot/screencast paint); consumed
+    /// at the next pump turn, which notes a visual consumer in the page so
+    /// a throttled animation loop returns to full frame rate.
+    visual_consumer_pending: std::cell::Cell<bool>,
     // Keep the runtime last: custom `Drop` enters its isolate, then every
     // V8-backed field above is released before `OwnedIsolate` performs the
     // matching exit and disposes the isolate.
@@ -781,6 +785,25 @@ impl ObscuraJsRuntime {
         self.runtime().v8_isolate().low_memory_notification();
     }
 
+    /// Record that an embedder is consuming frames/geometry (screenshot,
+    /// screencast paint, snapshot). Capture paths hold only `&self`, so the
+    /// note is delivered to the page at the next pump turn; it restores a
+    /// throttled animation loop to full frame rate for a short window,
+    /// refreshed by every subsequent capture.
+    pub fn note_visual_consumer(&self) {
+        self.visual_consumer_pending.set(true);
+    }
+
+    fn deliver_visual_consumer_note(&mut self) {
+        if self.visual_consumer_pending.take() {
+            let _ = self.execute_script(
+                "<obscura:visual-consumer>",
+                "if (typeof globalThis.__obscura_noteVisualConsumer === 'function') \
+                 globalThis.__obscura_noteVisualConsumer(2000);",
+            );
+        }
+    }
+
     /// Freeze the document timeline for one JavaScript task. Browser timelines
     /// update at task/rendering boundaries, not on each forced style or layout
     /// read. Keeping one sample across the task also lets repeated CSSOM reads
@@ -945,6 +968,7 @@ impl ObscuraJsRuntime {
             evaluated_module_specifiers: HashMap::new(),
             ops_handoff: None,
             pending_cdp_evaluations: HashMap::new(),
+            visual_consumer_pending: std::cell::Cell::new(false),
             js_runtime: runtime,
         };
         // Take the op table before any page script can run, and drop the global
@@ -2174,6 +2198,7 @@ impl ObscuraJsRuntime {
         animation_sample_time: obscura_render::AnimationSampleTime,
         surface_color: [u8; 4],
     ) -> Option<Vec<u8>> {
+        self.note_visual_consumer();
         let mut state = self.state.borrow_mut();
         let ObscuraState {
             dom,
@@ -2217,6 +2242,7 @@ impl ObscuraJsRuntime {
         base_url: Option<&str>,
         surface_color: [u8; 4],
     ) -> Option<Vec<u8>> {
+        self.note_visual_consumer();
         #[cfg(all(feature = "native-webgl", target_os = "linux"))]
         native_canvas::flush_for_capture(&self.state);
         let mut state = self.state.borrow_mut();
@@ -2294,6 +2320,7 @@ impl ObscuraJsRuntime {
         region: obscura_render::CaptureRegion,
         surface_color: [u8; 4],
     ) -> Result<obscura_render::Pixmap, obscura_render::CaptureError> {
+        self.note_visual_consumer();
         #[cfg(all(feature = "native-webgl", target_os = "linux"))]
         native_canvas::flush_for_capture(&self.state);
         let mut state = self.state.borrow_mut();
@@ -4228,6 +4255,7 @@ impl ObscuraJsRuntime {
     /// ready, it remains parked on deno_core's real I/O/timer waker, so the
     /// adaptive settle loop does not poll at a fixed frequency.
     async fn run_cooperative_event_loop_tick(&mut self) -> Result<bool, String> {
+        self.deliver_visual_consumer_note();
         self.begin_javascript_task();
         self.runtime().v8_isolate().perform_microtask_checkpoint();
         let mut waiting_for_wake = false;
@@ -4277,6 +4305,7 @@ impl ObscuraJsRuntime {
 
         #[cfg(feature = "render")]
         self.service_render_resources();
+        self.deliver_visual_consumer_note();
         self.begin_javascript_task();
 
         let checkpoint_watchdog = self.arm_execution_watchdog(Some(
@@ -14138,6 +14167,42 @@ mod tests {
         );
         assert_eq!(values[1], serde_json::json!(true));
         assert_eq!(values[2], serde_json::json!(true));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn perpetual_animation_frame_throttles_without_visual_consumer() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        rt.execute_script(
+            "animation-frame-throttle",
+            r#"
+                globalThis.__rafCount = 0;
+                function frame() {
+                    __rafCount++;
+                    requestAnimationFrame(frame);
+                }
+                requestAnimationFrame(frame);
+            "#,
+        )
+        .unwrap();
+        // Full-rate burst is 90 frames (~1.5s); after it the loop is capped
+        // at 4fps, so a further second adds only a handful of frames.
+        rt.run_event_loop_bounded(1_800).await.unwrap();
+        let burst = rt.evaluate("__rafCount").unwrap().as_f64().unwrap() as u64;
+        assert!(burst >= 60, "mount burst must stay full rate, got {burst}");
+        rt.run_event_loop_bounded(1_000).await.unwrap();
+        let throttled = rt.evaluate("__rafCount").unwrap().as_f64().unwrap() as u64;
+        assert!(
+            throttled - burst <= 8,
+            "perpetual loop must throttle without a visual consumer: {burst} -> {throttled}"
+        );
+        // A capture restores full rate for its window.
+        rt.note_visual_consumer();
+        rt.run_event_loop_bounded(500).await.unwrap();
+        let restored = rt.evaluate("__rafCount").unwrap().as_f64().unwrap() as u64;
+        assert!(
+            restored - throttled >= 10,
+            "visual consumer must restore full rate: {throttled} -> {restored}"
+        );
     }
 
     #[test]

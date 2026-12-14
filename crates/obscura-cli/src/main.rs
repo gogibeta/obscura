@@ -469,8 +469,9 @@ async fn apply_geoip(proxy: Option<&str>, allow_private_network: bool, stealth: 
             "https://ipwho.is/".to_string(),
         ],
     };
-    // Cache the lookup (6h positive, 10min negative) so short-lived stealth
-    // processes do not pay a geoip round-trip on every start. Keyed by a
+    // Cache the lookup (30min positive, 10min negative) so short-lived stealth
+    // processes do not pay a geoip round-trip on every start, while a rotating
+    // exit does not pin a stale country/timezone for hours. Keyed by a
     // hash of the proxy string; the proxy itself is never written.
     let cache_path = {
         use std::collections::hash_map::DefaultHasher;
@@ -494,7 +495,7 @@ async fn apply_geoip(proxy: Option<&str>, allow_private_network: bool, stealth: 
             .as_secs()
             .saturating_sub(parsed.get("ts")?.as_u64()?);
         let ttl = if parsed.get("value").is_some_and(|v| !v.is_null()) {
-            6 * 3600
+            30 * 60
         } else {
             600
         };

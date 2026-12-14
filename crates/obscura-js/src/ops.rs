@@ -5630,9 +5630,14 @@ async fn fetch_url_inner(
         {
             req = req.header("Origin", &page_origin);
         }
-        if resource_type == ResourceType::Iframe {
-            // Plain transport has no emulation profile; send the iframe
-            // navigation fetch-metadata explicitly.
+        {
+            // Plain transport has no emulation profile; send the fetch
+            // metadata explicitly, mirroring stealth_fetch_all. Explicit
+            // request headers below win, so only fill absent names (reqwest
+            // appends rather than replaces).
+            let has = |name: &str| {
+                current_headers.keys().any(|k| k.eq_ignore_ascii_case(name))
+            };
             let site = if !current_is_cross_origin {
                 "same-origin"
             } else if cookie_initiator
@@ -5643,15 +5648,42 @@ async fn fetch_url_inner(
             } else {
                 "cross-site"
             };
-            req = req
-                .header("sec-fetch-dest", "iframe")
-                .header("sec-fetch-mode", "navigate")
-                .header("sec-fetch-site", site)
-                .header("upgrade-insecure-requests", "1")
-                .header(
+            let dest = match resource_type {
+                ResourceType::Script => "script",
+                ResourceType::Stylesheet => "style",
+                ResourceType::Document => "document",
+                ResourceType::Iframe => "iframe",
+                _ => "empty",
+            };
+            if !has("sec-fetch-dest") {
+                req = req.header("sec-fetch-dest", dest);
+            }
+            if !has("sec-fetch-mode") {
+                let fetch_mode = if resource_type == ResourceType::Iframe {
+                    "navigate"
+                } else if internal_load {
+                    "no-cors"
+                } else {
+                    mode.as_str()
+                };
+                req = req.header("sec-fetch-mode", fetch_mode);
+            }
+            if !has("sec-fetch-site") {
+                req = req.header("sec-fetch-site", site);
+            }
+            if resource_type == ResourceType::Iframe && !has("upgrade-insecure-requests") {
+                req = req.header("upgrade-insecure-requests", "1");
+            }
+            if !has("accept") {
+                req = req.header(
                     "accept",
-                    "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+                    if resource_type == ResourceType::Iframe {
+                        "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
+                    } else {
+                        "*/*"
+                    },
                 );
+            }
         }
 
         let credentials_allowed = credentials.allows(&page_origin, &current_url);
@@ -5708,6 +5740,20 @@ async fn fetch_url_inner(
         }
         if let (Some(client), Ok(parsed_url)) = (&http_client, url::Url::parse(&current_url)) {
             for (name, value) in client.client_hint_headers(&parsed_url, &user_agent) {
+                if !current_headers.keys().any(|k| k.eq_ignore_ascii_case(name)) {
+                    req = req.header(name, value);
+                }
+            }
+        } else if http_client.is_none() {
+            // No context client (hence no Accept-CH store): still send the
+            // low-entropy trio navigation always carries.
+            let (sec_ch_ua, sec_ch_ua_platform) =
+                obscura_net::client::chrome_client_hints(&user_agent);
+            for (name, value) in [
+                ("sec-ch-ua", sec_ch_ua),
+                ("sec-ch-ua-mobile", "?0".to_string()),
+                ("sec-ch-ua-platform", sec_ch_ua_platform),
+            ] {
                 if !current_headers.keys().any(|k| k.eq_ignore_ascii_case(name)) {
                     req = req.header(name, value);
                 }

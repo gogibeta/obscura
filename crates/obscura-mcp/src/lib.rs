@@ -341,6 +341,11 @@ pub async fn run(proxy: Option<String>, user_agent: Option<String>, stealth: boo
                                 // park; the sleep branch below re-arms.
                                 runtime_pump_armed = pump_idle_wakes < 4;
                                 if last_trim.elapsed() > std::time::Duration::from_secs(5) {
+                                    // Idle turn: let V8 release backing
+                                    // stores first, or malloc_trim only
+                                    // sees still-live heap and RSS regrows
+                                    // to the load peak between trims.
+                                    state.page_mut().collect_garbage();
                                     trim_malloc();
                                     last_trim = std::time::Instant::now();
                                 }
@@ -1225,6 +1230,7 @@ fn tool_snapshot(args: &Value, state: &mut BrowserState) -> Result<String, Strin
         .unwrap_or(DEFAULT_TEXT_LIMIT);
     rebuild_interactive_refs(state)?;
     let page = state.page_mut();
+    page.note_visual_consumer();
     let url = truncate(&page.url_string(), 256);
     let title = truncate(&page.title, 256);
     if max_chars == 0 { return Ok(format!("URL: {url}\nTitle: {title}")); }

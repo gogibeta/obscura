@@ -37,7 +37,7 @@ const __obscuraCore = globalThis.Deno.core;
     '__obscura_inputIndeterminate', '__obscura_setInputIndeterminate',
     '__markParserScripts', '__obscura_hasPendingDynamicScripts',
     '__obscura_hasPendingLoadDelayingScripts', '__obscura_hasPendingParserBlockingScripts',
-    '__obscura_nextPendingTimeoutDelay',
+    '__obscura_nextPendingTimeoutDelay', '__obscura_noteVisualConsumer',
     '__obscura_hw', '__obscura_mem',
     '__obscura_identity_screen_w', '__obscura_identity_screen_h',
     '__obscura_identity_avail_w', '__obscura_identity_avail_h',
@@ -1107,6 +1107,8 @@ const _scheduleAfter = (delay, fn) => {
         _rafPending.clear();
         _rafFrameScheduled = false;
         _renderOpportunityScheduled = false;
+        _renderOpportunityTimer = undefined;
+        _renderOpportunityDeadline = 0;
         return;
       }
       if (state.cancelled) return;
@@ -1248,12 +1250,47 @@ globalThis.clearInterval = (id) => {
 // alias eventually used Promise.resolve(), so a normal animation loop formed
 // an unbounded microtask chain and pinned V8 until the watchdog terminated it.
 const _RAF_FRAME_DELAY_MS = 16;
+// A self-perpetuating animation loop (GSAP tickers, canvas heroes) with no
+// visual consumer still ran at 60fps forever: every frame churned layout and
+// allocations, kept the autonomous pump busy, and held settled RSS at the
+// load peak (github plateaued ~570MB). Browsers throttle rAF for hidden
+// pages; an embedder that never captures is the same case. Keep full rate
+// for a generous mount burst (frameworks that mount through rAF, Spotify
+// class, finish well inside it), then cap a still-perpetuating loop to
+// 4fps. Any capture (screenshot/screencast/snapshot) notes a visual
+// consumer and restores full rate; a gap between batches (new burst after
+// idle) also resets the count. Resize/Intersection checkpoints are never
+// throttled: they expedite a throttled opportunity back to one frame.
+const _RAF_FULL_RATE_FRAMES = 90;
+const _RAF_THROTTLED_DELAY_MS = 250;
+const _RAF_BURST_GAP_MS = 500;
 let _rafPending = new Map();
 let _rafCurrentBatch = null;
 let _rafFrameScheduled = false;
 let _rafRunningFrame = false;
+let _rafConsecutiveFrames = 0;
+let _rafLastBatchAt = 0;
+let _rafVisualConsumerUntil = 0;
 let _renderOpportunityScheduled = false;
 let _renderOpportunityRunning = false;
+let _renderOpportunityTimer = undefined;
+let _renderOpportunityDeadline = 0;
+
+function _renderOpportunityDelayMs() {
+  if (_resizeRenderCheckpointPending || _intersectionRenderCheckpointPending) {
+    return _RAF_FRAME_DELAY_MS;
+  }
+  if (performance.now() < _rafVisualConsumerUntil) return _RAF_FRAME_DELAY_MS;
+  if (_rafConsecutiveFrames < _RAF_FULL_RATE_FRAMES) return _RAF_FRAME_DELAY_MS;
+  return _RAF_THROTTLED_DELAY_MS;
+}
+
+globalThis.__obscura_noteVisualConsumer = (windowMs) => {
+  const until = performance.now() + (Number(windowMs) > 0 ? Number(windowMs) : 2000);
+  if (until > _rafVisualConsumerUntil) _rafVisualConsumerUntil = until;
+  _rafConsecutiveFrames = 0;
+  _scheduleRenderingOpportunity();
+};
 
 function _renderOpportunityHasWork() {
   return _rafFrameScheduled || _resizeRenderCheckpointPending
@@ -1271,14 +1308,25 @@ function _renderOpportunityHasWork() {
 // A phase which queues more work while this task is running belongs to the
 // next opportunity unless a later phase in this opportunity can consume it.
 function _scheduleRenderingOpportunity() {
-  if (_renderOpportunityScheduled || _renderOpportunityRunning
-      || !_renderOpportunityHasWork()) return;
+  if (_renderOpportunityRunning || !_renderOpportunityHasWork()) return;
+  const delay = _renderOpportunityDelayMs();
+  const now = performance.now();
+  if (_renderOpportunityScheduled) {
+    // A throttled rAF opportunity must not delay geometry checkpoints or a
+    // fresh visual consumer: pull it in to one frame.
+    if (_renderOpportunityDeadline - now <= delay + 1) return;
+    _cancelScheduled(_renderOpportunityTimer);
+    _renderOpportunityScheduled = false;
+  }
   _renderOpportunityScheduled = true;
-  _scheduleAfter(_RAF_FRAME_DELAY_MS, _runRenderingOpportunity);
+  _renderOpportunityDeadline = now + delay;
+  _renderOpportunityTimer = _scheduleAfter(delay, _runRenderingOpportunity);
 }
 
 function _runRenderingOpportunity() {
   _renderOpportunityScheduled = false;
+  _renderOpportunityTimer = undefined;
+  _renderOpportunityDeadline = 0;
   _renderOpportunityRunning = true;
   try {
     if (_rafFrameScheduled) _runAnimationFrameBatch();
@@ -1308,6 +1356,11 @@ function _runAnimationFrameBatch() {
   _rafCurrentBatch = batch;
   _rafRunningFrame = true;
   const timestamp = performance.now();
+  if (timestamp - _rafLastBatchAt > _RAF_BURST_GAP_MS) {
+    _rafConsecutiveFrames = 0;
+  }
+  _rafLastBatchAt = timestamp;
+  _rafConsecutiveFrames++;
   try {
     for (const [id, callback] of batch) {
       // cancelAnimationFrame() may remove a later callback while an earlier
@@ -15729,6 +15782,20 @@ for (const [name, tags] of Object.entries({
     Object.defineProperty(Interface.prototype, 'form', descriptor);
   }
   delete Element.prototype.form;
+}
+
+// `text` is only an IDL reflector on a/script/title/option. On the shared
+// Element prototype it makes `'text' in el` true for every element, so
+// Polymer-resin (YouTube) classifies a custom element's `text` property
+// binding as a builtin script-text sink and rejects object values,
+// replacing yt-formatted-string titles with the innocuous "zClosurez".
+{
+  const descriptor = { ...Object.getOwnPropertyDescriptor(Element.prototype, 'text'), enumerable: true };
+  for (const Interface of [HTMLAnchorElement, HTMLScriptElement,
+      HTMLTitleElement, HTMLOptionElement]) {
+    Object.defineProperty(Interface.prototype, 'text', descriptor);
+  }
+  delete Element.prototype.text;
 }
 
 // URL members on ordinary elements make detached roots look like shadow hosts.
