@@ -212,8 +212,10 @@ pub(crate) const MAX_CANVAS_SURFACE_BYTES: usize = 256 * 1024 * 1024;
 
 /// One completed load as the Page observed it: real URL, initiator, status,
 /// body/header sizes and completion time relative to the navigation origin.
-/// Start/duration are derived in JS from the document response boundary;
-/// the transport does not expose per-request phase timestamps.
+/// `encoded_body_size` is the wire size (Content-Length under a
+/// Content-Encoding) when the transport reported one, else the decoded
+/// body size; JS must not report encoded == decoded for a gzipped
+/// response, which no real Chrome entry does.
 #[derive(Clone, Debug)]
 pub struct ResourceTimingRecord {
     pub name: String,
@@ -221,12 +223,36 @@ pub struct ResourceTimingRecord {
     pub end_ms: f64,
     pub status: u16,
     pub body_size: usize,
+    pub encoded_body_size: usize,
     pub header_size: usize,
     pub protocol: String,
 }
 
-const NAVIGATION_TIMING_FIELDS: [&str; 10] = [
-    "navigationStart", "fetchStart", "responseEnd", "domLoading", "domInteractive",
+/// Wire body size from response headers: Content-Length counts encoded
+/// bytes, so under gzip/br/zstd it is the encodedBodySize while the
+/// retained body is decoded. Without an encoding (or length) the two
+/// sizes are the same number.
+pub fn encoded_body_size(
+    headers: &std::collections::HashMap<String, String>,
+    decoded_size: usize,
+) -> usize {
+    let encoded = headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("content-encoding")
+            && !value.trim().eq_ignore_ascii_case("identity")
+            && !value.trim().is_empty()
+    });
+    if !encoded {
+        return decoded_size;
+    }
+    headers.iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+        .unwrap_or(decoded_size)
+}
+
+const NAVIGATION_TIMING_FIELDS: [&str; 12] = [
+    "navigationStart", "fetchStart", "requestStart", "responseStart", "responseEnd",
+    "domLoading", "domInteractive",
     "domContentLoadedEventStart", "domContentLoadedEventEnd", "domComplete",
     "loadEventStart", "loadEventEnd",
 ];
@@ -237,7 +263,7 @@ const NAVIGATION_TIMING_FIELDS: [&str; 10] = [
 pub struct NavigationTiming {
     pub time_origin: f64,
     origin: std::time::Instant,
-    values: [u64; 10],
+    values: [u64; 12],
 }
 
 impl Default for NavigationTiming {
@@ -245,7 +271,7 @@ impl Default for NavigationTiming {
         let origin = std::time::Instant::now();
         let time_origin = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64() * 1_000.0;
-        let mut values = [0; 10];
+        let mut values = [0; 12];
         values[0] = time_origin as u64;
         Self { time_origin, origin, values }
     }
@@ -274,6 +300,23 @@ impl NavigationTiming {
             // first navigation's already-completed milestones.
             if self.values[index] == 0 {
                 self.values[index] = (self.time_origin + self.origin.elapsed().as_secs_f64() * 1_000.0) as u64;
+            }
+        }
+    }
+
+    /// Record a milestone the transport observed at a known epoch-ms
+    /// instant (the final hop's request start / first response byte),
+    /// instead of synthesizing it as a fixed fraction of the fetch span
+    /// in JS. A guard script reading performance navigation timing saw
+    /// connectEnd == fetchStart + 10% and responseStart == fetchStart +
+    /// 90% on every load; real Chrome values move with DNS/TLS/TTFB.
+    pub fn record_at(&mut self, name: &str, epoch_ms: f64) {
+        if !epoch_ms.is_finite() || epoch_ms <= 0.0 {
+            return;
+        }
+        if let Some(index) = NAVIGATION_TIMING_FIELDS.iter().position(|field| *field == name) {
+            if self.values[index] == 0 {
+                self.values[index] = epoch_ms as u64;
             }
         }
     }
@@ -3064,8 +3107,10 @@ pub(crate) fn identity_value(state: &ObscuraState, name: &str) -> serde_json::Va
             .hardware_concurrency
             .or_else(|| identity.map(|i| i.hardware_concurrency))
             .into(),
-        "deviceMemory" => identity
-            .map(|i| i.device_memory_milli as f64 / 1000.0)
+        "deviceMemory" => obscura_identity::diag_overrides()
+            .device_memory_milli
+            .or_else(|| identity.map(|i| i.device_memory_milli))
+            .map(|milli| milli as f64 / 1000.0)
             .into(),
         "webdriver" => identity.map(|_| false).into(),
         "maxTouchPoints" => identity.map(|i| i.max_touch_points).into(),
@@ -3085,9 +3130,25 @@ pub(crate) fn identity_value(state: &ObscuraState, name: &str) -> serde_json::Va
         "screenAvailHeight" => screen_value(state, 3),
         "screenColorDepth" => identity.map(|i| i.screen.color_depth).into(),
         "screenAvailTop" | "screenAvailLeft" => 0.into(),
-        "gpuVendor" => identity.map(|i| i.gpu.vendor.to_string()).into(),
-        "gpuRenderer" => identity.map(|i| i.gpu.renderer.to_string()).into(),
+        // Diag empty-WebGL arm: vendor/renderer read as empty strings
+        // (the passing Moli capture) instead of the identity GPU. The
+        // bootstrap must not treat "" as absent and re-roll its pool.
+        "gpuVendor" => match obscura_identity::diag_overrides().webgl_empty {
+            Some(true) => "".to_string().into(),
+            _ => identity.map(|i| i.gpu.vendor.to_string()).into(),
+        },
+        "gpuRenderer" => match obscura_identity::diag_overrides().webgl_empty {
+            Some(true) => "".to_string().into(),
+            _ => identity.map(|i| i.gpu.renderer.to_string()).into(),
+        },
         "webgl2" => identity.map(|i| i.gpu.webgl2).into(),
+        "connectionDownlink" => obscura_identity::diag_overrides()
+            .connection_downlink_milli
+            .map(|milli| milli as f64 / 1000.0)
+            .into(),
+        "connectionRtt" => obscura_identity::diag_overrides()
+            .connection_rtt_ms
+            .into(),
         "audioSampleRate" => identity.map(|i| i.audio.sample_rate).into(),
         "audioBaseLatency" => identity
             .map(|i| i.audio.output_latency_ms as f64 / 1000.0)
@@ -3095,6 +3156,9 @@ pub(crate) fn identity_value(state: &ObscuraState, name: &str) -> serde_json::Va
         "audioMaxChannelCount" => identity.map(|i| i.audio.max_channel_count).into(),
         "devicePixelRatio" => state
             .device_pixel_ratio_override
+            .or_else(|| obscura_identity::diag_overrides()
+                .device_pixel_ratio_milli
+                .map(|milli| milli as f64 / 1000.0))
             .or_else(|| identity.map(|i| i.device_pixel_ratio_milli as f64 / 1000.0))
             .into(),
         "chromeMajor" => identity.map(|i| i.chrome_major).into(),
@@ -3460,7 +3524,8 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
             serde_json::json!({
                 "name": r.name, "initiatorType": r.initiator_type,
                 "endMs": r.end_ms, "status": r.status,
-                "bodySize": r.body_size, "headerSize": r.header_size,
+                "bodySize": r.body_size, "encodedBodySize": r.encoded_body_size,
+                "headerSize": r.header_size,
                 "protocol": r.protocol,
             })
         };
@@ -5349,6 +5414,7 @@ async fn fetch_url_inner(
         "Document" => (ResourceType::Document, "Document"),
         "Iframe" => (ResourceType::Iframe, "Document"),
         "XHR" => (ResourceType::Xhr, "XHR"),
+        "Ping" => (ResourceType::Ping, "Ping"),
         _ => (ResourceType::Fetch, "Fetch"),
     };
     let internal_load = matches!(resource_type,

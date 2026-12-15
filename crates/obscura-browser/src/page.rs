@@ -377,6 +377,11 @@ pub struct Page {
     resource_timings: Vec<ResourceTimingRecord>,
     navigation_resource: Option<ResourceTimingRecord>,
     navigation_blocked: bool,
+    /// A real navigation committed this document, so the browser-chrome
+    /// default-favicon request is eligible in the warmup scan. Pages
+    /// assembled by hand (capture fixtures) never set it, keeping
+    /// screenshot-resource preparation free of chrome-only traffic.
+    favicon_eligible: bool,
     /// Optional page-scoped ceiling for an end-to-end navigation. Automation
     /// frontends set this from their request timeout so a caller asking for a
     /// 50-second navigation is not silently cut off by the process default.
@@ -1322,6 +1327,7 @@ impl Page {
             resource_timings: Vec::new(),
             navigation_resource: None,
             navigation_blocked: false,
+            favicon_eligible: false,
             navigation_timeout: None,
             navigation_chain_limit: None,
             history: Vec::new(),
@@ -4374,6 +4380,7 @@ impl Page {
         progress: &DocumentProgress,
     ) -> Result<(), PageError> {
         let url = Url::parse(url_str).map_err(|e| PageError::InvalidUrl(e.to_string()))?;
+        self.favicon_eligible = false;
         self.navigation_timing = NavigationTiming::default();
         self.resource_timings.clear();
         self.navigation_resource = None;
@@ -4485,6 +4492,22 @@ impl Page {
         let (response, was_intercepted) = response?;
         let fetch_ms = fetch_started.elapsed().as_secs_f64() * 1000.0;
         self.navigation_timing.record("responseEnd");
+        // Real transport phase boundaries for the final hop, when the
+        // transport reported them: requestStart is the hop start and
+        // responseStart is first-headers-received. Without these the JS
+        // layer synthesized both as fixed fractions of the fetch span.
+        if let Some(hop) = response.hops.last() {
+            if hop.start_wall > 0.0 {
+                self.navigation_timing
+                    .record_at("requestStart", hop.start_wall * 1000.0);
+                if hop.response_start_ms > 0.0 {
+                    self.navigation_timing.record_at(
+                        "responseStart",
+                        hop.start_wall * 1000.0 + hop.response_start_ms,
+                    );
+                }
+            }
+        }
 
         // Keep transport bytes for streams; DevTools decoding happens on read.
         // Record every redirect hop as its own Document event with the
@@ -4586,6 +4609,7 @@ impl Page {
 
         self.url = Some(if response.redirected_from.is_empty() { url.clone() } else { response.url.clone() });
         self.referrer = referrer.to_string();
+        self.favicon_eligible = true;
         self.dom = Some(dom);
         // Diagnostic only (never default): re-anchor the time origin at
         // document commit so performance.now() excludes the fetch.
@@ -4929,11 +4953,15 @@ impl Page {
 
     /// Render resources the retained document references but the renderer
     /// cache does not know yet, found by scanning the light DOM for `<img>`,
-    /// `<video poster>`, `<style>`, `style` attributes and `<use>`. This is
-    /// only the navigation warmup: everything layout or paint actually asks
-    /// for later is reported by the renderer itself (`take_render_resource_requests`).
+    /// `<video poster>`, `<style>`, `style` attributes, `<use>`, icon links
+    /// and `rel=preload as=image|font`. This is only the navigation
+    /// warmup: everything layout or paint actually asks for later is
+    /// reported by the renderer itself (`take_render_resource_requests`).
     /// Blocked or disallowed URLs come back separately so they can be
-    /// remembered as missing.
+    /// remembered as missing. Order is discovery order (eager images in
+    /// document order first, favicon last), not alphabetical: the warmup
+    /// batch is bounded, and a BTreeSet let URL spelling decide which
+    /// resources a server ever saw requested.
     #[cfg(feature = "render")]
     fn render_resource_candidates(
         &self,
@@ -4950,12 +4978,80 @@ impl Page {
         let base_url = self
             .resolve_base_url()
             .unwrap_or_else(|| document_url.clone());
-        let mut candidates = std::collections::BTreeSet::new();
+        let mut candidates: Vec<(String, Option<obscura_js::ImageRequestProfile>, bool)> =
+            Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let push_candidate = |candidates: &mut Vec<_>,
+                                  seen: &mut std::collections::HashSet<_>,
+                                  url: String,
+                                  profile: Option<obscura_js::ImageRequestProfile>,
+                                  is_font: bool| {
+            if seen.insert((url.clone(), profile, is_font)) {
+                candidates.push((url, profile, is_font));
+            }
+        };
 
         for (raw, profile) in js.pending_render_image_urls() {
             if let Ok(mut url) = url::Url::parse(&raw) {
                 url.set_fragment(None);
-                candidates.insert((url.to_string(), Some(profile), false));
+                push_candidate(&mut candidates, &mut seen,
+                    url.to_string(), Some(profile), false);
+            }
+        }
+        // Icon + preload links, and whether the document declares any
+        // icon at all. Chrome fetches the tab favicon on navigation
+        // (declared icon, else /favicon.ico) and honors preload
+        // as=image/font; Obscura requested neither, so its request
+        // graph was missing exactly the low-priority tail a real
+        // browser session always emits.
+        let (link_resources, has_icon) = js
+            .with_dom(|dom| {
+                let mut resources = Vec::new();
+                let mut has_icon = false;
+                for id in dom.descendants(dom.document()) {
+                    let Some(node) = dom.get_node(id) else { continue };
+                    if !node.as_element()
+                        .is_some_and(|element| element.local.as_ref() == "link")
+                    {
+                        continue;
+                    }
+                    let Some(href) = node.get_attribute("href") else { continue };
+                    let rel: Vec<String> = node.get_attribute("rel")
+                        .unwrap_or_default()
+                        .split_ascii_whitespace()
+                        .map(|token| token.to_ascii_lowercase())
+                        .collect();
+                    let is_icon = rel.iter().any(|token|
+                        token == "icon" || token == "apple-touch-icon"
+                            || token == "apple-touch-icon-precomposed");
+                    if is_icon {
+                        has_icon = true;
+                        resources.push((href.to_string(), false));
+                        continue;
+                    }
+                    if rel.iter().any(|token| token == "preload") {
+                        match node.get_attribute("as")
+                            .map(|value| value.trim().to_ascii_lowercase())
+                            .as_deref()
+                        {
+                            Some("image") => resources.push((href.to_string(), false)),
+                            Some("font") => resources.push((href.to_string(), true)),
+                            _ => {}
+                        }
+                    }
+                }
+                (resources, has_icon)
+            })
+            .unwrap_or_default();
+        for (href, is_font) in link_resources {
+            if let Ok(mut url) = base_url.join(&href) {
+                if matches!(url.scheme(), "http" | "https") {
+                    url.set_fragment(None);
+                    let profile = (!is_font)
+                        .then_some(obscura_js::ImageRequestProfile::NoCorsInclude);
+                    push_candidate(&mut candidates, &mut seen,
+                        url.to_string(), profile, is_font);
+                }
             }
         }
         let css_sources = js
@@ -4997,8 +5093,17 @@ impl Page {
                 if let Ok(mut url) = url::Url::parse(&raw) {
                     url.set_fragment(None);
                     let is_font = render_resource_is_font(&url);
-                    candidates.insert((url.to_string(), None, is_font));
+                    push_candidate(&mut candidates, &mut seen,
+                        url.to_string(), None, is_font);
                 }
+            }
+        }
+        if !has_icon && self.favicon_eligible
+            && matches!(document_url.scheme(), "http" | "https") {
+            if let Ok(mut url) = document_url.join("/favicon.ico") {
+                url.set_fragment(None);
+                push_candidate(&mut candidates, &mut seen, url.to_string(),
+                    Some(obscura_js::ImageRequestProfile::NoCorsInclude), false);
             }
         }
         candidates.retain(|(url, profile, _)| match profile {
@@ -5810,6 +5915,7 @@ impl Page {
             end_ms: self.navigation_timing.now_ms(),
             status,
             body_size,
+            encoded_body_size: obscura_js::ops::encoded_body_size(response_headers, body_size),
             header_size,
             protocol: protocol.to_string(),
         };
@@ -11980,6 +12086,146 @@ mod tests {
             loadable.len() + rejected.len(),
             super::MAX_STYLESHEET_RESOURCES
         );
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn render_resource_candidates_keep_discovery_order_and_link_resources() {
+        let context = std::sync::Arc::new(crate::BrowserContext::with_storage_and_network(
+            "candidate-order".to_string(), None, false, None, None, true));
+        let mut page = super::Page::new("candidate-order".to_string(), context);
+        let html = "<html><head>\
+            <link rel=\"icon\" href=\"/declared.ico\">\
+            <link rel=\"preload\" as=\"image\" href=\"/preloaded.png\">\
+            <link rel=\"preload\" as=\"font\" href=\"/preloaded.woff2\" crossorigin>\
+            </head><body>\
+            <img src=\"https://assets.test/zz-lazy.png\" loading=\"lazy\">\
+            <img src=\"https://assets.test/aa-eager.png\">\
+            </body></html>";
+        let runtime = obscura_js::runtime::ObscuraJsRuntime::new();
+        runtime.set_dom(parse_html(html));
+        runtime.set_url("https://example.test/page");
+        page.js = Some(runtime);
+        page.url = Some(url::Url::parse("https://example.test/page").unwrap());
+        let (loadable, rejected) = page.render_resource_candidates();
+        assert!(rejected.is_empty(), "{rejected:?}");
+        let urls: Vec<&str> = loadable.iter().map(|(url, _, _)| url.as_str()).collect();
+        assert_eq!(urls, vec![
+            "https://assets.test/aa-eager.png",
+            "https://assets.test/zz-lazy.png",
+            "https://example.test/declared.ico",
+            "https://example.test/preloaded.png",
+            "https://example.test/preloaded.woff2",
+        ], "eager before lazy, declared icon/preload included, no default favicon");
+        assert!(loadable[4].2, "preload as=font is a font candidate");
+    }
+
+    /// sendBeacon must actually send (it was a stub returning true),
+    /// the default favicon must be requested on a real navigation, and
+    /// navigation timing must carry a real responseStart between
+    /// fetchStart and responseEnd instead of a fixed span fraction.
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn send_beacon_and_default_favicon_reach_the_server() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let seen_tx = seen_tx.clone();
+                        std::thread::spawn(move || {
+                            stream.set_nonblocking(false).unwrap();
+                            stream.set_read_timeout(
+                                Some(std::time::Duration::from_secs(2))).unwrap();
+                            let mut request = Vec::new();
+                            let mut chunk = [0u8; 4096];
+                            loop {
+                                match stream.read(&mut chunk) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        request.extend_from_slice(&chunk[..n]);
+                                        let text = String::from_utf8_lossy(&request)
+                                            .to_ascii_lowercase();
+                                        if let Some(end) = text.find("\r\n\r\n") {
+                                            let length = text[..end].lines()
+                                                .find_map(|line| line
+                                                    .strip_prefix("content-length:"))
+                                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                                .unwrap_or(0);
+                                            if request.len() >= end + 4 + length { break; }
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            let text = String::from_utf8_lossy(&request).into_owned();
+                            let _ = seen_tx.send(text.clone());
+                            let (content_type, body) = if text.starts_with("GET / ") {
+                                ("text/html", "<html><head><title>b</title></head><body><script>\
+                                    globalThis.__beacon = [\
+                                      navigator.sendBeacon('/gen_204?x=1', 'hello-beacon'),\
+                                      navigator.sendBeacon('/gen_204?big=1', 'x'.repeat(70000)),\
+                                      navigator.sendBeacon('http://[::1', 'no')];\
+                                    </script></body></html>".to_string())
+                            } else if text.starts_with("GET /favicon.ico") {
+                                ("image/svg+xml",
+                                 "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"></svg>".to_string())
+                            } else {
+                                ("text/plain", String::new())
+                            };
+                            let status = if body.is_empty() { "204 No Content" } else { "200 OK" };
+                            let _ = stream.write_all(format!(
+                                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n\
+                                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()).as_bytes());
+                        });
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let context = std::sync::Arc::new(crate::BrowserContext::with_storage_and_network(
+            "beacon-favicon".to_string(), None, false, None, None, true));
+        let mut page = super::Page::new("beacon-favicon".to_string(), context);
+        page.navigate(&format!("http://{address}/")).await.unwrap();
+        page.settle(800).await;
+        assert_eq!(
+            page.evaluate("globalThis.__beacon"),
+            serde_json::json!([true, false, false]),
+            "beacon queues, oversize and invalid URL refuse");
+        let timing = page.evaluate(
+            "(() => { const n = performance.getEntriesByType('navigation')[0]; \
+             return [n.fetchStart, n.requestStart, n.responseStart, n.responseEnd, \
+                     performance.timing.responseStart - performance.timing.navigationStart]; })()",
+        );
+        let values: Vec<f64> = timing.as_array().unwrap().iter()
+            .map(|v| v.as_f64().unwrap()).collect();
+        assert!(values[0] <= values[1] && values[1] <= values[2]
+                && values[2] <= values[3] && values[3] > 0.0,
+            "real phase order fetch<=request<=responseStart<=responseEnd: {values:?}");
+        assert!((values[4] - values[2]).abs() <= 1.0,
+            "legacy timing agrees with navigation entry: {values:?}");
+        let mut seen = Vec::new();
+        while let Ok(request) = seen_rx.recv_timeout(std::time::Duration::from_millis(300)) {
+            seen.push(request);
+        }
+        let beacon = seen.iter().find(|r| r.starts_with("POST /gen_204?x=1"))
+            .unwrap_or_else(|| panic!("beacon POST missing from {seen:?}"));
+        assert!(beacon.to_ascii_lowercase()
+            .contains("content-type: text/plain;charset=utf-8"), "{beacon}");
+        assert!(beacon.ends_with("hello-beacon"), "{beacon}");
+        assert!(!seen.iter().any(|r| r.contains("big=1")),
+            "oversize beacon must not be sent: {seen:?}");
+        assert!(seen.iter().any(|r| r.starts_with("GET /favicon.ico")),
+            "default favicon missing from {seen:?}");
     }
 
     #[cfg(feature = "render")]

@@ -936,9 +936,13 @@ const _getFp = (function _getFp() {
     try { return typeof _identityValue === 'function' ? _identityValue(name) : null; }
     catch (e) { return null; }
   };
+  const _gpuRenderer = idv('gpuRenderer');
+  const _gpuVendor = idv('gpuVendor');
   _fpCache = {
-    gpu: idv('gpuRenderer') || gpuPool[idx],
-    gpuVendor: idv('gpuVendor') || gpuVendorPool[idx],
+    // An explicit empty string is the diag empty-WebGL arm, not an
+    // absent identity: it must not re-roll the randomized pool.
+    gpu: _gpuRenderer === '' ? '' : (_gpuRenderer || gpuPool[idx]),
+    gpuVendor: _gpuVendor === '' ? '' : (_gpuVendor || gpuVendorPool[idx]),
     audioBaseLatency: idv('audioBaseLatency') ?? (0.002 + _fpRand(100) * 0.008),
     audioSampleRate: idv('audioSampleRate') || [44100, 48000][Math.floor(_fpRand(101) * 2)],
     audioMaxChannelCount: idv('audioMaxChannelCount') || 2,
@@ -5129,6 +5133,30 @@ class Element extends Node {
       if (link) {
         const href = link.getAttribute('href');
         if (href && !href.startsWith('javascript:')) {
+          // Hyperlink auditing: POST each ping URL before navigating.
+          // Search-result links carry ping= logging URLs; never sending
+          // them is another missing-tail request-graph difference.
+          const ping = link.getAttribute('ping');
+          if (ping) {
+            for (const raw of ping.split(/\s+/)) {
+              if (!raw) continue;
+              let target;
+              try { target = new URL(raw, globalThis.location.href); }
+              catch (_error) { continue; }
+              if (target.protocol !== 'http:' && target.protocol !== 'https:') continue;
+              Promise.resolve()
+                .then(() => _fetch(target.href, {
+                  method: 'POST', body: 'PING',
+                  headers: {
+                    'Content-Type': 'text/ping',
+                    'Ping-From': globalThis.location.href,
+                    'Ping-To': new URL(href, globalThis.location.href).href,
+                  },
+                  credentials: 'include', mode: 'no-cors', keepalive: true,
+                }, 'Ping'))
+                .catch(() => {});
+            }
+          }
           if (_trusted) _withUserNavigation(function() { location.assign(href); });
           else location.assign(href);
           return;
@@ -9072,10 +9100,16 @@ class NetworkInformation extends EventTarget {
       throw new TypeError("Failed to construct 'NetworkInformation': Illegal constructor");
     }
   }
-  get downlink() { return 10; }
+  get downlink() {
+    const v = _identityValue('connectionDownlink');
+    return v === null || v === undefined ? 10 : v;
+  }
   get downlinkMax() { return Infinity; }
   get effectiveType() { return '4g'; }
-  get rtt() { return 50; }
+  get rtt() {
+    const v = _identityValue('connectionRtt');
+    return v === null || v === undefined ? 50 : v;
+  }
   get saveData() { return false; }
   get onchange() { return _connectionHandlers.change || null; }
   set onchange(v) { _connectionHandlers.change = typeof v === "function" ? v : null; }
@@ -9466,7 +9500,55 @@ var _storageManager = {
     return Promise.resolve(_battery);
   });
   defMethod('getGamepads', function getGamepads() { return [null, null, null, null]; });
-  defMethod('sendBeacon', function sendBeacon() { return true; });
+  // Real beacon: POST with credentials through the internal fetch path
+  // (destination Ping, low urgency), fire-and-forget. This was a stub
+  // returning true and sending nothing, so gen_204-style logging
+  // beacons never reached the server -- a session-shape difference a
+  // guard can score even when every header/cookie matches. The 64KiB
+  // quota is Chrome's per-page queued-beacon budget: over it, return
+  // false and send nothing.
+  var _beaconQueuedBytes = 0;
+  defMethod('sendBeacon', function sendBeacon(url, data) {
+    if (arguments.length < 1) {
+      throw new TypeError(
+        "Failed to execute 'sendBeacon' on 'Navigator': 1 argument required, but only 0 present.");
+    }
+    let target;
+    try {
+      target = new URL(String(url), globalThis.location.href);
+    } catch (_error) {
+      return false;
+    }
+    if (target.protocol !== 'http:' && target.protocol !== 'https:') return false;
+    const headers = {};
+    let body = data;
+    if (data === undefined || data === null) {
+      body = undefined;
+    } else if (typeof data === 'string') {
+      headers['Content-Type'] = 'text/plain;charset=UTF-8';
+    }
+    let size = 0;
+    try {
+      size = _serializeBody(body, headers).byteLength;
+    } catch (_error) {
+      return false;
+    }
+    if (_beaconQueuedBytes + size > 65536) return false;
+    _beaconQueuedBytes += size;
+    // _fetch/_serializeBody are defined later in this same scope; by
+    // the time page code can call sendBeacon both are initialized.
+    // Passing the original body lets _fetch serialize FormData /
+    // URLSearchParams / Blob with their own content types; the
+    // pre-serialized size above is only the quota accounting.
+    Promise.resolve()
+      .then(() => _fetch(target.href, {
+        method: 'POST', body, headers,
+        credentials: 'include', mode: 'cors', keepalive: true,
+      }, 'Ping'))
+      .catch(() => {})
+      .finally(() => { _beaconQueuedBytes -= size; });
+    return true;
+  });
   defMethod('javaEnabled', function javaEnabled() { return false; });
   defMethod('vibrate', function vibrate() { return true; });
 
@@ -10612,7 +10694,9 @@ const _fetch = (async function _fetch(input, init = {}, resourceType = "Fetch") 
     if (globalThis.__recordResourceTiming) {
       try {
         const _p = JSON.parse(raw);
-        __recordResourceTiming(url, resourceType === 'XHR' ? 'xmlhttprequest' : 'fetch',
+        __recordResourceTiming(url,
+          resourceType === 'XHR' ? 'xmlhttprequest'
+            : resourceType === 'Ping' ? 'beacon' : 'fetch',
           _rt0, performance.now() - _rt0, _p.status,
           _p.bodyBase64 ? Math.floor(_p.bodyBase64.length * 3 / 4)
             : (_p.body || '').length,
@@ -15058,21 +15142,27 @@ _markNative(globalThis.performance.now);
         duration: span, initiatorType: r.initiatorType || 'other',
         nextHopProtocol: cross ? '' : (r.protocol || protocolFor(r.name)),
         responseStatus: r.status || 0,
-        transferSize: cross ? 0 : (r.bodySize || 0) + (r.headerSize || 0),
-        encodedBodySize: cross ? 0 : (r.bodySize || 0),
+        transferSize: cross ? 0
+          : (r.encodedBodySize ?? r.bodySize ?? 0) + (r.headerSize || 0),
+        encodedBodySize: cross ? 0 : (r.encodedBodySize ?? r.bodySize ?? 0),
         decodedBodySize: cross ? 0 : (r.bodySize || 0),
         serverTiming: [], renderBlockingStatus: 'non-blocking',
         deliveryType: '',
         workerStart: 0, redirectStart: 0, redirectEnd: 0,
+        // No fabricated phase fractions: the transport does not report
+        // per-resource DNS/connect/TTFB splits, so phases collapse to
+        // the reused-connection shape (lookup/connect at fetchStart,
+        // responseStart at responseEnd) instead of the exact 10%/90%
+        // ratios every entry used to carry.
         fetchStart: start,
         domainLookupStart: cross ? 0 : start,
         domainLookupEnd: cross ? 0 : start,
         connectStart: cross ? 0 : start,
-        connectEnd: cross ? 0 : start + span * 0.1,
+        connectEnd: cross ? 0 : start,
         secureConnectionStart: cross || !r.name.startsWith('https://')
           ? 0 : start,
-        requestStart: cross ? 0 : start + span * 0.1,
-        responseStart: cross ? 0 : start + span * 0.9,
+        requestStart: cross ? 0 : start,
+        responseStart: cross ? 0 : end,
         responseEnd: end,
       }));
     }
@@ -15095,30 +15185,38 @@ _markNative(globalThis.performance.now);
     const data = navigationData;
     data.name = String(globalThis.location && location.href || data.name);
     for (const f of ['unloadEventStart','unloadEventEnd','redirectStart',
-        'redirectEnd','fetchStart','responseEnd','domInteractive',
+        'redirectEnd','fetchStart','requestStart','responseStart','responseEnd',
+        'domInteractive',
         'domContentLoadedEventStart','domContentLoadedEventEnd','domComplete',
         'loadEventStart','loadEventEnd']) {
       data[f] = relTiming(f);
     }
     const fetchStart = data.fetchStart;
     const responseEnd = data.responseEnd;
-    const span = Math.max(0, responseEnd - fetchStart);
     const https = data.name.startsWith('https://');
+    // requestStart/responseStart are the transport's real hop
+    // boundaries when it reported them. Lookup/connect collapse to
+    // fetchStart (the reused-connection shape; a fresh connection's
+    // DNS/TLS split is not exposed by the transport) rather than the
+    // fixed 10%/90% span fractions this used to synthesize -- a guard
+    // reading perf-nav saw those exact ratios on every load.
     data.domainLookupStart = fetchStart;
     data.domainLookupEnd = fetchStart;
     data.connectStart = fetchStart;
     data.secureConnectionStart = https ? fetchStart : 0;
-    data.connectEnd = fetchStart + span * 0.1;
-    data.requestStart = fetchStart + span * 0.1;
-    data.responseStart = fetchStart + span * 0.9;
+    data.connectEnd = data.requestStart || fetchStart;
+    if (!data.requestStart) data.requestStart = fetchStart;
+    if (!data.responseStart) data.responseStart = responseEnd;
     data.duration = data.loadEventEnd || 0;
     data.workerStart = 0;
     data.activationStart = 0;
     data.criticalCHRestart = 0;
     if (navigationRecord) {
-      data.transferSize = (navigationRecord.bodySize || 0) +
+      data.transferSize = (navigationRecord.encodedBodySize ??
+          navigationRecord.bodySize ?? 0) +
         (navigationRecord.headerSize || 0);
-      data.encodedBodySize = navigationRecord.bodySize || 0;
+      data.encodedBodySize = navigationRecord.encodedBodySize ??
+        navigationRecord.bodySize ?? 0;
       data.decodedBodySize = navigationRecord.bodySize || 0;
       data.nextHopProtocol = navigationRecord.protocol ||
         protocolFor(data.name);
@@ -15158,10 +15256,10 @@ _markNative(globalThis.performance.now);
         domainLookupStart: cross ? 0 : start,
         domainLookupEnd: cross ? 0 : start,
         connectStart: cross ? 0 : start,
-        connectEnd: cross ? 0 : start + span * 0.1,
+        connectEnd: cross ? 0 : start,
         secureConnectionStart: cross || !name.startsWith('https://') ? 0 : start,
-        requestStart: cross ? 0 : start + span * 0.1,
-        responseStart: cross ? 0 : start + span * 0.9,
+        requestStart: cross ? 0 : start,
+        responseStart: cross ? 0 : start + span,
         responseEnd: start + span,
       }));
     } catch (e) {}
@@ -15391,7 +15489,6 @@ _markNative(globalThis.performance.now);
     const fetchStart = timingValue('fetchStart') || navigationStart;
     const responseEnd = timingValue('responseEnd');
     if (!responseEnd) return 0;
-    const span = Math.max(0, responseEnd - fetchStart);
     const https = String(globalThis.location && location.href || '')
       .startsWith('https://');
     switch (name) {
@@ -15403,9 +15500,9 @@ _markNative(globalThis.performance.now);
         return https ? fetchStart : 0;
       case 'connectEnd':
       case 'requestStart':
-        return Math.round(fetchStart + span * 0.1);
+        return fetchStart;
       case 'responseStart':
-        return Math.round(fetchStart + span * 0.9);
+        return responseEnd;
       default:
         return 0;
     }

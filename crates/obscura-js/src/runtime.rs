@@ -2051,9 +2051,11 @@ impl ObscuraJsRuntime {
             state.identity = Some(identity);
             state.identity_language = Some(identity.locale.to_string());
         }
-        let mem = identity.device_memory_milli as f64 / 1000.0;
-        let dpr = identity.device_pixel_ratio_milli as f64 / 1000.0;
         let diag = obscura_identity::diag_overrides();
+        let mem = diag.device_memory_milli
+            .unwrap_or(identity.device_memory_milli) as f64 / 1000.0;
+        let dpr = diag.device_pixel_ratio_milli
+            .unwrap_or(identity.device_pixel_ratio_milli) as f64 / 1000.0;
         let _ = self.execute_runtime_script(
             "<anonymous>",
             format!(
@@ -2102,8 +2104,10 @@ impl ObscuraJsRuntime {
         }
         let identity = surface.identity;
         let diag = obscura_identity::diag_overrides();
-        let mem = identity.device_memory_milli as f64 / 1000.0;
-        let dpr = identity.device_pixel_ratio_milli as f64 / 1000.0;
+        let mem = diag.device_memory_milli
+            .unwrap_or(identity.device_memory_milli) as f64 / 1000.0;
+        let dpr = diag.device_pixel_ratio_milli
+            .unwrap_or(identity.device_pixel_ratio_milli) as f64 / 1000.0;
         let _ = self.execute_runtime_script(
             "<anonymous>",
             format!(
@@ -2653,7 +2657,14 @@ impl ObscuraJsRuntime {
         let Some(dom) = state.dom.as_ref() else {
             return Vec::new();
         };
-        let mut urls = Vec::new();
+        // Document order, eager before loading=lazy: Chrome's preload
+        // scanner discovers images in document order and defers lazy
+        // ones until they near the viewport. Sorting alphabetically
+        // (the old behavior) let lazy thumbnails eat the bounded
+        // warmup batch ahead of eager hero/tracking images purely by
+        // URL spelling.
+        let mut eager = Vec::new();
+        let mut lazy = Vec::new();
         for id in dom.descendants(dom.document()) {
             let Some(node) = dom.get_node(id) else {
                 continue;
@@ -2687,12 +2698,19 @@ impl ObscuraJsRuntime {
                 continue;
             };
             if !known && !url.starts_with("data:") {
-                urls.push((url, profile));
+                let is_lazy = node.get_attribute("loading")
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("lazy"));
+                if is_lazy {
+                    lazy.push((url, profile));
+                } else {
+                    eager.push((url, profile));
+                }
             }
         }
-        urls.sort();
-        urls.dedup();
-        urls
+        eager.extend(lazy);
+        let mut seen = std::collections::HashSet::new();
+        eager.retain(|entry| seen.insert(entry.clone()));
+        eager
     }
 
     /// Insert one page-transport resource outcome into the retained renderer
@@ -3156,6 +3174,8 @@ impl ObscuraJsRuntime {
                                 end_ms,
                                 status: response.status,
                                 body_size: response.body.len(),
+                                encoded_body_size: crate::ops::encoded_body_size(
+                                    &response.headers, response.body.len()),
                                 header_size,
                                 protocol: protocol.to_string(),
                             });

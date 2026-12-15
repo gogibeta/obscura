@@ -258,6 +258,12 @@ pub enum ResourceType {
     Font,
     Xhr,
     Fetch,
+    /// navigator.sendBeacon / hyperlink auditing ping. Chrome reports
+    /// these as CDP type Ping with sec-fetch-dest empty at low urgency;
+    /// they were previously a JS stub that returned true and sent
+    /// nothing, so beacon traffic (gen_204-style logging) never reached
+    /// the server at all.
+    Ping,
     Other,
 }
 
@@ -341,7 +347,7 @@ impl ResourceRequest {
 
     pub fn subresource(resource_type: ResourceType, initiator: &Url) -> Self {
         let mode = match resource_type {
-            ResourceType::Font | ResourceType::Xhr | ResourceType::Fetch => RequestMode::Cors,
+            ResourceType::Font | ResourceType::Xhr | ResourceType::Fetch | ResourceType::Ping => RequestMode::Cors,
             ResourceType::Document | ResourceType::Iframe => RequestMode::Navigate,
             ResourceType::Script
             | ResourceType::Stylesheet
@@ -354,6 +360,7 @@ impl ResourceRequest {
             | ResourceType::Script
             | ResourceType::Stylesheet
             | ResourceType::Image
+            | ResourceType::Ping
             | ResourceType::Other => RequestCredentials::Include,
             ResourceType::Font | ResourceType::Xhr | ResourceType::Fetch => {
                 RequestCredentials::SameOrigin
@@ -373,7 +380,8 @@ impl ResourceRequest {
                 | ResourceType::Iframe
                 | ResourceType::Image
                 | ResourceType::Xhr
-                | ResourceType::Fetch => 64 * 1024 * 1024,
+                | ResourceType::Fetch
+                | ResourceType::Ping => 64 * 1024 * 1024,
             },
         }
     }
@@ -413,7 +421,7 @@ impl ResourceRequest {
             ResourceType::Stylesheet => "style",
             ResourceType::Image => "image",
             ResourceType::Font => "font",
-            ResourceType::Xhr | ResourceType::Fetch | ResourceType::Other => "empty",
+            ResourceType::Xhr | ResourceType::Fetch | ResourceType::Ping | ResourceType::Other => "empty",
         }
     }
 
@@ -427,6 +435,7 @@ impl ResourceRequest {
             | ResourceType::Font
             | ResourceType::Xhr
             | ResourceType::Fetch
+            | ResourceType::Ping
             | ResourceType::Other => "*/*",
         }
     }
@@ -455,6 +464,9 @@ pub fn priority_for_resource_type(resource_type: ResourceType) -> &'static str {
             "u=1, i"
         }
         ResourceType::Image => "u=2, i",
+        // Beacons are fire-and-forget logging; Chrome queues them at
+        // low urgency behind every render/script/fetch resource.
+        ResourceType::Ping => "u=4, i",
     }
 }
 

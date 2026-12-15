@@ -653,9 +653,14 @@ pub fn honest_identity_from_env() -> bool {
 /// (hardwareConcurrency, screen/avail, inner size, timezone) one arm at
 /// a time to learn whether the payload delta is values or surface
 /// integrity. `OBSCURA_DIAG_MOLI=1` applies the passing Moli capture's
-/// exact values (hw 4, screen/avail/inner 1920x1080, UTC); individual
-/// variables win over the preset. These deliberately break identity
-/// coherence, so they must never become defaults.
+/// exact values (hw 4, screen/avail/inner 1920x1080, UTC, empty WebGL
+/// vendor/renderer -- the one guard-adjacent surface the round13/14
+/// preset did not actually reproduce); individual variables win over
+/// the preset. These deliberately break identity coherence, so they
+/// must never become defaults. Extra one-arm knobs for the remaining
+/// guard-read values: OBSCURA_DIAG_DEVICE_MEMORY (GiB),
+/// OBSCURA_DIAG_DPR, OBSCURA_DIAG_WEBGL=empty|identity,
+/// OBSCURA_DIAG_DOWNLINK (Mbps), OBSCURA_DIAG_RTT (ms).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DiagOverrides {
     pub hardware_concurrency: Option<u32>,
@@ -663,6 +668,11 @@ pub struct DiagOverrides {
     pub avail: Option<(u32, u32)>,
     pub inner: Option<(u32, u32)>,
     pub timezone: Option<String>,
+    pub device_memory_milli: Option<u32>,
+    pub device_pixel_ratio_milli: Option<u32>,
+    pub webgl_empty: Option<bool>,
+    pub connection_downlink_milli: Option<u32>,
+    pub connection_rtt_ms: Option<u32>,
 }
 
 impl DiagOverrides {
@@ -672,6 +682,11 @@ impl DiagOverrides {
             || self.avail.is_some()
             || self.inner.is_some()
             || self.timezone.is_some()
+            || self.device_memory_milli.is_some()
+            || self.device_pixel_ratio_milli.is_some()
+            || self.webgl_empty.is_some()
+            || self.connection_downlink_milli.is_some()
+            || self.connection_rtt_ms.is_some()
     }
 }
 
@@ -695,6 +710,7 @@ pub fn parse_diag_overrides(get: impl Fn(&str) -> Option<String>) -> DiagOverrid
         diag.avail = Some((1920, 1080));
         diag.inner = Some((1920, 1080));
         diag.timezone = Some("UTC".to_string());
+        diag.webgl_empty = Some(true);
     }
     if let Some(hw) = get("OBSCURA_DIAG_HW")
         .and_then(|v| v.trim().parse::<u32>().ok())
@@ -713,6 +729,29 @@ pub fn parse_diag_overrides(get: impl Fn(&str) -> Option<String>) -> DiagOverrid
     }
     if let Some(tz) = get("OBSCURA_DIAG_TZ").filter(|v| !v.trim().is_empty()) {
         diag.timezone = Some(tz.trim().to_string());
+    }
+    let milli = |name: &str, max: f64| {
+        get(name)
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0 && *v <= max)
+            .map(|v| (v * 1000.0).round() as u32)
+    };
+    diag.device_memory_milli = milli("OBSCURA_DIAG_DEVICE_MEMORY", 64.0)
+        .or(diag.device_memory_milli);
+    diag.device_pixel_ratio_milli = milli("OBSCURA_DIAG_DPR", 8.0)
+        .or(diag.device_pixel_ratio_milli);
+    diag.connection_downlink_milli = milli("OBSCURA_DIAG_DOWNLINK", 10000.0)
+        .or(diag.connection_downlink_milli);
+    if let Some(rtt) = get("OBSCURA_DIAG_RTT")
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|rtt| *rtt <= 10000)
+    {
+        diag.connection_rtt_ms = Some(rtt);
+    }
+    match get("OBSCURA_DIAG_WEBGL").as_deref().map(str::trim) {
+        Some("empty") => diag.webgl_empty = Some(true),
+        Some("identity") => diag.webgl_empty = Some(false),
+        _ => {}
     }
     diag
 }
@@ -947,6 +986,21 @@ mod tests {
         assert_eq!(single.inner, Some((1280, 720)));
         assert_eq!(single.timezone.as_deref(), Some("Europe/Berlin"));
         assert_eq!(single.hardware_concurrency, None);
+        assert_eq!(moli.webgl_empty, Some(true));
+        let arms = parse_diag_overrides(|name| match name {
+            "OBSCURA_DIAG_MOLI" => Some("1".to_string()),
+            "OBSCURA_DIAG_WEBGL" => Some("identity".to_string()),
+            "OBSCURA_DIAG_DEVICE_MEMORY" => Some("4".to_string()),
+            "OBSCURA_DIAG_DPR" => Some("1.25".to_string()),
+            "OBSCURA_DIAG_DOWNLINK" => Some("1.5".to_string()),
+            "OBSCURA_DIAG_RTT" => Some("100".to_string()),
+            _ => None,
+        });
+        assert_eq!(arms.webgl_empty, Some(false));
+        assert_eq!(arms.device_memory_milli, Some(4000));
+        assert_eq!(arms.device_pixel_ratio_milli, Some(1250));
+        assert_eq!(arms.connection_downlink_milli, Some(1500));
+        assert_eq!(arms.connection_rtt_ms, Some(100));
     }
 
     #[test]

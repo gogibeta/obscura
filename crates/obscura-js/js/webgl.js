@@ -881,7 +881,10 @@ const __obscuraCreateWebGL = (() => {
         const identity = typeof _identityValue === 'function'
           ? _identityValue(pname === 0x9245 ? 'gpuVendor' : 'gpuRenderer')
           : null;
-        return identity || parameter(s, pname === 0x9245 ? 0x1f00 : 0x1f01);
+        // An explicit empty string is the diag empty-WebGL arm; it
+        // must not fall through to the helper's SwiftShader string.
+        return identity === '' ? ''
+          : identity || parameter(s, pname === 0x9245 ? 0x1f00 : 0x1f01);
       }
       if (pname === 0x1f00) return 'WebKit';
       if (pname === 0x1f01) return 'WebKit WebGL';
